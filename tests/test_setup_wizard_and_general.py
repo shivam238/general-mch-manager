@@ -312,6 +312,47 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
         self.assertEqual(code, 401)
         self.assertIn("w32tm /resync", data["msg"])
 
+    def test_tui_box_rendering_menus_and_live_spinner(self):
+        import io
+        import time
+        from utils import tui
+
+        lines = tui.box_lines("MC SERVER • TEST", [tui.format_status_row("ok", "Minecraft", "Ready", "1.2s"), tui.format_status_row("skip", "Playit.gg", "Not selected")], width=60)
+        vis_widths = {tui._visible_len(ln) for ln in lines}
+        self.assertEqual(len(vis_widths), 1)
+        self.assertTrue(any("MC SERVER • TEST" in ln for ln in lines))
+
+        keys = iter(["DOWN", "SPACE", "ENTER"])  # default playit+tailscale -> toggle tailscale off -> confirm playit only
+        with mock.patch.object(tui, "read_key", side_effect=lambda: next(keys)), \
+             mock.patch.object(tui, "ui_is_live", return_value=False), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            picked = tui.prompt_providers_tui()
+            self.assertEqual(picked, ["playit"])
+
+        cancel_keys = iter(["A", "N", "ESC"])
+        with mock.patch.object(tui, "read_key", side_effect=lambda: next(cancel_keys)), \
+             mock.patch.object(tui, "ui_is_live", return_value=False), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertIsNone(tui.prompt_providers_tui())
+
+        mode_keys = iter(["DOWN", "ENTER"])
+        with mock.patch.object(tui, "read_key", side_effect=lambda: next(mode_keys)), \
+             mock.patch.object(tui, "ui_is_live", return_value=False), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(tui.prompt_mode_tui(), "crossplay")
+
+        with mock.patch.object(tui, "ui_is_live", return_value=False), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+            res, el = tui.run_with_live_box(
+                "TEST SPIN",
+                lambda: (time.sleep(0.06), "done_val")[1],
+                lambda e, t: [tui.format_status_row("spin", "Work", f"step {t}", tick=t)],
+                poll_interval=0.01,
+            )
+            self.assertEqual(res, "done_val")
+            self.assertGreaterEqual(el, 0.0)
+            self.assertIn("TEST SPIN", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

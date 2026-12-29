@@ -51,6 +51,17 @@ from utils.cluster_state import (
 from utils.handover import perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, wait_for_minecraft_stopped
 from utils.providers_win import _systemd_playit_active, collect_tailscale_info, get_lan_ipv4, has_systemd_playit
+from utils.tui import (
+    detect_mc_log_stage,
+    enable_terminal_vt,
+    format_status_row,
+    print_startup_summary,
+    print_status_box,
+    prompt_mode_tui,
+    prompt_providers_tui,
+    run_with_live_box,
+    ui_is_live,
+)
 
 
 def _agent_base_url(cfg: dict[str, Any]) -> str:
@@ -793,7 +804,9 @@ def _normalize_providers(args_list: list[str]) -> list[str]:
     return out
 
 
-def _prompt_providers() -> list[str]:
+def _prompt_providers() -> list[str] | None:
+    if ui_is_live():
+        return prompt_providers_tui()
     print("\nSelect crossplay providers:")
     print("  [1] Playit.gg + Tailscale (Recommended default)")
     print("  [2] Playit.gg only")
@@ -815,14 +828,27 @@ def _prompt_providers() -> list[str]:
     return _normalize_providers(toks)
 
 
-def _prompt_mode_and_providers() -> tuple[str, list[str]]:
+def _prompt_mode_and_providers() -> tuple[str, list[str]] | None:
+    if ui_is_live():
+        mode = prompt_mode_tui()
+        if mode is None:
+            return None
+        if mode == "local":
+            return "local", []
+        provs = prompt_providers_tui()
+        if provs is None:
+            return None
+        return "crossplay", provs
     print("\nSelect hosting mode:")
     print("  [1] Local (LAN / localhost)")
     print("  [2] Crossplay (Public / Tailscale / Playit)")
     choice = input("Choose [1/2] (default 1): ").strip() or "1"
     if choice == "1":
         return "local", []
-    return "crossplay", _prompt_providers()
+    provs = _prompt_providers()
+    if provs is None:
+        return None
+    return "crossplay", provs
 
 
 def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[str, Any]) -> None:
@@ -851,7 +877,11 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
         if not sys.stdin.isatty():
             print("Usage: mcserver on [local|public|crossplay <providers...>]", file=sys.stderr)
             return 2
-        mode, providers = _prompt_mode_and_providers()
+        picked = _prompt_mode_and_providers()
+        if picked is None:
+            print("Cancelled.")
+            return 130
+        mode, providers = picked
     else:
         first = args[0].lower()
         rest = args[1:]
@@ -867,7 +897,11 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
                 if not sys.stdin.isatty():
                     providers = ["playit", "tailscale"]
                 else:
-                    providers = _prompt_providers()
+                    picked_p = _prompt_providers()
+                    if picked_p is None:
+                        print("Cancelled.")
+                        return 130
+                    providers = picked_p
             else:
                 providers = _normalize_providers(rest)
             mode = "crossplay"
@@ -890,6 +924,42 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     rc_pre = cmd_pre_start(cfg)
     if rc_pre != 0:
         return rc_pre
+
+    if ui_is_live():
+        def _start_call() -> tuple[int, dict[str, Any]]:
+            return _local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
+
+        def _start_rows(el: float, tick: int) -> list[str]:
+            rows = [
+                format_status_row("spin", "Minecraft Server", detect_mc_log_stage(cfg["server_dir"], el), tick=tick),
+            ]
+            for pname, label in (("playit", "Playit.gg"), ("tailscale", "Tailscale"), ("azure", "Azure Relay")):
+                if pname in providers:
+                    rows.append(format_status_row("spin", label, "Connecting...", tick=tick))
+                else:
+                    rows.append(format_status_row("skip", label, "Not selected"))
+            return rows
+
+        (code, resp), elapsed_s = run_with_live_box(
+            f"MC SERVER • STARTING ({cfg['node_name']})",
+            _start_call,
+            _start_rows,
+        )
+        if code != 200 or not resp.get("ok"):
+            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            return 1
+        prov_res = resp.get("providers") or {}
+        print_startup_summary(
+            cfg,
+            mode,
+            providers,
+            prov_res,
+            resp.get("pid"),
+            elapsed_s,
+            get_lan_ipv4(),
+            collect_tailscale_info() if "tailscale" in providers else {},
+        )
+        return 0
 
     print(f"\n========== MCSERVER STARTUP ({cfg['node_name']}) ==========")
     print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
@@ -925,14 +995,34 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
     was_running = bool(code_st == 200 and (st.get("managed_running") or (st.get("runtime") or {}).get("running")))
     uptime_s = int(st.get("uptime_s") or 0) if code_st == 200 else 0
 
-    print("\n========== SHUTDOWN ==========")
-    if was_running:
-        print("Sending graceful save-all + stop to Minecraft...")
-    code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
-    if code != 200 or not resp.get("ok"):
-        print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-        return 1
-    print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+    if was_running and ui_is_live():
+        def _stop_call() -> tuple[int, dict[str, Any]]:
+            return _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+
+        def _stop_rows(el: float, tick: int) -> list[str]:
+            st_kind = "warn_spin" if el > 20 else "spin"
+            msg = "Saving chunks & stopping..." if el <= 20 else "Saving worlds (slow)..."
+            return [
+                format_status_row(st_kind, "Minecraft Server", msg, tick=tick),
+                format_status_row("spin", "Providers", "Cleaning up providers (Tailscale preserved)...", tick=tick),
+            ]
+
+        (code, resp), elapsed_stop = run_with_live_box("MC SERVER • SHUTDOWN", _stop_call, _stop_rows)
+        if code != 200 or not resp.get("ok"):
+            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            return 1
+        print()
+        print(format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s"))
+        print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)"))
+    else:
+        print("\n========== SHUTDOWN ==========")
+        if was_running:
+            print("Sending graceful save-all + stop to Minecraft...")
+        code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+        if code != 200 or not resp.get("ok"):
+            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            return 1
+        print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
 
     backup_name = ""
     if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and sys.stdin.isatty():
@@ -1139,6 +1229,17 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
                 print(f"  Peer ({pid}):   UNREACHABLE ({msg_p})")
         return 0
 
+    if ui_is_live():
+        ts = collect_tailscale_info() if (platform.system() == "Windows" or cfg.get("portable_cli")) else None
+        cstate = fetch_cloud_state(cfg) if (cfg.get("enabled") and cloud_configured(cfg)) else None
+        peer_rows = []
+        if cfg.get("enabled"):
+            for pid in (cfg.get("peers") or {}).keys():
+                ok_p, msg_p, pdata = query_peer_status(cfg, pid, timeout=6.0)
+                peer_rows.append((pid, ok_p, msg_p, pdata))
+        print_status_box(cfg, own, rt, ts, cstate, peer_rows)
+        return 0
+
     print("========== MCSERVER STATUS ==========")
     print(f"Host:                  {cfg['node_name']} ({cfg['node_id']}, {cfg['os']})")
     print(f"Server Directory:      {cfg['server_dir']}")
@@ -1221,6 +1322,7 @@ Usage:
 
 
 def main(argv: list[str] | None = None) -> int:
+    enable_terminal_vt()
     args = list(sys.argv[1:] if argv is None else argv)
     cfg = load_cluster_config()
 
