@@ -50,6 +50,7 @@ from utils.cluster_state import (
     merge_remote_peers,
     migrate_legacy_root_profile,
     peer_endpoints,
+    profiles_root_dir,
     query_peer_status,
     remove_server_profile,
     save_cluster_config,
@@ -685,6 +686,8 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         merge_remote_peers(cfg, payload["all_peers"], persist=False)
     cfg["peers"].pop(my_id, None)
     save_cluster_config(cfg)
+    if os.environ.get("MC_SERVER_PROFILE", "").strip() and cfg.get("profile_name"):
+        set_active_profile_name(str(cfg["profile_name"]))
 
     own = load_ownership(cfg)
     own["cluster_id"] = cfg["cluster_id"]
@@ -1049,6 +1052,9 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
                 return 2
             mode, providers = "local", []
         elif first == "public":
+            if rest:
+                print("Usage: mcserver on public", file=sys.stderr)
+                return 2
             mode, providers = "crossplay", ["playit", "tailscale"]
         elif first == "crossplay":
             if not rest:
@@ -1061,7 +1067,11 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
                         return 130
                     providers = picked_p
             else:
-                providers = _normalize_providers(rest)
+                try:
+                    providers = _normalize_providers(rest)
+                except ValueError as e:
+                    print(f"[FAIL] {e}", file=sys.stderr)
+                    return 2
             mode = "crossplay"
         else:
             print(f"Unknown mode '{args[0]}'. Use local, crossplay, or public.", file=sys.stderr)
@@ -1077,6 +1087,23 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     if not ok_ag:
         print(f"[FAIL] {msg_ag}", file=sys.stderr)
         return 1
+
+    # Fail BEFORE acquiring DO lock or syncing if another server/process already holds this mc_port
+    try:
+        code_pre, st_pre = _local_get(cfg, "/v1/local/status")
+        if code_pre == 200:
+            rt_pre = st_pre.get("runtime") or {}
+            if rt_pre.get("running") and not st_pre.get("managed_running"):
+                mc_port = int(cfg.get("mc_port") or 25565)
+                prof_lbl = cfg.get("profile_name") or cfg.get("cluster_id") or "default"
+                print(
+                    f"[FAIL] Port {mc_port} or Minecraft process is already running outside profile '{prof_lbl}'. "
+                    "Stop the other server or use a different mc_port first.",
+                    file=sys.stderr,
+                )
+                return 1
+    except Exception:
+        pass
 
     # Enforce single-active-host safety + automatic safe handover if needed
     rc_pre = cmd_pre_start(cfg, skip_backup=skip_backup)
@@ -1524,6 +1551,9 @@ def cmd_servers() -> int:
 
 
 def cmd_use(rest: list[str]) -> int:
+    if len(rest) > 1:
+        print("[FAIL] Usage: mcserver use <profile>", file=sys.stderr)
+        return 2
     profs = list_server_profiles()
     if not profs:
         print("[FAIL] No server profiles configured yet. Run 'mcserver setup' first.", file=sys.stderr)
@@ -1554,13 +1584,35 @@ def cmd_use(rest: list[str]) -> int:
 
 
 def cmd_server_remove(rest: list[str]) -> int:
-    target = rest[0].strip() if rest else ""
-    if not target:
+    if len(rest) != 1 or not rest[0].strip():
         print("[FAIL] Usage: mcserver server-remove <profile>", file=sys.stderr)
         return 2
+    target = rest[0].strip()
+    hit = find_profile(target)
     ok, msg = remove_server_profile(target, running_check_fn=_profile_running)
+    if ok and hit:
+        hcfg = hit.get("config") or {}
+        if hcfg and _agent_alive_dir(hcfg, Path(hit["state_dir"])):
+            try:
+                _local_post(hcfg, "/v1/local/agent-shutdown", {}, timeout=2.0)
+            except Exception:
+                pass
     print(f"[{' OK ' if ok else 'FAIL'}] {msg}", file=(sys.stdout if ok else sys.stderr))
     return 0 if ok else 1
+
+
+def _agent_alive_dir(cfg: dict[str, Any], state_dir: Path) -> bool:
+    port = int(cfg.get("agent_port") or 7842)
+    up, data = _ping_agent(port)
+    if not up:
+        return False
+    pdir = str(data.get("state_dir") or "").strip()
+    if pdir:
+        try:
+            return Path(pdir).resolve() == state_dir.resolve()
+        except OSError:
+            pass
+    return False
 
 
 def print_win_help(cfg: dict[str, Any] | None = None) -> None:
@@ -1569,33 +1621,42 @@ def print_win_help(cfg: dict[str, Any] | None = None) -> None:
     print_help_box(os_label, allow_console=allow_con)
 
 
-def _extract_server_override(args: list[str]) -> tuple[str, list[str]]:
+def _extract_server_override(args: list[str]) -> tuple[str, list[str], str]:
     prof = ""
     cleaned: list[str] = []
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--server", "--profile", "-s") and i + 1 < len(args):
+        if a in ("--server", "--profile", "-s"):
+            if i + 1 >= len(args) or not args[i + 1].strip():
+                return "", [], f"Missing profile name after '{a}'."
             prof = args[i + 1].strip()
             i += 2
             continue
         if a.startswith("--server="):
             prof = a.split("=", 1)[1].strip()
+            if not prof:
+                return "", [], "Missing profile name after '--server='."
             i += 1
             continue
         if a.startswith("--profile="):
             prof = a.split("=", 1)[1].strip()
+            if not prof:
+                return "", [], "Missing profile name after '--profile='."
             i += 1
             continue
         cleaned.append(a)
         i += 1
-    return prof, cleaned
+    return prof, cleaned, ""
 
 
 def main(argv: list[str] | None = None) -> int:
     enable_terminal_vt()
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    server_override, args = _extract_server_override(raw_args)
+    server_override, args, parse_err = _extract_server_override(raw_args)
+    if parse_err:
+        print(f"[FAIL] {parse_err}", file=sys.stderr)
+        return 2
     prev_state_env = os.environ.get("MC_CLUSTER_STATE_DIR")
     prev_prof_env = os.environ.get("MC_SERVER_PROFILE")
 
@@ -1613,7 +1674,14 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ["MC_SERVER_PROFILE"] = str(hit["profile"])
         elif server_override and cmd_peek == "pair-join":
             migrate_legacy_root_profile()
-            os.environ["MC_SERVER_PROFILE"] = set_active_profile_name(server_override)
+            slug_pj = _slugify_profile(server_override)
+            os.environ["MC_SERVER_PROFILE"] = slug_pj
+            rc = _dispatch_main(args, server_override=server_override)
+            if rc != 0:
+                pdir = profiles_root_dir() / slug_pj
+                if pdir.is_dir() and not (pdir / "cluster_config.json").is_file():
+                    shutil.rmtree(pdir, ignore_errors=True)
+            return rc
         return _dispatch_main(args, server_override=server_override)
     finally:
         if prev_state_env is None:

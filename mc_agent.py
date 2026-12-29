@@ -6,10 +6,11 @@ import signal
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from socketserver import ThreadingMixIn
 
-from utils.cluster_api import OfflineAutoSyncWatcher, handle_cluster_get, handle_cluster_post, win_providers
-from utils.cluster_state import get_cluster_state_dir, load_cluster_config
+from utils.cluster_api import OfflineAutoSyncWatcher, _is_loopback, _send_json, handle_cluster_get, handle_cluster_post, win_providers
+from utils.cluster_state import _slugify_profile, DEFAULT_CLUSTER_ID, get_cluster_state_dir, load_cluster_config
 from utils.server_controller import ServerController
 
 mc_agent_server = ServerController()
@@ -31,6 +32,16 @@ class AgentHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.path.split("?", 1)[0] == "/v1/local/agent-shutdown":
+            if not _is_loopback(self.client_address):
+                _send_json(self, {"ok": False, "msg": "Loopback access only"}, code=403)
+                return
+            if mc_agent_server.is_running():
+                _send_json(self, {"ok": False, "msg": "Minecraft is still running"}, code=409)
+                return
+            _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if handle_cluster_post(self, self.path, mc_agent_server):
             return
         self.send_response(404)
@@ -42,6 +53,10 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     os.environ["MC_CLUSTER_STATE_DIR"] = pinned_dir
     os.environ.pop("MC_SERVER_PROFILE", None)
     cfg = load_cluster_config()
+    if Path(pinned_dir).parent.name != "profiles":
+        os.environ["MC_AGENT_PINNED_PROFILE"] = _slugify_profile(
+            str(cfg.get("profile_name") or cfg.get("cluster_id") or DEFAULT_CLUSTER_ID)
+        )
     host = bind_host or os.environ.get("MC_AGENT_BIND", "0.0.0.0")
     listen_port = int(port or os.environ.get("MC_AGENT_PORT") or cfg.get("agent_port") or 7842)
     srv = AgentHTTPServer((host, listen_port), AgentHandler)

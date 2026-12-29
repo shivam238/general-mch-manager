@@ -481,9 +481,9 @@ def restore_delta_backup(
             for member in tf.getmembers():
                 rel = Path(member.name)
                 if rel.is_absolute() or ".." in rel.parts:
-                    return False, f"Unsafe path in delta archive: {member.name}"
+                    raise ValueError(f"Unsafe path in delta archive: {member.name}")
                 if member.issym() or member.islnk():
-                    return False, f"Refusing link member in delta archive: {member.name}"
+                    raise ValueError(f"Refusing link member in delta archive: {member.name}")
                 clean_posix = _strip_dot_slash(member.name)
                 if clean_posix == DELTA_MANIFEST_NAME:
                     fh = tf.extractfile(member)
@@ -493,7 +493,7 @@ def restore_delta_backup(
                     safe_members.append(member)
 
             if not isinstance(meta, dict) or meta.get("type") != "pre_sync_delta":
-                return False, f"Archive is not a valid pre-sync delta backup: {archive.name}"
+                raise ValueError(f"Archive is not a valid pre-sync delta backup: {archive.name}")
 
             backed_up_files = [str(x) for x in (meta.get("backed_up_files") or [])]
             newly_added = [str(x) for x in (meta.get("newly_added") or [])]
@@ -503,7 +503,7 @@ def restore_delta_backup(
                 rel_p = _validate_rel_posix(rel_str)
                 dest = (server_path / rel_p).resolve()
                 if dest != server_path and server_path not in dest.parents:
-                    return False, f"Unsafe restore path in delta manifest: {rel_str}"
+                    raise ValueError(f"Unsafe restore path in delta manifest: {rel_str}")
 
             if progress_cb is not None:
                 progress_cb(35, f"Extracting {len(safe_members)} delta file(s)...")
@@ -614,9 +614,9 @@ def restore_tar_backup(
             for member in tf.getmembers():
                 rel = Path(member.name)
                 if rel.is_absolute() or ".." in rel.parts:
-                    return False, f"Unsafe path in backup archive: {member.name}"
+                    raise ValueError(f"Unsafe path in backup archive: {member.name}")
                 if member.issym() or member.islnk():
-                    return False, f"Refusing link member in archive: {member.name}"
+                    raise ValueError(f"Refusing link member in archive: {member.name}")
             try:
                 tf.extractall(stage_dir, filter="data")
             except TypeError:

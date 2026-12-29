@@ -436,6 +436,24 @@ def perform_handover_to_me(
             return False, "Local Minecraft is already running on this PC.", own
 
         owner_id = str(expected_owner_id or own.get("owner_id") or "")
+        if not expected_owner_id:
+            from utils.cloud_sync import cloud_configured, fetch_cloud_state
+            if cloud_configured(cfg):
+                ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+                if not ok_cs:
+                    return False, f"Fail-closed: cannot verify Cloudflare Durable Object lock ({msg_cs})", own
+                c_owner = str(cstate.get("owner_id") or "").strip()
+                try:
+                    c_epoch = int(cstate.get("epoch") or 0)
+                except (TypeError, ValueError):
+                    c_epoch = 0
+                if c_owner and (c_owner != owner_id or c_epoch > int(own.get("epoch") or 0)):
+                    own["epoch"] = max(int(own.get("epoch") or 1), c_epoch)
+                    own["owner_id"] = c_owner
+                    own["owner_name"] = str(cstate.get("owner_name") or c_owner)
+                    save_ownership(own)
+                    owner_id = c_owner
+
         # In 3+ host P2P clusters, a peer's local ownership pointer can be stale after another
         # pair transferred hosting. Scan reachable peers for any strictly newer epoch first.
         if not expected_owner_id:
@@ -443,8 +461,11 @@ def perform_handover_to_me(
             best_owner = owner_id
             best_owner_name = str(own.get("owner_name") or owner_id)
             for pid in sorted((cfg.get("peers") or {}).keys()):
-                ok_scan, _, scan_data = query_peer_status(cfg, pid, timeout=2.5)
+                ok_scan, msg_scan, scan_data = query_peer_status(cfg, pid, timeout=2.5)
                 if not ok_scan:
+                    low_err = str(msg_scan or "").lower()
+                    if "http 401" in low_err or "http 403" in low_err or "revoked" in low_err:
+                        return False, f"Cluster authentication rejected by peer '{pid}' ({msg_scan}). You may have been kicked or need an updated invite token.", own
                     continue
                 s_own = scan_data.get("ownership") or {}
                 try:

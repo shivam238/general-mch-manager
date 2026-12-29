@@ -448,7 +448,12 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 if rt["running"] and mc_server.is_running():
                     providers = list(body.get("providers") or [])
                     prov_res = win_providers.apply_providers(cfg, providers)
-                    _send_json(handler, {"ok": True, "already_running": True, "providers": prov_res})
+                    _send_json(handler, {
+                        "ok": True,
+                        "already_running": True,
+                        "pid": mc_server.get_pid(),
+                        "providers": prov_res,
+                    })
                     return True
                 if rt["running"] and not mc_server.is_running():
                     _send_json(handler, {"ok": False, "msg": f"Port {cfg['mc_port']} or Java already running outside agent."}, code=409)

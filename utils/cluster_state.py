@@ -100,6 +100,13 @@ def get_cluster_state_dir(profile: str | None = None) -> Path:
             slug = _slugify_profile(env_prof)
         elif os.environ.get("MC_CLUSTER_STATE_DIR", "").strip() and not active_profile_file().is_file():
             return base
+        elif os.environ.get("MC_AGENT_PINNED_PROFILE", "").strip():
+            pinned_prof = _slugify_profile(os.environ.get("MC_AGENT_PINNED_PROFILE", ""), "")
+            if (base / "cluster_config.json").is_file():
+                return base
+            if pinned_prof and (profiles_root_dir() / pinned_prof / "cluster_config.json").is_file():
+                return profiles_root_dir() / pinned_prof
+            slug = pinned_prof or get_active_profile_name()
         else:
             slug = get_active_profile_name()
 
