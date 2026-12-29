@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    MCServer CLI for Windows - General Multi-Host Minecraft Manager
+    mcjehm-cli (MCServer CLI for Windows) - Minecraft Java Edition Hosting Manager
 .DESCRIPTION
     Native PowerShell entrypoint for managing shared Minecraft servers on Windows 10/11.
 #>
@@ -26,7 +26,7 @@ function Resolve-RepoRoot {
             return (Resolve-Path $dir).Path
         }
     }
-    throw "MC Host Manager repository not found. Re-run windows\setup.bat."
+    throw "mcjehm-cli repository not found. Re-run setup.bat."
 }
 
 function Test-RealPython([string]$ExePath, [string[]]$ExtraArgs = @()) {

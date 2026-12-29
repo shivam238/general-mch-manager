@@ -1,4 +1,4 @@
-# General MC Host Manager shared utilities
+# mcjehm-cli (Minecraft Java Edition Hosting Manager - CLI) shared utilities
 
 from . import (
     backup_manager,

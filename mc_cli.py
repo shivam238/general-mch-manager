@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified cross-platform CLI & Windows server manager for MC Host Manager."""
+"""Unified cross-platform CLI & server manager for mcjehm-cli (Minecraft Java Edition Hosting Manager)."""
 from __future__ import annotations
 
 import argparse

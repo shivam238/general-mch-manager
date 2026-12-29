@@ -1,4 +1,4 @@
-"""Interactive & scriptable cross-platform Setup Wizard for General MC Host Manager."""
+"""Interactive & scriptable cross-platform Setup Wizard for mcjehm-cli (Minecraft Java Edition Hosting Manager)."""
 from __future__ import annotations
 
 import base64
@@ -225,7 +225,7 @@ def _print_env_banner() -> dict[str, Any]:
     java_ver = _detect_java_version()
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     print("\n==================================================================")
-    print("  General MC Host Manager — Interactive Multi-Host Setup Wizard")
+    print("  mcjehm-cli — Minecraft Java Edition Hosting Manager (Setup Wizard)")
     print("==================================================================")
     print(f"  OS:        {platform.system()} ({platform.machine()})")
     print(f"  Python:    {py_ver}")

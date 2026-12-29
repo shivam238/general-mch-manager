@@ -1,6 +1,7 @@
-# General MC Host Manager — Complete User & Technical Guide
+# `mcjehm-cli` — Complete User & Technical Guide
+*(Minecraft Java Edition Hosting Manager — Command Line Input)*
 
-Cross-platform (**Linux + Windows 10/11**) multi-host Minecraft server manager. Built so **2, 3, or any number of trusted friends** can co-host the exact same Minecraft Java/Fabric/Paper/Forge/Cardboard server safely — with **single-active-host locking**, **verified delta sync**, **instant delta pre-sync backups**, **background offline mod auto-sync**, and **one-command restores**.
+Cross-platform (**Linux + Windows 10/11**) multi-host Minecraft server manager (`mcserver` or `mcjehm-cli`). Built so **2, 3, or any number of trusted friends** can co-host the exact same Minecraft Java/Fabric/Paper/Forge/Cardboard server safely — with **single-active-host locking**, **verified delta sync**, **instant delta pre-sync backups**, **background offline mod auto-sync**, and **one-command restores**.
 
 ---
 
@@ -34,8 +35,8 @@ flowchart LR
 1. **Install on your OS:**
    - **Linux:**
      ```bash
-     git clone https://github.com/shivam238/general-mch-manager.git
-     cd general-mch-manager
+     git clone https://github.com/shivam238/mcjehm-cli.git
+     cd mcjehm-cli
      bash setup.sh
      ```
    - **Windows 10/11:** Download/clone repo and run `setup.bat` (**Run as administrator** so firewall rules & Scheduled Task configure cleanly).

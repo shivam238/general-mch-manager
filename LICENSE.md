@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Shivam238 and MC Host Manager Contributors
+Copyright (c) 2026 Shivam238 and mcjehm-cli Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

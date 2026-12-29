@@ -1,7 +1,7 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Cross-Platform Installer for General MC Host Manager (Windows 10/11)
+    Cross-Platform Installer for mcjehm-cli (Minecraft Java Edition Hosting Manager - CLI)
 .DESCRIPTION
     Verifies Windows environment, installs/checks Python 3.10+, requests, Java 21+,
     Tailscale (auto-install + sign-in link if disconnected), Playit.gg check, configures
@@ -152,7 +152,7 @@ function Install-PortablePython([string]$TargetDir) {
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  General MC Host Manager - Windows Setup" -ForegroundColor White
+Write-Host "  mcjehm-cli — Minecraft Java Edition Hosting Manager (Windows Setup)" -ForegroundColor White
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -485,6 +485,7 @@ if (-not (Test-Path (Join-Path $repoLink "mc_cli.py"))) {
 }
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.ps1") -Destination (Join-Path $scriptsDir "mcserver.ps1") -Force
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.cmd") -Destination (Join-Path $binDir "mcserver.cmd") -Force
+Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.cmd") -Destination (Join-Path $binDir "mcjehm-cli.cmd") -Force
 Remove-Item -Force (Join-Path $binDir "mcserver.ps1") -ErrorAction SilentlyContinue
 [System.IO.File]::WriteAllText((Join-Path $installBase "python_path.txt"), $pythonExe, (New-Object System.Text.UTF8Encoding($false)))
 

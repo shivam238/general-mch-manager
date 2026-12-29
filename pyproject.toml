@@ -3,9 +3,10 @@ requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mc-launcher"
+name = "mcjehm-cli"
 version = "0.1.0"
-description = "Modular Minecraft Host Manager"
+description = "Minecraft Java Edition Hosting Manager - Command Line Input"
 dependencies = [
     "requests",
+    "psutil",
 ]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Portable Linux Installer for General MC Host Manager (Multi-Host)
+# Portable Linux Installer for mcjehm-cli (Minecraft Java Edition Hosting Manager - CLI)
 # Works on Fedora, Ubuntu, Debian, Arch, Pop!_OS, etc.
 
 SMP_ROOT="${SMP_ROOT:-$HOME/Games/minecraft/my_mc_server}"
@@ -50,7 +50,7 @@ mkdir -p "$SHARE_BASE" "$STATE_BASE" "$LOCAL_BIN" "$SYSTEMD_USER_DIR"
 
 echo
 echo "=========================================================="
-echo "  General MC Host Manager - Linux Setup"
+echo "  mcjehm-cli — Minecraft Java Edition Hosting Manager (Linux Setup)"
 echo "=========================================================="
 echo "  Host Name:    $NODE_NAME ($NODE_ID)"
 echo "  Arch:         $(uname -m)"
@@ -211,6 +211,7 @@ rm -rf "$REPO_INSTALL"
 mkdir -p "$REPO_INSTALL"
 cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
 install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
+ln -sf "$LOCAL_BIN/mcserver" "$LOCAL_BIN/mcjehm-cli"
 
 if [[ ":$PATH:" != *":$LOCAL_BIN:"* ]]; then
     for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
@@ -268,7 +269,7 @@ fi
 # 8. Install & start systemd --user service (with fallback)
 cat > "$SYSTEMD_USER_DIR/mc-host-agent.service" <<EOF
 [Unit]
-Description=MC Host Manager Multi-Host Peer & Sync Agent
+Description=mcjehm-cli (Minecraft Java Edition Hosting Manager) Peer & Sync Agent
 After=network-online.target
 
 [Service]

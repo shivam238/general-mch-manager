@@ -1,4 +1,4 @@
-# Setup Guide — General MC Host Manager (Linux & Windows)
+# Setup Guide — `mcjehm-cli` (Minecraft Java Edition Hosting Manager - CLI)
 
 ## 1. Install on Primary Host (Server Creator)
 

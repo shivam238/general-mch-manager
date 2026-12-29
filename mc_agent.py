@@ -1,4 +1,4 @@
-"""Lightweight headless MC Host Manager peer & local runner agent."""
+"""Lightweight headless mcjehm-cli peer & local runner agent."""
 from __future__ import annotations
 
 import os

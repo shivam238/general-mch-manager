@@ -1,5 +1,5 @@
 @echo off
-title MC Host Manager - Complete Uninstall ^& Cleanup
+title mcjehm-cli - Complete Uninstall ^& Cleanup
 set "SELF=%~f0"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -Encoding UTF8 -LiteralPath $env:SELF; Invoke-Expression ($t -split ('#PS' + '_START'),2)[1]"
 echo.
@@ -25,7 +25,7 @@ if (Test-Path -LiteralPath $cfgPath) {
 
 Write-Host ''
 Write-Host '================================================================' -ForegroundColor Yellow
-Write-Host '  MC Host Manager - Complete Windows Uninstall & Cleanup        ' -ForegroundColor Yellow
+Write-Host '  mcjehm-cli - Complete Windows Uninstall & Cleanup               ' -ForegroundColor Yellow
 Write-Host '================================================================' -ForegroundColor Yellow
 Write-Host "Yeh remove karega:" -ForegroundColor White
 Write-Host "  - MC-Host-Agent background task & running agent process"
@@ -33,7 +33,7 @@ Write-Host "  - $installBase (mcserver CLI, config, secret tokens, portable Pyth
 Write-Host "  - User PATH entry + Windows Firewall rules (if Admin)"
 Write-Host "  - Temp setup/sync leftover files"
 Write-Host ''
-if ((Read-Host 'Type YES to uninstall MC Host Manager') -ne 'YES') {
+if ((Read-Host 'Type YES to uninstall mcjehm-cli') -ne 'YES') {
     Write-Host 'Cancelled.'
     return
 }
@@ -96,7 +96,7 @@ try {
 } catch {}
 
 # 3. Remove Windows Firewall rules (if elevated)
-Write-Host '[2/5] Removing MC Host Manager Windows Firewall rules...' -ForegroundColor Cyan
+Write-Host '[2/5] Removing mcjehm-cli Windows Firewall rules...' -ForegroundColor Cyan
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin) {
     foreach ($ruleName in @('MC-Host-Manager-Java-TCP', 'MC-Host-Manager-VoiceChat-UDP', 'MC-Host-Manager-Agent-TCP')) {
@@ -163,7 +163,7 @@ if (Test-Path -LiteralPath $smpRoot) {
 
 Write-Host ''
 Write-Host '================================================================' -ForegroundColor Green
-Write-Host '  MC Host Manager Uninstall Complete!                           ' -ForegroundColor Green
+Write-Host '  mcjehm-cli Uninstall Complete!                                ' -ForegroundColor Green
 Write-Host '================================================================' -ForegroundColor Green
 Write-Host '  Note: Shared tools (Java, Python, Tailscale, Playit.gg) ko touch'
 Write-Host '  nahi kiya gaya hai - unhe Settings -> Apps se hata sakte ho.'
