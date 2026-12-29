@@ -429,36 +429,82 @@ def perform_handover_to_me(
             return False, "Local Minecraft is already running on this PC.", own
 
         owner_id = str(expected_owner_id or own.get("owner_id") or "")
+        # In 3+ host P2P clusters, a peer's local ownership pointer can be stale after another
+        # pair transferred hosting. Scan reachable peers for any strictly newer epoch first.
+        if not expected_owner_id:
+            best_epoch = int(own.get("epoch") or 1)
+            best_owner = owner_id
+            best_owner_name = str(own.get("owner_name") or owner_id)
+            for pid in sorted((cfg.get("peers") or {}).keys()):
+                ok_scan, _, scan_data = query_peer_status(cfg, pid, timeout=2.5)
+                if not ok_scan:
+                    continue
+                s_own = scan_data.get("ownership") or {}
+                try:
+                    s_epoch = int(s_own.get("epoch") or 0)
+                except (TypeError, ValueError):
+                    s_epoch = 0
+                s_owner = str(s_own.get("owner_id") or "").strip()
+                if s_owner and s_epoch > best_epoch:
+                    best_epoch = s_epoch
+                    best_owner = s_owner
+                    best_owner_name = str(s_own.get("owner_name") or s_owner)
+            if best_owner and best_owner != owner_id and best_epoch > int(own.get("epoch") or 1):
+                own["epoch"] = best_epoch
+                own["owner_id"] = best_owner
+                own["owner_name"] = best_owner_name
+                save_ownership(own)
+                owner_id = best_owner
+
         if owner_id == my_id:
             safety = evaluate_local_start_safety(cfg, own, local_rt)
             if safety["can_start"]:
                 return True, "This machine is already the verified exclusive host.", own
             return False, safety["reason"], own
 
-        # Step 1-2: Reach current owner (never assume inactive when unreachable!)
-        progress(5, f"Checking current host '{owner_id}'...")
-        ok_p, msg_p, pdata = query_peer_status(cfg, owner_id, timeout=8.0)
-        if not ok_p:
-            return (
-                False,
-                f"FAIL-CLOSED: Current host '{owner_id}' is unreachable ({msg_p}).\n"
-                "Cannot confirm Minecraft is stopped or synchronize latest world data.\n"
-                "If the other PC is off/disconnected, bring it online first, OR if it suffered a fatal crash and is confirmed OFF, run: mcserver recover --confirm-peer-offline",
-                own,
-            )
+        # Step 1-2: Reach current owner, following any higher-epoch owner redirect across 3+ peers
+        seen_hops: set[str] = set()
+        max_hops = max(5, len(cfg.get("peers") or {}) + 2)
+        pdata: dict[str, Any] = {}
+        endpoint = ""
+        p_own: dict[str, Any] = {}
+        p_epoch = int(own.get("epoch") or 1)
+        for _ in range(max_hops):
+            if owner_id == my_id:
+                safety = evaluate_local_start_safety(cfg, own, local_rt)
+                if safety["can_start"]:
+                    return True, "This machine is already the verified exclusive host.", own
+                return False, safety["reason"], own
+            if owner_id in seen_hops:
+                return False, f"Owner redirect loop detected involving '{owner_id}'.", own
+            seen_hops.add(owner_id)
+            progress(5, f"Checking current host '{owner_id}'...")
+            ok_p, msg_p, pdata = query_peer_status(cfg, owner_id, timeout=8.0)
+            if not ok_p:
+                return (
+                    False,
+                    f"FAIL-CLOSED: Current host '{owner_id}' is unreachable ({msg_p}).\n"
+                    "Cannot confirm Minecraft is stopped or synchronize latest world data.\n"
+                    "If the other PC is off/disconnected, bring it online first, OR if it suffered a fatal crash and is confirmed OFF, run: mcserver recover --confirm-peer-offline",
+                    own,
+                )
 
-        endpoint = str(pdata.get("_endpoint") or "")
-        p_own = pdata.get("ownership") or {}
-        p_epoch = int(p_own.get("epoch") or 1)
-        p_owner = str(p_own.get("owner_id") or owner_id)
-        if p_owner != owner_id:
-            # Update local view if peer had newer epoch pointing elsewhere
-            if p_epoch > int(own.get("epoch") or 1):
+            endpoint = str(pdata.get("_endpoint") or "")
+            p_own = pdata.get("ownership") or {}
+            p_epoch = int(p_own.get("epoch") or 1)
+            p_owner = str(p_own.get("owner_id") or owner_id)
+            if p_owner == owner_id:
+                break
+            if p_epoch >= int(own.get("epoch") or 1):
                 own["epoch"] = p_epoch
                 own["owner_id"] = p_owner
                 own["owner_name"] = p_own.get("owner_name") or p_owner
                 save_ownership(own)
-            return False, f"Peer reports owner is '{p_owner}' (epoch {p_epoch}). Retry handover targeting '{p_owner}'.", own
+                owner_id = p_owner
+                continue
+            return False, f"Conflicting ownership reported by '{owner_id}' ({p_owner} @ epoch {p_epoch}).", own
+        else:
+            return False, f"Could not resolve authoritative owner within {max_hops} hops.", own
 
         # Reuse transfer_id if resuming an interrupted transfer for this epoch
         reuse_tid = ""
