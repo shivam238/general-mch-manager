@@ -157,15 +157,46 @@ Every sync hashes the entire persistent `server_dir` — **not just `world/`**:
 
 ---
 
-## 6. Security & Access Control
+## 6. Multi-Server Management (Multiple Worlds / Groups on One PC)
 
-- **Authenticated P2P & Coordinator API:** All cluster HTTP endpoints verify HMAC-SHA256 request signatures (`X-MC-Cluster-Timestamp`, `X-MC-Cluster-Nonce`, `X-MC-Cluster-Signature`) using `cluster_secret` with replay/timestamp skew rejection.
-- **Console Lockout Policy (`allow_console`):** By default on Linux creator setups `allow_console` is `true`, while friend joins / Windows default to `false` (blocking `mcserver console` and `/v1/local/console/*` with HTTP `403`).
-- **Member Revocation (`mcserver kick`):** Rotates `cluster_secret` immediately and pushes the new secret to surviving online peers + marks the revoked peer so old credentials fail with HTTP `401`/`403`.
+You can manage **multiple independent Minecraft servers** from the same PC without mixing worlds, ports, agents, or Cloud data:
+
+1. **Adding a second server (`--new-profile`):**
+   - Run `mcserver setup` (and choose new profile / pass `--new-profile --profile skyblock`).
+   - Or run `mcserver pair-join "<token>"` for a different cluster — `mcserver` detects your existing setup, automatically migrates legacy root configs into `profiles/<cluster_id>/`, allocates the next free `agent_port` (`7843+`), and sets an isolated `cloud_prefix = clusters/<cluster_id>/` if you reuse the same Azure Blob container.
+2. **Switching or targeting servers:**
+   - `mcserver servers` — lists all profiles, active `*` marker, `cluster_id`, MC state, agent status, game port, and `server_dir`.
+   - `mcserver use <profile>` — switches the default active server profile.
+   - `mcserver --server <profile> <command>` (or `-s <profile>`) — runs any single command (`on`, `off`, `status`, `pair-init`, `backup`, etc.) against a specific profile without changing your default.
+3. **Safety guards:**
+   - Starting a second profile on an `mc_port` already bound by another running server aborts cleanly **before** acquiring a Cloud lock or touching peer ownership.
+   - `mcserver server-remove <profile>` refuses to remove a profile while Minecraft is running on it, cleanly stops its idle agent, and **never deletes your Minecraft world or server files on disk**.
 
 ---
 
-## 7. Configuration Reference (`cluster_config.json`)
+## 7. Security, Roles & Permissions Model
+
+- **Authenticated P2P & Coordinator API:** All cluster HTTP endpoints verify HMAC-SHA256 request signatures (`X-MC-Cluster-Timestamp`, `X-MC-Cluster-Nonce`, `X-MC-Cluster-Signature`) using `cluster_secret` with replay/timestamp skew rejection (`±120s`).
+- **Console Lockout Policy (`allow_console`):** By default on Linux creator setups `allow_console` is `true`, while friend joins / Windows default to `false` (blocking `mcserver console` and `/v1/local/console/*` with HTTP `403`). Creators can override per invite with `--allow-friends-console`.
+- **What Trusted Peers vs. Storage Owner Control:**
+  - **All paired members:** share the cluster secret so any friend can run `on`, `off`, `status`, `handover`, `backup`, `restore`, `leave`, `pair-init`, or `recover --confirm-peer-offline`. Note that `recover` **actively probes the current owner first and refuses** if that host is still online.
+  - **Cloud deletion (`mcserver cloud-cleanup`):** Any host can run `--dry-run` to preview stale snapshots, while actually deleting Azure blobs requires `az` CLI credentials (or a delete-capable SAS) typically held only by the Azure storage owner.
+  - **Master Cloud & Network Control:** Only the Cloudflare/Azure/Tailscale account owner can rotate `CLUSTER_SECRET` on the Worker, replace the Azure container SAS URL, or unshare a machine in Tailscale Admin (`mcserver kick <node_id>` automates local peer removal + online secret rotation and prints the exact Worker/Azure steps if Cloud Mode is active).
+
+---
+
+## 8. Crash & Mid-Session Laptop-Close Recovery
+
+- **If a host closes their laptop lid or loses power while Minecraft is running:**
+  The lock stays `running` / `dirty` on the Coordinator, so other friends get a **fail-closed** stop preventing world divergence.
+  - **Normal recovery:** When that host boots back up, `mc_agent.py` starts automatically; either `mcserver on` on a friend's PC syncs via live P2P handover (if MC stopped cleanly) or the host runs `mcserver off` / `mcserver sync-push`.
+  - **Hardware failure recovery:** After physically confirming the old PC is powered OFF, run `mcserver recover --confirm-peer-offline` to advance the epoch and recover hosting (note: unsynced changes made strictly after the last Cloud/P2P sync stay on the unreachable disk).
+- **If network disconnects mid-download (`mcserver on` / `handover`):**
+  Files write to `.mc-sync-staging/<transfer_id>/` as `.part` files and swap into your server directory **only after 100% SHA-256 verification** (with rollback staging protection). Re-running `mcserver on` resumes cleanly from already verified files.
+
+---
+
+## 9. Configuration Reference (`cluster_config.json`)
 
 Stored under `%LOCALAPPDATA%\mc-host-manager\` (Windows) or `~/.local/state/mc-host-manager/` (Linux). Single-server installs use root `cluster_config.json`; multi-server setups store isolated configs in `profiles/<profile>/cluster_config.json` (plus `active_profile.txt`), auto-assigning separate `agent_port` (`7842`, `7843`, ...) and isolated Azure `cloud_prefix` (`clusters/<cluster_id>`) when sharing a container.
 
@@ -188,7 +219,7 @@ Stored under `%LOCALAPPDATA%\mc-host-manager\` (Windows) or `~/.local/state/mc-h
 
 ---
 
-## 8. Troubleshooting & Clean Uninstall
+## 10. Troubleshooting & Clean Uninstall
 
 - **401 HMAC / Timestamp skew on dual-boot Windows:**
   Sync Windows clock to UTC internet time: run `w32tm /resync /force` as Administrator (or click **Sync now** in Windows Settings → Date & time).

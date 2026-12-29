@@ -1,81 +1,132 @@
-# General MC Host Manager
+# General MC Host Manager (`mcserver`)
 
-Cross-platform (**Linux + Windows**) shared multi-host Minecraft server manager with single-active-host locking, safe verified delta synchronization, automated backups/restores, and a guided **Setup Wizard**.
+Cross-platform (**Linux + Windows 10/11**) multi-host Minecraft server manager with **single-active-host locking**, **verified delta synchronization**, **multi-server profiles**, **fast changes-only pre-sync backups**, and a guided **Setup Wizard**.
 
-Built so **2, 3, or any number of trusted friends** (on Linux or Windows) can safely host the **same** Minecraft Java/modded/Paper/Fabric/Forge world using familiar terminal commands (`mcserver on`, `mcserver off`, `mcserver status`, `mcserver backup`, `mcserver restore`) without ever running two copies at once or corrupting world files.
+Built so **2, 3, or any number of trusted friends** (mixing Linux and Windows) can share and co-host the **exact same Minecraft server**—Vanilla, Paper, Purpur, Fabric, Cardboard, Forge, or NeoForge—using simple commands (`mcserver on`, `mcserver off`, `mcserver status`, `mcserver backup`, `mcserver restore`) without ever running two copies at once or corrupting world saves.
 
 ---
 
-## Features
+## Why Use This?
 
-- **Interactive Friendly Setup Wizard (`mcserver wizard` / `mcserver setup`):**
-  - Guides you step-by-step to **create a new cluster** (auto-detecting existing server folders, `.jar` files, `server.properties` ports, RAM, and `start.sh`/`start.bat`) or **join a friend's cluster** with a single invite token.
-- **True Cross-Platform CLI (`Linux` + `Windows 10/11`):**
-  - Same `mcserver` commands on Bash, PowerShell, and CMD.
-  - Background `mc_agent.py` runs via `systemd --user` on Linux or Scheduled Task on Windows.
-- **Single-Active-Host Safety (Fail-Closed):**
-  - Guarantees two friends cannot start the same server simultaneously.
-  - Uses local OS locks + HMAC-SHA256 signed peer heartbeats + epoch fences (and optional atomic Cloudflare Durable Object lock in Cloud Mode).
-  - Never assumes an unreachable host is stopped.
+- **No 24/7 paid hosting needed:** Whoever wants to play starts the server on their own PC.
+- **No world corruption / split-brain:** Only **one host** can hold the active lock at any time (fail-closed).
+- **Zero manual ZIPping or file copying:** World saves, `mods/`, `plugins/`, `config/`, `server.properties`, and JARs sync incrementally by SHA-256 hash—unchanged files are skipped in milliseconds.
+- **Play even if your friend's PC is OFF (Cloud Mode):** When enabled with Cloudflare Worker + Azure Blob Storage, the latest snapshot stays in Cloud so anyone in the group can boot the server anytime.
+- **Run multiple independent servers on one PC:** Keep separate profiles (`alpha-smp`, `skyblock-smp`, etc.) with isolated configs, ports, and Cloud prefixes.
+
+---
+
+## How It Works
+
+Every host runs a lightweight local background daemon (`mc_agent.py` on port `7842+`). When you run `mcserver on` or `mcserver off`, the CLI coordinates with peers and (when configured) your Cloudflare Durable Object lock + Azure Blob container:
+
+```mermaid
+flowchart LR
+    CLI["mcserver CLI (mc_cli.py)"] --> Agent["mc_agent.py Daemon (:7842+)"]
+    Agent --> MC["Minecraft Java + Tailscale / Playit.gg"]
+    Agent --> Watcher["OfflineAutoSyncWatcher (30s idle check)"]
+    Agent <-->|"HMAC-SHA256 P2P Sync"| Peer["Friends' mc_agent.py"]
+    Agent <-->|"Atomic Epoch Lock"| CF["Cloudflare Worker + Durable Object"]
+    Agent <-->|"Delta Objects & Manifests"| AZ["Azure Blob Storage"]
+```
+
+### Step-by-Step Lifecycle
+
+1. **`mcserver on` (Starting on your PC):**
+   - Checks local `mc_port` conflicts **before** touching any cluster lock.
+   - Checks Cloudflare DO lock & reachable peers in parallel (`query_peers_parallel`).
+   - If another friend is still running Minecraft (or is online with unpushed offline mod edits), triggers a **live P2P handover**: gracefully saves & stops their server, pulls only changed files into a temporary staging folder, verifies every SHA-256 checksum, creates a fast **Delta Pre-Sync Backup** (`pre-sync-delta-*.tar.gz`) of overwritten/deleted files, and transfers exclusive ownership (`epoch + 1`).
+   - If the previous host's PC is **OFF** and Cloud Mode is synced, pulls only changed objects from Azure Blob (`24` parallel download threads) and acquires the Cloud lock.
+   - Launches Java + chosen networking providers (`Tailscale`, `Playit.gg`, or `Azure / SSH Relay`).
+2. **While Stopped (`OfflineAutoSyncWatcher`):**
+   - If the current owner adds/edits mods or configs while Minecraft is stopped, the lightweight `mc_agent.py` watcher detects the settled change via fast `os.scandir` + `(size, mtime_ns)` stat cache and pushes the delta to Cloud automatically.
+3. **`mcserver off` / `mcserver stop` (Finishing your session):**
+   - Sends `save-all` + `stop` to Minecraft, cleans up Playit/relay while **preserving your personal Tailscale connection**, optionally creates a full verified backup, pushes updated files to Cloud, and marks the cluster `stopped | synced`.
+
+### Crash / Mid-Session Laptop-Close Protection (Fail-Closed)
+
+- **Mid-transfer cut / Wi-Fi drop:** Incoming files download into `.mc-sync-staging/` as `.part` files and only swap into your server directory once **100%** of SHA-256 hashes verify. Re-running `mcserver on` resumes cleanly from verified staged files.
+- **Previous host shut lid without `mcserver off`:** The cluster refuses to let another host start un-synced (preventing split-brain) until the previous host comes back online or runs `mcserver sync-push`. If a PC suffered permanent hardware loss and is physically confirmed OFF, `mcserver recover --confirm-peer-offline` provides break-glass recovery.
+
+---
+
+## Key Features
+
+- **Cross-Platform Installer (`setup.sh` & `setup.bat`):** Sets up Python `3.10+`, dependencies (`requests`, `psutil`), Java check, signed `playit` binary auto-download, Tailscale guidance/checks, firewall rules, background service (`systemd --user` on Linux / Scheduled Task on Windows), Windows dual-boot UTC clock check (`w32tm`), and `mcserver` on `PATH`.
 - **Two Coordination Modes:**
-  1. **P2P Direct Sync via Tailscale (100% Free, zero cloud accounts):** When Friend B runs `mcserver on`, Friend A gracefully stops, creates a verified `.tar.gz` + `.sha256` backup, transfers only changed files with SHA-256 verification, and transfers exclusive ownership.
-  2. **Always-On Cloud Mode (Cloudflare Worker + Azure Blob Storage):** Any friend can host even when all other friends' PCs are **turned OFF**. `mcserver off` pushes verified file deltas to Azure Blob and updates the Cloudflare Durable Object lock; the next host pulls only changed chunks and acquires the lock. Includes safe manifest-aware `mcserver cloud-cleanup`.
-- **Multi-Host Mesh (`2, 3, 4+` friends):**
-  - Universal invite tokens (`mcserver pair-init --invite`) + automatic peer endpoint discovery (`mcserver peers`, `mcserver peer-add`, `mcserver peer-remove`).
-- **One-Click Clean Uninstall:**
-  - `uninstall.sh` (Linux) / `uninstall.bat` (Windows) removes services, firewall rules, PATH entries, and config safely (with a running-server safety guard and optional `DELETE-WORLD` prompt).
+  1. **P2P Direct via Tailscale** *(100% free, zero cloud accounts required)*
+  2. **Always-On Cloud Mode** *(Cloudflare Worker Durable Object + Azure Blob Storage — host anytime even when friends are offline)*
+- **Multi-Server Profile Support:** `mcserver setup --new-profile`, `mcserver servers`, `mcserver use <profile>`, and `--server <name>` / `-s <name>`. Auto-migrates single-server configs, allocates unique `agent_port`s, and isolates shared Azure containers with `cloud_prefix = clusters/<cluster_id>/`.
+- **Fast Verified Backups & Restores:**
+  - Instant **Delta Pre-Sync Backups** (`pre-sync-delta-*.tar.gz`) before incoming syncs (`--no-backup` to skip)
+  - Full `.tar.gz` + `.sha256` snapshots via `mcserver backup` & atomic rollback restore via `mcserver restore`
+  - Safe manifest-aware Azure cleanup via `mcserver cloud-cleanup --keep N --dry-run`
+- **Security & Moderation:**
+  - All P2P & Cloud HTTP requests use HMAC-SHA256 signatures + timestamp/nonce replay protection (`±120s`).
+  - Invited Windows friends have `mcserver console` disabled by default (`allow_console: false`) unless explicitly enabled (`--allow-friends-console`).
+  - `mcserver kick <node_id>` revokes peer access and rotates `cluster_secret` across remaining online peers; `mcserver leave` cleanly disconnects a host without deleting local worlds.
 
 ---
 
 ## Quick Start
 
-### 1. Clone / Download
+### 1. Clone the Repository
 
 ```bash
 git clone https://github.com/shivam238/general-mch-manager.git
 cd general-mch-manager
 ```
 
-### 2. Run Setup + Friendly Wizard
+### 2. Run the Installer + Friendly Setup Wizard
 
-**On Linux (Fedora, Ubuntu, Debian, Arch, etc.):**
-```bash
-bash setup.sh
-```
+- **On Linux (Fedora, Ubuntu, Debian, Arch, etc.):**
+  ```bash
+  bash setup.sh
+  ```
+- **On Windows 10 / 11:**
+  Double-click **`setup.bat`** (prompts UAC once for Firewall rules, Scheduled Task, Tailscale & clock sync) *or run in PowerShell:*
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File windows\install-windows.ps1
+  ```
 
-**On Windows 10 / 11:**
-Right-click `setup.bat` -> **Run as administrator** *(or run in PowerShell: `powershell -ExecutionPolicy Bypass -File windows\install-windows.ps1`)*.
+### 3. Create or Join a Cluster
 
-The installer automatically checks/installs Python 3.10+, `requests`, Java 21+, **Tailscale**, firewall rules, `mcserver` on PATH, the background agent service, and starts **`mcserver wizard`**.
+- **Primary Host:** Pick **`[1] Create a NEW shared Minecraft server cluster`** in `mcserver wizard`, confirm your server directory/JAR/ports, and send the generated command to your friends:
+  ```bash
+  mcserver pair-join "MCHOST-PAIR-v1:..."
+  ```
+- **Friends (`2nd`, `3rd`, `4th+` hosts):** Run the installer on their PC, choose **`[2] Join an EXISTING friend's cluster`** (or run `mcserver pair-join "<token>"`), then verify connectivity with `mcserver status`.
 
 ---
 
-## Common Commands
+## Essential Commands
 
 | Command | Purpose |
 |---|---|
-| `mcserver wizard` | Interactive Setup Wizard (reconfigure anytime) |
-| `mcserver on` | Interactive startup mode/provider menu |
-| `mcserver on local` | Start server locally (`localhost` + LAN) |
-| `mcserver on crossplay [playit\|tailscale\|relay\|full]` | Start with public / Tailscale connectivity |
-| `mcserver off` | Graceful stop + backup prompt + Cloud sync (if configured) |
-| `mcserver restart` / `mcserver full restart` | Restart server preserving active providers |
-| `mcserver status` | Show local server, Cloud lock, ports, & all peers |
-| `mcserver backup` | Create verified `.tar.gz` + `.sha256` backup |
-| `mcserver restore [archive\|index]` | Verify & restore any local `.tar.gz` backup |
-| `mcserver console` | Attach to live console (respects `allow_console` policy) |
+| `mcserver wizard` / `setup` | Run interactive Setup Wizard (new cluster or friend join) |
+| `mcserver on` | Interactive mode & provider selector menu |
+| `mcserver on local [--no-backup]` | Start locally (`localhost` + LAN IP only) |
+| `mcserver on crossplay [providers...]` | Start with `tailscale`, `playit`, `azure`/`relay`, or `full` |
+| `mcserver on public [--no-backup]` | Start with Playit.gg + Tailscale together |
+| `mcserver off` / `stop` | Graceful save + stop, clean up providers, optional backup, & Cloud push |
+| `mcserver restart` / `full restart` | Restart server preserving active providers |
+| `mcserver status` | Boxed status dashboard (host, lock, ports, Cloud state, online peers) |
+| `mcserver backup` / `restore [index]` | Create full verified backup or restore any Full / Delta backup |
+| `mcserver servers` / `use <profile>` | List server profiles or switch active server (`--server <name>` for one-shot) |
+| `mcserver server-remove <profile>` | Remove a saved profile (preserves Minecraft world files on disk) |
 | `mcserver pair-init [--invite\|--append]` | Generate a multi-host invite token |
-| `mcserver pair-join "<token>"` | Join a cluster with an invite token |
-| `mcserver peers` / `peer-add` / `peer-remove` | Inspect or manage multi-host peers |
-| `mcserver sync-push` | Push stopped local state to Cloud |
-| `mcserver cloud-cleanup [--keep 5] [--dry-run]` | Prune stale cloud snapshots beyond latest N |
-| `mcserver recover --confirm-peer-offline` | Break-glass recovery if a host died permanently |
+| `mcserver pair-join "<token>"` | Join a cluster (auto-creates a separate profile if you already host another) |
+| `mcserver peers` / `peer-add` / `peer-remove` | Inspect or edit cluster peer list |
+| `mcserver kick <id>` / `leave` | Revoke peer + rotate cluster secret, or leave cleanly |
+| `mcserver sync-push` / `cloud-cleanup` | Manually push stopped state or prune old Azure snapshots (`--dry-run` ok) |
+| `mcserver recover --confirm-peer-offline` | Break-glass ownership recovery if previous owner hardware died |
+| `mcserver help` | Show categorized in-terminal command reference |
 
 ---
 
 ## Documentation & License
 
-- Complete User & Technical Reference: [GUIDE.md](GUIDE.md)
-- Detailed setup & Cloud deployment guide: [SETUP.md](SETUP.md)
-- Cloudflare Worker + Durable Object source: [cloudflare_worker/worker.js](cloudflare_worker/worker.js)
-- License: MIT ([LICENSE.md](LICENSE.md))
+- **Complete User Manual & Technical Reference:** [GUIDE.md](GUIDE.md)
+- **Cloudflare Worker + Azure Blob Setup Guide:** [SETUP.md](SETUP.md)
+- **Cloudflare Worker Source:** [cloudflare_worker/worker.js](cloudflare_worker/worker.js)
+- **License:** MIT ([LICENSE.md](LICENSE.md))
