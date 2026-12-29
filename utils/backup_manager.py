@@ -654,7 +654,7 @@ def create_timestamped_backup(
     keep: int = 5,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Optional[Path]:
-    server_path = Path(server_dir)
+    server_path = Path(server_dir).expanduser().resolve()
     backup_path = Path(backup_dir)
     backup_path.mkdir(parents=True, exist_ok=True)
 
@@ -778,7 +778,7 @@ def restore_backup(
         ok, _ = restore_tar_backup(p, server_dir, progress_cb=progress_cb)
         return ok
 
-    server_path = Path(server_dir)
+    server_path = Path(server_dir).expanduser().resolve()
     if not p.exists() or not p.is_file():
         return False
     try:

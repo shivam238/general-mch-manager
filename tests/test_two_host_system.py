@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -1340,7 +1341,7 @@ class TwoHostSystemTests(unittest.TestCase):
 
             r_stat = subprocess.run(["bash", str(wrapper), "status"], env=save_cluster_config_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_stat.returncode, 0, r_stat.stderr)
-            self.assertIn("PROVIDERS (Linux)", r_stat.stdout)
+            self.assertIn(f"PROVIDERS ({platform.system()})", r_stat.stdout)
 
 
 if __name__ == "__main__":
