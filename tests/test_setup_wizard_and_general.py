@@ -32,6 +32,7 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             st_b = root / "state_b"
 
             with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st_a), "MC_PAIR_SKIP_AUTO_IP": "1"}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "mock")), \
                  mock.patch.object(setup_wizard, "collect_tailscale_info", return_value={"connected": False, "ipv4": ""}), \
                  mock.patch.object(setup_wizard, "get_lan_ipv4", return_value="192.168.1.10"):
                 buf = io.StringIO()
@@ -59,6 +60,7 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
 
             # Friend joins with token -> console disabled by default!
             with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st_b), "MC_PAIR_SKIP_AUTO_IP": "1"}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "mock")), \
                  mock.patch.object(setup_wizard, "collect_tailscale_info", return_value={"connected": False, "ipv4": ""}), \
                  mock.patch.object(setup_wizard, "get_lan_ipv4", return_value="192.168.1.25"):
                 rc2 = mc_cli.main([
@@ -108,6 +110,7 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             ])
 
             with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "mock")), \
                  mock.patch.object(setup_wizard, "collect_tailscale_info", return_value={"connected": False, "ipv4": "", "backend_state": "Stopped"}), \
                  mock.patch.object(setup_wizard, "get_lan_ipv4", return_value="10.0.0.5"), \
                  mock.patch("builtins.input", side_effect=lambda _p="": next(answers)):
@@ -180,7 +183,7 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             env["MC_CLUSTER_STATE_DIR"] = str(st)
             env["PYTHONPATH"] = str(repo)
             env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
-            return subprocess.run(["python3", cli, *args], env=env, capture_output=True, text=True, check=False)
+            return subprocess.run([sys.executable, cli, *args], env=env, capture_output=True, text=True, check=False)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -191,38 +194,34 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             (srv_a / "world").mkdir()
             (srv_a / "world" / "level.dat").write_bytes(b"WORLD")
 
-            self.assertEqual(run_cli(st_a, [
-                "wizard", "--role", "host", "--cluster", "KickTest",
-                "--my-name", "Admin", "--my-id", "admin-pc",
-                "--server-path", str(srv_a), "--non-interactive",
-            ]).returncode, 0)
-            c_a = json.loads((st_a / "cluster_config.json").read_text())
-            c_a["agent_port"] = 20841
-            (st_a / "cluster_config.json").write_text(json.dumps(c_a, indent=2))
-
+            st_a.mkdir(parents=True, exist_ok=True)
+            (st_a / "cluster_config.json").write_text(json.dumps({"agent_port": 20841}), encoding="utf-8")
             ea = os.environ.copy(); ea["MC_CLUSTER_STATE_DIR"] = str(st_a); ea["PYTHONPATH"] = str(repo)
-            ag_a = subprocess.Popen(["python3", agent_py], env=ea, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            ag_a = subprocess.Popen([sys.executable, agent_py], env=ea, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             time.sleep(0.8)
             ag_b = ag_c = None
             try:
+                self.assertEqual(run_cli(st_a, [
+                    "wizard", "--role", "host", "--cluster", "KickTest",
+                    "--my-name", "Admin", "--my-id", "admin-pc",
+                    "--server-path", str(srv_a), "--non-interactive",
+                ]).returncode, 0)
                 tok1 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", "20841", "--invite"]).stdout).group(1)
-                self.assertEqual(run_cli(st_b, ["wizard", "--role", "join", "--token", tok1, "--my-name", "Trusted", "--my-id", "trusted-pc", "--server-path", str(root / "srv_b"), "--non-interactive"]).returncode, 0)
-                c_b = json.loads((st_b / "cluster_config.json").read_text())
-                c_b["agent_port"] = 20842
-                (st_b / "cluster_config.json").write_text(json.dumps(c_b, indent=2))
+                st_b.mkdir(parents=True, exist_ok=True)
+                (st_b / "cluster_config.json").write_text(json.dumps({"agent_port": 20842}), encoding="utf-8")
                 eb = os.environ.copy(); eb["MC_CLUSTER_STATE_DIR"] = str(st_b); eb["PYTHONPATH"] = str(repo)
-                ag_b = subprocess.Popen(["python3", agent_py], env=eb, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                ag_b = subprocess.Popen([sys.executable, agent_py], env=eb, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 time.sleep(0.6)
+                self.assertEqual(run_cli(st_b, ["wizard", "--role", "join", "--token", tok1, "--my-name", "Trusted", "--my-id", "trusted-pc", "--server-path", str(root / "srv_b"), "--non-interactive"]).returncode, 0)
                 self.assertEqual(run_cli(st_a, ["peer-add", "--id", "trusted-pc", "--name", "Trusted", "--ip", "127.0.0.1:20842"]).returncode, 0)
 
                 tok2 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", "20841", "--invite"]).stdout).group(1)
-                self.assertEqual(run_cli(st_c, ["wizard", "--role", "join", "--token", tok2, "--my-name", "BadUser", "--my-id", "bad-pc", "--server-path", str(root / "srv_c"), "--non-interactive"]).returncode, 0)
-                c_c = json.loads((st_c / "cluster_config.json").read_text())
-                c_c["agent_port"] = 20843
-                (st_c / "cluster_config.json").write_text(json.dumps(c_c, indent=2))
+                st_c.mkdir(parents=True, exist_ok=True)
+                (st_c / "cluster_config.json").write_text(json.dumps({"agent_port": 20843}), encoding="utf-8")
                 ec = os.environ.copy(); ec["MC_CLUSTER_STATE_DIR"] = str(st_c); ec["PYTHONPATH"] = str(repo)
-                ag_c = subprocess.Popen(["python3", agent_py], env=ec, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                ag_c = subprocess.Popen([sys.executable, agent_py], env=ec, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 time.sleep(0.6)
+                self.assertEqual(run_cli(st_c, ["wizard", "--role", "join", "--token", tok2, "--my-name", "BadUser", "--my-id", "bad-pc", "--server-path", str(root / "srv_c"), "--non-interactive"]).returncode, 0)
                 self.assertEqual(run_cli(st_a, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", "127.0.0.1:20843"]).returncode, 0)
                 self.assertEqual(run_cli(st_b, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", "127.0.0.1:20843"]).returncode, 0)
 
@@ -265,6 +264,8 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                     if p is not None and p.poll() is None:
                         p.terminate()
                         p.wait(timeout=4)
+                    if p is not None and p.stdout is not None:
+                        p.stdout.close()
 
 
 if __name__ == "__main__":

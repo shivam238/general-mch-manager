@@ -422,7 +422,7 @@ if (-not (Test-Path $cfgPath)) {
         peers = @{}
         providers = @{}
     } | ConvertTo-Json -Depth 5
-    Set-Content -Path $cfgPath -Value $initCfg -Encoding UTF8
+    [System.IO.File]::WriteAllText($cfgPath, $initCfg, (New-Object System.Text.UTF8Encoding($false)))
     Write-Ok "Initialized cluster_config.json."
 }
 

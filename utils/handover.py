@@ -99,7 +99,7 @@ def _stop_local_minecraft_for_handover(
                 subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "save-all", "Enter"], check=False)
                 time.sleep(2)
                 subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "stop", "Enter"], check=False)
-        else:
+        elif mc_controller is None:
             # Fallback only when not running inside the active agent's ServerController
             agent_port = int(cfg.get("agent_port") or 7842)
             if requests is not None:

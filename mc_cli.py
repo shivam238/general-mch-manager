@@ -78,7 +78,6 @@ def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
     log_dir = Path(cfg["backups_dir"]).parent
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "mc-agent.log"
-    fh = open(log_path, "a", encoding="utf-8")
 
     creationflags = 0
     if os.name == "nt":
@@ -90,15 +89,16 @@ def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
         if pw.is_file():
             py_exe = str(pw)
 
-    subprocess.Popen(
-        [py_exe, str(agent_script)],
-        cwd=str(repo_root),
-        stdout=fh,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        creationflags=creationflags,
-        start_new_session=(os.name != "nt"),
-    )
+    with open(log_path, "a", encoding="utf-8") as fh:
+        subprocess.Popen(
+            [py_exe, str(agent_script)],
+            cwd=str(repo_root),
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            creationflags=creationflags,
+            start_new_session=(os.name != "nt"),
+        )
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         if _agent_alive(cfg):

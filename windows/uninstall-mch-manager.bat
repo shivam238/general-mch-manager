@@ -1,7 +1,7 @@
 @echo off
-title MC Host Manager - Complete Uninstall & Cleanup
+title MC Host Manager - Complete Uninstall ^& Cleanup
 set "SELF=%~f0"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -LiteralPath $env:SELF; Invoke-Expression ($t -split ('#PS' + '_START'),2)[1]"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -Encoding UTF8 -LiteralPath $env:SELF; Invoke-Expression ($t -split ('#PS' + '_START'),2)[1]"
 echo.
 pause
 exit /b
@@ -39,9 +39,13 @@ if ((Read-Host 'Type YES to uninstall MC Host Manager') -ne 'YES') {
 }
 
 # 1. Safety guard: block if Minecraft is still running locally
+$mcPort = 25565
+if ($cfgJson -and $cfgJson.mc_port) {
+    try { $mcPort = [int]$cfgJson.mc_port } catch {}
+}
 $mcPortOpen = $false
 try {
-    $mcPortOpen = [bool](Get-NetTCPConnection -LocalPort 25565 -State Listen -ErrorAction SilentlyContinue)
+    $mcPortOpen = [bool](Get-NetTCPConnection -LocalPort $mcPort -State Listen -ErrorAction SilentlyContinue)
 } catch {}
 
 $javaRunning = $false
@@ -85,7 +89,7 @@ try {
 }
 
 try {
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and ($_.CommandLine -like '*mc_agent.py*' -or $_.CommandLine -like '*mc-host-manager*') } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 1
@@ -131,7 +135,7 @@ if (Test-Path -LiteralPath $installBase) {
     }
 }
 
-foreach ($glob in @('mc-host-manager*', 'mch-*', 'agy*', 'antigravity*')) {
+foreach ($glob in @('mc-host-manager*', 'mch-*')) {
     Get-ChildItem -Path $env:TEMP -Filter $glob -ErrorAction SilentlyContinue | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -162,5 +166,5 @@ Write-Host '================================================================' -F
 Write-Host '  MC Host Manager Uninstall Complete!                           ' -ForegroundColor Green
 Write-Host '================================================================' -ForegroundColor Green
 Write-Host '  Note: Shared tools (Java, Python, Tailscale, Playit.gg) ko touch'
-Write-Host '  nahi kiya gaya hai — unhe Settings -> Apps se hata sakte ho.'
+Write-Host '  nahi kiya gaya hai - unhe Settings -> Apps se hata sakte ho.'
 Write-Host '  Ab naya terminal kholne par `mcserver` band milega.'

@@ -99,13 +99,13 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
 
     try:
         import psutil
-        for proc in psutil.process_iter(["pid", "name", "cmdline", "cwd"]):
+        for proc in psutil.process_iter(["pid", "name"]):
             try:
                 name = str(proc.info.get("name") or "").lower()
                 if "java" not in name:
                     continue
-                cwd = str(proc.info.get("cwd") or "").lower()
-                cmd = " ".join(proc.info.get("cmdline") or []).lower()
+                cwd = str(proc.cwd() or "").lower()
+                cmd = " ".join(proc.cmdline() or []).lower()
                 if server_str and (cwd == server_str or server_str in cmd):
                     pids.append(int(proc.info["pid"]))
                 elif not cwd and jar_low and jar_low in cmd:

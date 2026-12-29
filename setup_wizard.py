@@ -131,12 +131,13 @@ def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram
         bat = server_dir / "start.bat"
         if not bat.exists():
             bat.write_text(
-                "@echo off\r\n"
-                "cd /d \"%~dp0\"\r\n"
-                f"if \"%MIN_RAM%\"==\"\" set \"MIN_RAM={min_ram}\"\r\n"
-                f"if \"%MAX_RAM%\"==\"\" set \"MAX_RAM={max_ram}\"\r\n"
-                f"java -Xms%MIN_RAM% -Xmx%MAX_RAM% -XX:+UseG1GC -jar {jar_name} nogui\r\n",
+                "@echo off\n"
+                "cd /d \"%~dp0\"\n"
+                f"if \"%MIN_RAM%\"==\"\" set \"MIN_RAM={min_ram}\"\n"
+                f"if \"%MAX_RAM%\"==\"\" set \"MAX_RAM={max_ram}\"\n"
+                f"java -Xms%MIN_RAM% -Xmx%MAX_RAM% -XX:+UseG1GC -jar {jar_name} nogui\n",
                 encoding="ascii",
+                newline="\r\n",
             )
     else:
         sh = server_dir / "start.sh"

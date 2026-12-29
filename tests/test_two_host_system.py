@@ -730,27 +730,38 @@ class TwoHostSystemTests(unittest.TestCase):
             mc_port = _free_port()
             agent_port = _free_port()
 
-            # Mock start.sh that binds mc_port, logs Minecraft Done line, and exits cleanly on "stop"
-            start_sh = srv_dir / "start.sh"
-            start_sh.write_text(
-                "#!/usr/bin/env bash\n"
-                f"exec {sys.executable} -u -c \"\n"
-                "import socket, sys, threading\n"
+            # Mock start script that binds mc_port, logs Minecraft Done line, and exits cleanly on "stop"
+            mock_py = srv_dir / "mock_mc.py"
+            mock_py.write_text(
+                "import socket, sys\n"
                 "s = socket.socket()\n"
                 "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
                 f"s.bind(('127.0.0.1', {mc_port}))\n"
                 "s.listen(5)\n"
-                "print('[Server thread/INFO]: Done (0.500s)! For help, type \\\"help\\\"', flush=True)\n"
+                "print('[Server thread/INFO]: Done (0.500s)! For help, type \"help\"', flush=True)\n"
                 "for line in sys.stdin:\n"
                 "    cmd = line.strip()\n"
                 "    print(f'CMD:{cmd}', flush=True)\n"
                 "    if cmd == 'stop':\n"
                 "        break\n"
-                "s.close()\n"
-                "\"\n",
+                "s.close()\n",
                 encoding="utf-8",
             )
-            start_sh.chmod(0o755)
+            if os.name == "nt":
+                start_bat = srv_dir / "start.bat"
+                start_bat.write_text(
+                    "@echo off\r\n"
+                    f'"{sys.executable}" -u "%~dp0mock_mc.py"\r\n',
+                    encoding="utf-8",
+                )
+            else:
+                start_sh = srv_dir / "start.sh"
+                start_sh.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'exec "{sys.executable}" -u "$(dirname "$0")/mock_mc.py"\n',
+                    encoding="utf-8",
+                )
+                start_sh.chmod(0o755)
 
             os.environ["MC_CLUSTER_STATE_DIR"] = str(state_dir)
             try:
@@ -763,6 +774,7 @@ class TwoHostSystemTests(unittest.TestCase):
                     "backups_dir": str(bkp_dir),
                     "mc_port": mc_port,
                     "agent_port": agent_port,
+                    "allow_console": True,
                 })
 
                 env = os.environ.copy()
@@ -1292,6 +1304,9 @@ class TwoHostSystemTests(unittest.TestCase):
                 os.environ.pop("MC_CLUSTER_STATE_DIR", None)
 
     def test_portable_linux_cli_wrapper_help_and_status(self):
+        import shutil
+        if not shutil.which("bash"):
+            self.skipTest("bash not installed on this platform")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st = root / "state"
