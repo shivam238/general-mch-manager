@@ -211,7 +211,6 @@ rm -rf "$REPO_INSTALL"
 mkdir -p "$REPO_INSTALL"
 cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
 install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
-ln -sf "$LOCAL_BIN/mcserver" "$LOCAL_BIN/mcjehm-cli"
 
 if [[ ":$PATH:" != *":$LOCAL_BIN:"* ]]; then
     for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do

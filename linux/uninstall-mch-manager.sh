@@ -19,7 +19,7 @@ echo "  mcjehm-cli - Complete Linux Uninstall & Cleanup"
 echo "================================================================"
 echo "This will remove:"
 echo "  - mc-host-agent.service & running mc_agent.py"
-echo "  - $LOCAL_BIN/mcserver & $LOCAL_BIN/mcjehm-cli"
+echo "  - $LOCAL_BIN/mcserver"
 echo "  - $SHARE_BASE and $STATE_BASE (config, tokens, portable Java)"
 echo
 read -r -p "Type YES to uninstall mcjehm-cli: " confirm
@@ -44,7 +44,7 @@ fi
 pkill -f "mc_agent\.py" 2>/dev/null || true
 
 echo "[2/4] Removing mcserver CLI & state/data directories..."
-rm -f "$LOCAL_BIN/mcserver" "$LOCAL_BIN/mcjehm-cli"
+rm -f "$LOCAL_BIN/mcserver"
 rm -rf "$SHARE_BASE" "$STATE_BASE"
 
 echo "[3/4] Cleaning temp files..."

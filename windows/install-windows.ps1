@@ -485,7 +485,6 @@ if (-not (Test-Path (Join-Path $repoLink "mc_cli.py"))) {
 }
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.ps1") -Destination (Join-Path $scriptsDir "mcserver.ps1") -Force
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.cmd") -Destination (Join-Path $binDir "mcserver.cmd") -Force
-Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.cmd") -Destination (Join-Path $binDir "mcjehm-cli.cmd") -Force
 Remove-Item -Force (Join-Path $binDir "mcserver.ps1") -ErrorAction SilentlyContinue
 [System.IO.File]::WriteAllText((Join-Path $installBase "python_path.txt"), $pythonExe, (New-Object System.Text.UTF8Encoding($false)))
 
