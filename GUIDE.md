@@ -1,5 +1,5 @@
-# `mcjehm-cli` — Complete User & Technical Guide
-*(Minecraft Java Edition Hosting Manager — Command Line Input)*
+# `passmyworld-cli` — Complete User & Technical Guide
+*(Multi-Host Minecraft Java Edition Hosting Manager — `mcserver` CLI)*
 
 Cross-platform (**Linux + Windows 10/11**) multi-host Minecraft server manager (`mcserver` CLI). Built so **2, 3, or any number of trusted friends** can co-host the exact same Minecraft Java/Fabric/Paper/Forge/Cardboard server safely — with **single-active-host locking**, **verified delta sync**, **instant delta pre-sync backups**, **background offline mod auto-sync**, and **one-command restores**.
 
@@ -35,8 +35,8 @@ flowchart LR
 1. **Install on your OS:**
    - **Linux:**
      ```bash
-     git clone https://github.com/shivam238/mcjehm-cli.git
-     cd mcjehm-cli
+     git clone https://github.com/shivam238/passmyworld-cli.git
+     cd passmyworld-cli
      bash setup.sh
      ```
    - **Windows 10/11:** Download/clone repo and run `setup.bat` (**Run as administrator** so firewall rules & Scheduled Task configure cleanly).

@@ -787,7 +787,7 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
 def print_help_box(os_label: str, *, allow_console: bool = True) -> None:
     """Render clean boxed command reference in live terminals, or aligned plain text otherwise."""
     groups = build_help_sections(allow_console=allow_console)
-    title_text = f"MCServer CLI ({os_label}) — Minecraft Java Edition Hosting Manager"
+    title_text = f"MCServer CLI ({os_label}) — passmyworld-cli Multi-Host Manager"
     all_cmds = [cmd for _, items in groups for cmd, _ in items]
     max_cmd = max(len(c) for c in all_cmds)
 

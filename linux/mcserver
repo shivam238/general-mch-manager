@@ -16,7 +16,7 @@ resolve_repo() {
 }
 
 REPO_DIR=$(resolve_repo) || {
-    echo "mcjehm-cli repository not found. Re-run linux/install-linux.sh." >&2
+    echo "passmyworld-cli repository not found. Re-run linux/install-linux.sh." >&2
     exit 1
 }
 

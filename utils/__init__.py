@@ -1,4 +1,4 @@
-# mcjehm-cli (Minecraft Java Edition Hosting Manager - CLI) shared utilities
+# passmyworld-cli (PassMyWorld) shared utilities
 
 from . import (
     backup_manager,

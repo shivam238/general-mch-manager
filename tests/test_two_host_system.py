@@ -1336,7 +1336,7 @@ class TwoHostSystemTests(unittest.TestCase):
             wrapper = REPO_ROOT / "linux" / "mcserver"
             r_help = subprocess.run(["bash", str(wrapper), "help"], env=save_cluster_config_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_help.returncode, 0, r_help.stderr)
-            self.assertIn("Minecraft Java Edition Hosting Manager", r_help.stdout)
+            self.assertIn("passmyworld-cli Multi-Host Manager", r_help.stdout)
             self.assertNotIn("mcserver console", r_help.stdout)
 
             r_stat = subprocess.run(["bash", str(wrapper), "status"], env=save_cluster_config_env, capture_output=True, text=True, check=False)

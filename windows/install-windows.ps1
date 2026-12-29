@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Cross-Platform Installer for mcjehm-cli (Minecraft Java Edition Hosting Manager - CLI)
+    Cross-Platform Installer for passmyworld-cli (Windows 10/11)
 .DESCRIPTION
     Verifies Windows environment, installs/checks Python 3.10+, requests, Java 21+,
     Tailscale (auto-install + sign-in link if disconnected), Playit.gg check, configures
@@ -152,7 +152,7 @@ function Install-PortablePython([string]$TargetDir) {
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  mcjehm-cli — Minecraft Java Edition Hosting Manager (Windows Setup)" -ForegroundColor White
+Write-Host "  passmyworld-cli — Multi-Host Minecraft Manager (Windows Setup)" -ForegroundColor White
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
 

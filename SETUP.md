@@ -1,4 +1,4 @@
-# Setup Guide — `mcjehm-cli` (Minecraft Java Edition Hosting Manager - CLI)
+# Setup Guide — `passmyworld-cli` (Linux & Windows)
 
 ## 1. Install on Primary Host (Server Creator)
 

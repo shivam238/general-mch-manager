@@ -15,14 +15,14 @@ fi
 
 echo
 echo "================================================================"
-echo "  mcjehm-cli - Complete Linux Uninstall & Cleanup"
+echo "  passmyworld-cli - Complete Linux Uninstall & Cleanup"
 echo "================================================================"
 echo "This will remove:"
 echo "  - mc-host-agent.service & running mc_agent.py"
 echo "  - $LOCAL_BIN/mcserver"
 echo "  - $SHARE_BASE and $STATE_BASE (config, tokens, portable Java)"
 echo
-read -r -p "Type YES to uninstall mcjehm-cli: " confirm
+read -r -p "Type YES to uninstall passmyworld-cli: " confirm
 if [[ "$confirm" != "YES" ]]; then
     echo "Cancelled."
     exit 0
@@ -62,4 +62,4 @@ if [[ -d "$SMP_ROOT" ]]; then
 fi
 
 echo
-echo "[ OK  ] mcjehm-cli Linux uninstall complete."
+echo "[ OK  ] passmyworld-cli Linux uninstall complete."

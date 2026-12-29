@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    mcjehm-cli (MCServer CLI for Windows) - Minecraft Java Edition Hosting Manager
+    passmyworld-cli (MCServer CLI for Windows) - Multi-Host Minecraft Manager
 .DESCRIPTION
     Native PowerShell entrypoint for managing shared Minecraft servers on Windows 10/11.
 #>
@@ -26,7 +26,7 @@ function Resolve-RepoRoot {
             return (Resolve-Path $dir).Path
         }
     }
-    throw "mcjehm-cli repository not found. Re-run setup.bat."
+    throw "passmyworld-cli repository not found. Re-run setup.bat."
 }
 
 function Test-RealPython([string]$ExePath, [string[]]$ExtraArgs = @()) {

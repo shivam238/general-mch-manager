@@ -1,4 +1,4 @@
-"""Lightweight headless mcjehm-cli peer & local runner agent."""
+"""Lightweight headless passmyworld-cli peer & local runner agent."""
 from __future__ import annotations
 
 import os

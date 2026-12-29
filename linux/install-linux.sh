@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Portable Linux Installer for mcjehm-cli (Minecraft Java Edition Hosting Manager - CLI)
+# Portable Linux Installer for passmyworld-cli (Multi-Host Minecraft Manager)
 # Works on Fedora, Ubuntu, Debian, Arch, Pop!_OS, etc.
 
 SMP_ROOT="${SMP_ROOT:-$HOME/Games/minecraft/my_mc_server}"
@@ -50,7 +50,7 @@ mkdir -p "$SHARE_BASE" "$STATE_BASE" "$LOCAL_BIN" "$SYSTEMD_USER_DIR"
 
 echo
 echo "=========================================================="
-echo "  mcjehm-cli — Minecraft Java Edition Hosting Manager (Linux Setup)"
+echo "  passmyworld-cli — Multi-Host Minecraft Manager (Linux Setup)"
 echo "=========================================================="
 echo "  Host Name:    $NODE_NAME ($NODE_ID)"
 echo "  Arch:         $(uname -m)"
@@ -268,7 +268,7 @@ fi
 # 8. Install & start systemd --user service (with fallback)
 cat > "$SYSTEMD_USER_DIR/mc-host-agent.service" <<EOF
 [Unit]
-Description=mcjehm-cli (Minecraft Java Edition Hosting Manager) Peer & Sync Agent
+Description=passmyworld-cli Multi-Host Minecraft Peer & Sync Agent
 After=network-online.target
 
 [Service]
