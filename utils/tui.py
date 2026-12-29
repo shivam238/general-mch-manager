@@ -154,9 +154,9 @@ def format_status_row(
     msg: str,
     dur: str = "",
     tick: int = 0,
-    msg_width: int = 34,
+    msg_width: int = 38,
 ) -> str:
-    """Format a fixed-width row so icons, labels, messages, and timers never shift horizontally."""
+    """Format a row with aligned icon/label; pads/clips `msg` to `msg_width` when > 0."""
     ch = _box_chars()
     frames = _spinner_frames()
     if state == "spin":
@@ -174,8 +174,11 @@ def format_status_row(
 
     ell = "…" if _supports_unicode() else "."
     label_pad = f"{label[:17]:<17}"
-    msg_clean = msg if len(msg) <= msg_width else (msg[: max(1, msg_width - 1)] + ell)
-    msg_pad = f"{msg_clean:<{msg_width}}"
+    if msg_width > 0:
+        msg_clean = msg if len(msg) <= msg_width else (msg[: max(1, msg_width - 1)] + ell)
+        msg_pad = f"{msg_clean:<{msg_width}}"
+    else:
+        msg_pad = msg
 
     if state == "skip":
         msg_styled = f"{DIM}{msg_pad}{RESET}"

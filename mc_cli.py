@@ -239,7 +239,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                             if new_own.get("last_manifest_sha256"):
                                 c_manifest = str(new_own["last_manifest_sha256"])
                             handled_via_p2p = True
-                            print(format_status_row("ok", "Live Peer Sync", msg_h) if ui_is_live() else f"[ OK ] {msg_h}")
+                            print(format_status_row("ok", "Live Peer Sync", msg_h, msg_width=0) if ui_is_live() else f"[ OK ] {msg_h}")
 
                 # Other PC is stopped & cloud is synced -> pull directly from cloud even if other PC is OFF!
                 if not handled_via_p2p and (own.get("last_manifest_sha256") != c_manifest or not (Path(cfg["server_dir"]).expanduser() / "world").is_dir()):
@@ -258,7 +258,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     if not ok_pull:
                         print(f"[FAIL] Cloud sync pull failed: {msg_pull}", file=sys.stderr)
                         return 1
-                    print(format_status_row("ok", "Cloud Sync", msg_pull) if ui_is_live() else f"[ OK ] {msg_pull}")
+                    print(format_status_row("ok", "Cloud Sync", msg_pull, msg_width=0) if ui_is_live() else f"[ OK ] {msg_pull}")
         elif c_epoch > 0 and c_owner == my_id and c_sync_state == "synced" and c_manifest:
             # If we somehow missed a cloud update, pull if local doesn't have a world
             if not (Path(cfg["server_dir"]).expanduser() / "world").is_dir():
@@ -326,7 +326,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
         if not ok:
             print(f"[FAIL] {msg}", file=sys.stderr)
             return 1
-        print(format_status_row("ok", "Handover", msg) if ui_is_live() else f"[ OK ] {msg}")
+        print(format_status_row("ok", "Handover", msg, msg_width=0) if ui_is_live() else f"[ OK ] {msg}")
         return 0
 
     print(f"[FAIL] {safety['reason']}", file=sys.stderr)
@@ -397,7 +397,7 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
             own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
             save_ownership(own2)
         if ui_is_live():
-            print(format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s"))
+            print(format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
             print()
         else:
             print(f"[ OK ] {msg_push}")
@@ -1075,7 +1075,7 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
             msg = "Saving chunks & stopping..." if el <= 20 else "Saving worlds (slow)..."
             return [
                 format_status_row(st_kind, "Minecraft Server", msg, tick=tick),
-                format_status_row("spin", "Providers", "Cleaning up providers (Tailscale preserved)...", tick=tick),
+                format_status_row("spin", "Providers", "Stopping providers (TS preserved)...", tick=tick),
             ]
 
         (code, resp), elapsed_stop = run_with_live_box("MC SERVER • SHUTDOWN", _stop_call, _stop_rows)
@@ -1083,8 +1083,8 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
             return 1
         print()
-        print(format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s"))
-        print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)"))
+        print(format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s", msg_width=0))
+        print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)", msg_width=0))
     else:
         if not was_running:
             code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=60.0)
@@ -1093,8 +1093,8 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                 return 1
             if ui_is_live():
                 print()
-                print(format_status_row("skip", "Minecraft Server", "Already stopped"))
-                print(format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)"))
+                print(format_status_row("skip", "Minecraft Server", "Already stopped", msg_width=0))
+                print(format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)", msg_width=0))
                 print()
             else:
                 print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
@@ -1151,7 +1151,7 @@ def cmd_win_backup(cfg: dict[str, Any]) -> int:
         ),
         label="Verified Archive",
     )
-    print(format_status_row("ok", "Backup Verified", Path(arc).name, f"{bkp_s:.2f}s") if ui_is_live() else f"[ OK ] Backup verified: {arc}")
+    print(format_status_row("ok", "Backup Verified", Path(arc).name, f"{bkp_s:.2f}s", msg_width=0) if ui_is_live() else f"[ OK ] Backup verified: {arc}")
     return 0
 
 
@@ -1215,7 +1215,7 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
     if not ok_res:
         print(f"[FAIL] Restore aborted safely: {res_msg}", file=sys.stderr)
         return 1
-    print(format_status_row("ok", "Restore Complete", target.name, f"{rst_s:.2f}s") if ui_is_live() else f"[ OK ] Restored backup '{target.name}'.")
+    print(format_status_row("ok", "Restore Complete", target.name, f"{rst_s:.2f}s", msg_width=0) if ui_is_live() else f"[ OK ] Restored backup '{target.name}'.")
     return 0
 
 
