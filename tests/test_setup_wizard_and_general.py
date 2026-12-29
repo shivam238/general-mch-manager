@@ -165,6 +165,107 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             self.assertTrue(ok_s, msg_s)
             self.assertFalse(active_state["running"])
 
+    def test_kick_revokes_peer_rotates_secret_and_leave_removes_self(self):
+        import json
+        import re
+        import subprocess
+        import time
+
+        repo = Path(__file__).resolve().parent.parent
+        cli = str(repo / "mc_cli.py")
+        agent_py = str(repo / "mc_agent.py")
+
+        def run_cli(st: Path, args: list[str]):
+            env = os.environ.copy()
+            env["MC_CLUSTER_STATE_DIR"] = str(st)
+            env["PYTHONPATH"] = str(repo)
+            env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
+            return subprocess.run(["python3", cli, *args], env=env, capture_output=True, text=True, check=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_a, st_b, st_c = root / "st_a", root / "st_b", root / "st_c"
+            srv_a = root / "srv_a"
+            srv_a.mkdir(parents=True)
+            (srv_a / "server.jar").write_bytes(b"JAR")
+            (srv_a / "world").mkdir()
+            (srv_a / "world" / "level.dat").write_bytes(b"WORLD")
+
+            self.assertEqual(run_cli(st_a, [
+                "wizard", "--role", "host", "--cluster", "KickTest",
+                "--my-name", "Admin", "--my-id", "admin-pc",
+                "--server-path", str(srv_a), "--non-interactive",
+            ]).returncode, 0)
+            c_a = json.loads((st_a / "cluster_config.json").read_text())
+            c_a["agent_port"] = 20841
+            (st_a / "cluster_config.json").write_text(json.dumps(c_a, indent=2))
+
+            ea = os.environ.copy(); ea["MC_CLUSTER_STATE_DIR"] = str(st_a); ea["PYTHONPATH"] = str(repo)
+            ag_a = subprocess.Popen(["python3", agent_py], env=ea, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            time.sleep(0.8)
+            ag_b = ag_c = None
+            try:
+                tok1 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", "20841", "--invite"]).stdout).group(1)
+                self.assertEqual(run_cli(st_b, ["wizard", "--role", "join", "--token", tok1, "--my-name", "Trusted", "--my-id", "trusted-pc", "--server-path", str(root / "srv_b"), "--non-interactive"]).returncode, 0)
+                c_b = json.loads((st_b / "cluster_config.json").read_text())
+                c_b["agent_port"] = 20842
+                (st_b / "cluster_config.json").write_text(json.dumps(c_b, indent=2))
+                eb = os.environ.copy(); eb["MC_CLUSTER_STATE_DIR"] = str(st_b); eb["PYTHONPATH"] = str(repo)
+                ag_b = subprocess.Popen(["python3", agent_py], env=eb, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                time.sleep(0.6)
+                self.assertEqual(run_cli(st_a, ["peer-add", "--id", "trusted-pc", "--name", "Trusted", "--ip", "127.0.0.1:20842"]).returncode, 0)
+
+                tok2 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", "20841", "--invite"]).stdout).group(1)
+                self.assertEqual(run_cli(st_c, ["wizard", "--role", "join", "--token", tok2, "--my-name", "BadUser", "--my-id", "bad-pc", "--server-path", str(root / "srv_c"), "--non-interactive"]).returncode, 0)
+                c_c = json.loads((st_c / "cluster_config.json").read_text())
+                c_c["agent_port"] = 20843
+                (st_c / "cluster_config.json").write_text(json.dumps(c_c, indent=2))
+                ec = os.environ.copy(); ec["MC_CLUSTER_STATE_DIR"] = str(st_c); ec["PYTHONPATH"] = str(repo)
+                ag_c = subprocess.Popen(["python3", agent_py], env=ec, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                time.sleep(0.6)
+                self.assertEqual(run_cli(st_a, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", "127.0.0.1:20843"]).returncode, 0)
+                self.assertEqual(run_cli(st_b, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", "127.0.0.1:20843"]).returncode, 0)
+
+                old_secret = json.loads((st_a / "cluster_config.json").read_text())["cluster_secret"]
+
+                # 1. Admin kicks bad-pc -> secret rotates on Admin AND TrustedFriend!
+                r_kick = run_cli(st_a, ["kick", "bad-pc"])
+                self.assertEqual(r_kick.returncode, 0, r_kick.stderr + r_kick.stdout)
+                c_a_new = json.loads((st_a / "cluster_config.json").read_text())
+                c_b_new = json.loads((st_b / "cluster_config.json").read_text())
+                self.assertNotEqual(c_a_new["cluster_secret"], old_secret)
+                self.assertEqual(c_a_new["cluster_secret"], c_b_new["cluster_secret"])
+                self.assertNotIn("bad-pc", c_a_new["peers"])
+                self.assertNotIn("bad-pc", c_b_new["peers"])
+
+                # 2. BadUser is rejected (401/403) when trying to query OR handover from Admin or TrustedFriend!
+                from utils.cluster_state import query_peer_status
+                ok_ab, msg_ab, _ = query_peer_status(json.loads((st_c / "cluster_config.json").read_text()), "admin-pc", timeout=3.0)
+                ok_cb, msg_cb, _ = query_peer_status(json.loads((st_c / "cluster_config.json").read_text()), "trusted-pc", timeout=3.0)
+                self.assertFalse(ok_ab)
+                self.assertFalse(ok_cb)
+                self.assertIn("401", msg_ab)
+                self.assertIn("401", msg_cb)
+
+                # 3. Admin and TrustedFriend STILL authenticate cleanly with each other!
+                r_stat_b = run_cli(st_b, ["status"])
+                self.assertEqual(r_stat_b.returncode, 0)
+                self.assertIn("admin-pc: ONLINE", r_stat_b.stdout)
+
+                # 4. TrustedFriend leaves cleanly via `mcserver leave`
+                r_leave = run_cli(st_b, ["leave"])
+                self.assertEqual(r_leave.returncode, 0, r_leave.stderr + r_leave.stdout)
+                c_b_left = json.loads((st_b / "cluster_config.json").read_text())
+                c_a_after_leave = json.loads((st_a / "cluster_config.json").read_text())
+                self.assertFalse(c_b_left["enabled"])
+                self.assertEqual(c_b_left["cluster_secret"], "")
+                self.assertEqual(c_a_after_leave["peers"], {})
+            finally:
+                for p in (ag_a, ag_b, ag_c):
+                    if p is not None and p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

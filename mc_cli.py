@@ -42,9 +42,11 @@ from utils.cluster_state import (
     load_cluster_config,
     load_ownership,
     merge_remote_peers,
+    peer_endpoints,
     query_peer_status,
     save_cluster_config,
     save_ownership,
+    sign_cluster_headers,
 )
 from utils.handover import perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, wait_for_minecraft_stopped
@@ -616,6 +618,153 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     return 0
 
 
+def _post_signed_to_peer(cfg: dict[str, Any], secret: str, peer_id: str, path: str, payload: dict[str, Any], timeout: float = 5.0) -> tuple[bool, str]:
+    if requests is None:
+        return False, "requests missing"
+    eps = peer_endpoints(cfg, peer_id)
+    if not eps:
+        return False, "no endpoints"
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    last_err = "unreachable"
+    for ep in eps:
+        try:
+            hdrs = sign_cluster_headers(secret, "POST", path, body, sender_id=cfg["node_id"])
+            hdrs["Content-Type"] = "application/json"
+            r = requests.post(f"http://{ep}{path}", data=body, headers=hdrs, timeout=timeout)
+            if r.status_code == 200:
+                return True, ep
+            last_err = f"HTTP {r.status_code}"
+        except Exception as e:
+            last_err = str(e)
+    return False, last_err
+
+
+def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int:
+    pid = str(target_id or "").strip()
+    if not pid:
+        print("[FAIL] Usage: mcserver kick <node_id> [--force]", file=sys.stderr)
+        return 1
+    if pid == cfg["node_id"]:
+        print("[FAIL] Cannot kick yourself. Use 'mcserver leave' to leave the cluster.", file=sys.stderr)
+        return 1
+    if not cfg.get("enabled") or not cfg.get("cluster_secret"):
+        print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+
+    own = load_ownership(cfg)
+    if own.get("owner_id") == pid and not force:
+        print(
+            f"[FAIL] '{pid}' currently holds active ownership (epoch {own.get('epoch')}).\n"
+            "Take hosting back first ('mcserver on' or 'mcserver recover --confirm-peer-offline'), or pass --force.",
+            file=sys.stderr,
+        )
+        return 1
+
+    old_secret = str(cfg.get("cluster_secret") or "")
+    new_secret = generate_cluster_secret()
+    peers = dict(cfg.get("peers") or {})
+    existed = pid in peers
+    peers.pop(pid, None)
+
+    rotated_ok: list[str] = []
+    rotate_offline: list[str] = []
+    for other_id in sorted(peers.keys()):
+        ok_r, msg_r = _post_signed_to_peer(
+            cfg,
+            old_secret,
+            other_id,
+            "/v1/cluster/rotate-secret",
+            {"new_secret": new_secret, "revoked_node_id": pid},
+        )
+        if ok_r:
+            rotated_ok.append(other_id)
+        else:
+            rotate_offline.append(f"{other_id} ({msg_r})")
+
+    rev = list(cfg.get("revoked_peers") or [])
+    if pid not in rev:
+        rev.append(pid)
+
+    with cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = load_cluster_config()
+        cur_peers = dict(cur_cfg.get("peers") or {})
+        cur_peers.pop(pid, None)
+        cur_cfg["peers"] = cur_peers
+        cur_cfg["revoked_peers"] = rev
+        cur_cfg["cluster_secret"] = new_secret
+        save_cluster_config(cur_cfg)
+
+    if cloud_configured(cfg):
+        remove_cloud_peer(cfg, pid)
+
+    print(f"\n[ OK ] Kicked '{pid}' (removed={'yes' if existed else 'not in local peers'}, added to revoked_peers).")
+    print("  - Rotated cluster_secret (old tokens/requests from that peer are now rejected!).")
+    if rotated_ok:
+        print(f"  - Synced new secret to online peers: {', '.join(rotated_ok)}")
+    if rotate_offline:
+        print(f"  [WARN] Offline trusted peers still hold old secret: {', '.join(rotate_offline)}")
+        print("         Run 'mcserver pair-init --invite' and share the new token with those offline friends.")
+    if cloud_configured(cfg):
+        print("  [ACTION REQUIRED FOR CLOUD MODE]:")
+        print("    1. Update Worker secret: cd cloudflare_worker && npx wrangler secret put CLUSTER_SECRET")
+        print("       (new secret saved in cluster_config.json -> 'cluster_secret')")
+        print("    2. Rotate Azure Container SAS URL so the kicked user's old SAS link expires.")
+    print("  - Tailscale: unshare/remove their machine in Tailscale Admin if shared across accounts.")
+    return 0
+
+
+def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
+    rt = inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+    if rt["running"]:
+        print("[FAIL] Stop Minecraft first ('mcserver off') before leaving the cluster.", file=sys.stderr)
+        return 1
+
+    my_id = cfg["node_id"]
+    own = load_ownership(cfg)
+    peers = dict(cfg.get("peers") or {})
+    if cfg.get("enabled") and own.get("owner_id") == my_id and peers and not force_abandon:
+        print(
+            "[FAIL] You currently hold active server ownership.\n"
+            "Have another friend run 'mcserver on' / 'mcserver handover' first so they have the latest world,\n"
+            "or pass --force-abandon if the cluster is shutting down.",
+            file=sys.stderr,
+        )
+        return 1
+
+    secret = str(cfg.get("cluster_secret") or "")
+    notified: list[str] = []
+    if secret:
+        for pid in sorted(peers.keys()):
+            ok_l, _ = _post_signed_to_peer(cfg, secret, pid, "/v1/cluster/peer-leave", {"node_id": my_id})
+            if ok_l:
+                notified.append(pid)
+    if cloud_configured(cfg):
+        remove_cloud_peer(cfg, my_id)
+
+    with cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = load_cluster_config()
+        cur_cfg["enabled"] = False
+        cur_cfg["cluster_secret"] = ""
+        cur_cfg["cloud_coordinator_url"] = ""
+        cur_cfg["cloud_blob_sas_url"] = ""
+        cur_cfg["coordinator_url"] = ""
+        cur_cfg["peers"] = {}
+        cur_cfg["revoked_peers"] = []
+        save_cluster_config(cur_cfg)
+
+    print(f"\n[ OK ] Left cluster '{cfg.get('cluster_id')}' cleanly.")
+    if notified:
+        print(f"  - Unregistered from peers: {', '.join(notified)}")
+    print("  - Cleared cluster secret & cloud tokens locally (Minecraft world/backups preserved).")
+    print("  - Run 'uninstall.sh' (Linux) or 'uninstall.bat' (Windows) anytime if you also want to uninstall mcserver.")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Native Windows Server Lifecycle Commands
 # ---------------------------------------------------------------------------
@@ -1061,7 +1210,9 @@ Usage:
   mcserver pair-join "<token>"                Join a cluster with an invite token
   mcserver peers                              List all hosts in this multi-host cluster
   mcserver peer-add --id <id> --ip <ip>       Manually add/update a peer host
-  mcserver peer-remove <node_id>              Remove a peer host from cluster
+  mcserver peer-remove <node_id>              Remove a peer host from list (no secret rotation)
+  mcserver kick <node_id> [--force]           Kick & revoke peer + rotate cluster secret
+  mcserver leave [--force-abandon]            Cleanly leave this cluster & notify peers
   mcserver recover --confirm-peer-offline     Break-glass recovery if previous owner is offline
   mcserver agent [start|status]               Manage background peer/runner agent
   mcserver help                               Show this help
@@ -1153,6 +1304,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_peer_add(cfg, p.parse_args(rest))
     if cmd == "peer-remove":
         return cmd_peer_remove(cfg, rest[0] if rest else "")
+    if cmd == "kick":
+        target = next((a for a in rest if not a.startswith("-")), "")
+        return cmd_kick(cfg, target, force=("--force" in rest))
+    if cmd == "leave":
+        return cmd_leave(cfg, force_abandon=("--force-abandon" in rest))
     if cmd == "pair-join":
         p = argparse.ArgumentParser()
         p.add_argument("token")

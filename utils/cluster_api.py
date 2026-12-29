@@ -15,6 +15,7 @@ from utils.cluster_state import (
     is_console_allowed,
     load_cluster_config,
     load_ownership,
+    save_cluster_config,
     save_ownership,
     verify_cluster_headers,
 )
@@ -61,6 +62,10 @@ def _verify_cluster_auth(handler, method: str, path: str, body_bytes: bytes = b"
     ok, msg = verify_cluster_headers(cfg.get("cluster_secret", ""), method, path, handler.headers, body_bytes)
     if not ok:
         _send_json(handler, {"ok": False, "msg": msg}, code=401)
+        return False, cfg
+    sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+    if sender and sender in (cfg.get("revoked_peers") or []):
+        _send_json(handler, {"ok": False, "msg": f"Peer '{sender}' has been revoked from this cluster"}, code=403)
         return False, cfg
     return True, cfg
 
@@ -164,6 +169,45 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         if path == "/v1/cluster/handover/abort":
             code, resp = handle_handover_abort(cfg, body)
             _send_json(handler, resp, code=code)
+            return True
+
+        if path == "/v1/cluster/rotate-secret":
+            new_secret = str(body.get("new_secret") or "").strip()
+            revoked_id = str(body.get("revoked_node_id") or "").strip()
+            if len(new_secret) < 32:
+                _send_json(handler, {"ok": False, "msg": "Invalid new_secret"}, code=400)
+                return True
+            if revoked_id == cfg["node_id"]:
+                _send_json(handler, {"ok": False, "msg": "Cannot apply self-revocation"}, code=403)
+                return True
+            with cluster_mutex(timeout_seconds=10.0):
+                cur_cfg = load_cluster_config()
+                cur_cfg["cluster_secret"] = new_secret
+                if revoked_id:
+                    peers = dict(cur_cfg.get("peers") or {})
+                    peers.pop(revoked_id, None)
+                    cur_cfg["peers"] = peers
+                    rev = list(cur_cfg.get("revoked_peers") or [])
+                    if revoked_id not in rev:
+                        rev.append(revoked_id)
+                    cur_cfg["revoked_peers"] = rev
+                save_cluster_config(cur_cfg)
+            _send_json(handler, {"ok": True, "node_id": cfg["node_id"]})
+            return True
+
+        if path == "/v1/cluster/peer-leave":
+            leaving_id = str(body.get("node_id") or handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            if not leaving_id or leaving_id == cfg["node_id"]:
+                _send_json(handler, {"ok": False, "msg": "Invalid leaving node_id"}, code=400)
+                return True
+            with cluster_mutex(timeout_seconds=10.0):
+                cur_cfg = load_cluster_config()
+                peers = dict(cur_cfg.get("peers") or {})
+                existed = leaving_id in peers
+                peers.pop(leaving_id, None)
+                cur_cfg["peers"] = peers
+                save_cluster_config(cur_cfg)
+            _send_json(handler, {"ok": True, "removed": leaving_id, "existed": existed})
             return True
 
         if path == "/v1/cluster/sync/file":
