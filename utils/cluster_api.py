@@ -104,6 +104,24 @@ class OfflineAutoSyncWatcher:
         self.mc_server = mc_server
         self._last_dirty_fp: str = ""
         self._settled_ticks: int = 0
+        self._mem_cache_sig: tuple[str, int, int] | None = None
+        self._mem_cache_data: dict[str, Any] | None = None
+
+    def _get_cached_manifest(self, cache_path: Path) -> dict[str, Any] | None:
+        try:
+            st = cache_path.stat()
+            sig = (str(cache_path), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))), int(st.st_size))
+        except OSError:
+            self._mem_cache_sig = None
+            self._mem_cache_data = None
+            return None
+        if self._mem_cache_sig == sig and self._mem_cache_data is not None:
+            return self._mem_cache_data
+        data = load_manifest_cache(cache_path)
+        if data is not None:
+            self._mem_cache_sig = sig
+            self._mem_cache_data = data
+        return data
 
     def step(self) -> str:
         from utils.cloud_sync import cloud_configured, fetch_cloud_state, push_server_to_cloud
@@ -124,7 +142,7 @@ class OfflineAutoSyncWatcher:
 
         synced_sha = str(own.get("last_manifest_sha256") or "")
         cache_path = manifest_stat_cache_path(cfg)
-        cache_data = load_manifest_cache(cache_path)
+        cache_data = self._get_cached_manifest(cache_path)
 
         if cache_data is None:
             if not synced_sha:

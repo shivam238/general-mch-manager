@@ -83,46 +83,58 @@ def validate_rel_posix(rel_posix: str) -> Path:
     return p
 
 
+def _scan_persistent_stats(root: Path) -> tuple[list[tuple[str, str, int, int]], list[str]]:
+    """Fast os.scandir traversal returning (full_path, rel_posix, size, mtime_ns) and sorted empty_dirs."""
+    entries: list[tuple[str, str, int, int]] = []
+    empty_dirs: list[str] = []
+    stack: list[tuple[str, tuple[str, ...]]] = [(str(root), ())]
+
+    while stack:
+        cur_dir, rel_parts = stack.pop()
+        subdirs: list[tuple[str, str, tuple[str, ...]]] = []
+        cur_files: list[tuple[str, str, int, int]] = []
+        try:
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    try:
+                        if de.is_symlink():
+                            continue
+                        name = de.name
+                        child_parts = rel_parts + (name,)
+                        if de.is_dir(follow_symlinks=False):
+                            if not is_excluded_rel(child_parts, is_dir=True):
+                                subdirs.append((name, de.path, child_parts))
+                        elif de.is_file(follow_symlinks=False):
+                            if not is_excluded_rel(child_parts, is_dir=False):
+                                st = de.stat(follow_symlinks=False)
+                                mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                                cur_files.append((name, de.path, int(st.st_size), mtime_ns))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+        subdirs.sort(key=lambda x: x[0])
+        cur_files.sort(key=lambda x: x[0])
+        if rel_parts and not subdirs and not cur_files:
+            empty_dirs.append("/".join(rel_parts))
+
+        prefix = ("/".join(rel_parts) + "/") if rel_parts else ""
+        for name, full_path, sz, mtime_ns in cur_files:
+            entries.append((full_path, f"{prefix}{name}", sz, mtime_ns))
+
+        # Push in reverse sorted order so LIFO stack visits alphabetically
+        for _, dir_path, child_parts in reversed(subdirs):
+            stack.append((dir_path, child_parts))
+
+    entries.sort(key=lambda x: x[1])
+    return entries, sorted(empty_dirs)
+
+
 def _scan_persistent_entries(root: Path) -> tuple[list[tuple[Path, str, int, int]], list[str]]:
     """Walk persistent server files and empty dirs, respecting all sync exclusions."""
-    entries: list[tuple[Path, str, int, int]] = []
-    empty_dirs: list[str] = []
-
-    for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
-        cur_p = Path(cur_root)
-        rel_root = cur_p.relative_to(root)
-        kept_dirs: list[str] = []
-        for d in sorted(dirs):
-            dp = cur_p / d
-            if dp.is_symlink():
-                continue
-            rel_parts = rel_root.parts + (d,)
-            if is_excluded_rel(rel_parts, is_dir=True):
-                continue
-            kept_dirs.append(d)
-        dirs[:] = kept_dirs
-
-        kept_files: list[str] = []
-        for fn in sorted(files):
-            fp = cur_p / fn
-            if fp.is_symlink() or not fp.is_file():
-                continue
-            rel_parts = rel_root.parts + (fn,)
-            if is_excluded_rel(rel_parts, is_dir=False):
-                continue
-            try:
-                st = fp.stat()
-            except OSError:
-                continue
-            rel_posix = "/".join(rel_parts)
-            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
-            entries.append((fp, rel_posix, int(st.st_size), mtime_ns))
-            kept_files.append(fn)
-
-        if rel_root.parts and not kept_dirs and not kept_files:
-            empty_dirs.append("/".join(rel_root.parts))
-
-    return entries, sorted(empty_dirs)
+    raw_entries, empty_dirs = _scan_persistent_stats(root)
+    return [(Path(fp_str), rel_posix, sz, mtime_ns) for fp_str, rel_posix, sz, mtime_ns in raw_entries], empty_dirs
 
 
 def manifest_stat_cache_path(cfg: dict[str, Any]) -> Path:
@@ -158,7 +170,7 @@ def compute_local_stat_fingerprint(server_dir: str | Path) -> str:
     root = Path(server_dir).expanduser().resolve()
     if not root.is_dir():
         return ""
-    entries, empty_dirs = _scan_persistent_entries(root)
+    entries, empty_dirs = _scan_persistent_stats(root)
     h = hashlib.sha256()
     for _, rel_posix, sz, mtime_ns in entries:
         h.update(f"{rel_posix}|{sz}|{mtime_ns}\n".encode("utf-8"))
@@ -184,7 +196,7 @@ def has_local_stat_changes(
     if not root.is_dir():
         return False
 
-    entries, empty_dirs = _scan_persistent_entries(root)
+    entries, empty_dirs = _scan_persistent_stats(root)
     prev_files: dict[str, Any] = cached_manifest["files"]
     prev_dirs = sorted(str(d) for d in (cached_manifest.get("empty_dirs") or []))
     if empty_dirs != prev_dirs or len(entries) != len(prev_files):
