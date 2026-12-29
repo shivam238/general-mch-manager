@@ -887,7 +887,7 @@ def cmd_win_console(cfg: dict[str, Any]) -> int:
     if not _agent_alive(cfg):
         print("[FAIL] Minecraft server agent is not running.", file=sys.stderr)
         return 1
-    code, st = _local_get(cfg, "/v1/local/console/logs?n=80")
+    code, st = _local_get(cfg, "/v1/local/console/logs?n=150")
     if code != 200 or not st.get("running"):
         print("[FAIL] Minecraft server is not running.", file=sys.stderr)
         return 1
