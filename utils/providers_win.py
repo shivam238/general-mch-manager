@@ -54,7 +54,8 @@ def collect_tailscale_info() -> dict[str, Any]:
         return info
     info["installed"] = True
     try:
-        r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=6, check=False)
+        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=6, check=False, **kw)
         if r.returncode != 0 or not r.stdout.strip():
             return info
         d = json.loads(r.stdout)

@@ -9,6 +9,12 @@ from pathlib import Path
 from typing import Any
 
 
+def _win_subprocess_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
 def is_port_listening_tcp(port: int, host: str = "127.0.0.1") -> bool:
     try:
         with socket.create_connection((host, int(port)), timeout=0.4):
@@ -30,7 +36,15 @@ def is_port_listening_udp(port: int) -> bool:
             return False
     if system == "Windows":
         try:
-            r = subprocess.run(["netstat", "-ano", "-p", "udp"], capture_output=True, text=True, timeout=4, check=False)
+            import psutil
+            for conn in psutil.net_connections(kind="udp"):
+                if conn.laddr and int(getattr(conn.laddr, "port", 0)) == int(port):
+                    return True
+            return False
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(["netstat", "-ano", "-p", "udp"], capture_output=True, text=True, timeout=4, check=False, **_win_subprocess_kwargs())
             needle = f":{port} "
             for line in r.stdout.splitlines():
                 if needle in line or f":{port}\t" in line:
@@ -61,6 +75,7 @@ def pid_alive(pid: int | None) -> bool:
                 text=True,
                 timeout=4,
                 check=False,
+                **_win_subprocess_kwargs(),
             )
             return f'"{pid}"' in r.stdout
         except Exception:
@@ -147,6 +162,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 text=True,
                 timeout=3,
                 check=False,
+                **_win_subprocess_kwargs(),
             )
             tlw = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq javaw.exe", "/FO", "CSV", "/NH"],
@@ -154,6 +170,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 text=True,
                 timeout=3,
                 check=False,
+                **_win_subprocess_kwargs(),
             )
             if "java.exe" not in tl.stdout.lower() and "javaw.exe" not in tlw.stdout.lower():
                 return []
@@ -168,6 +185,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 text=True,
                 timeout=6,
                 check=False,
+                **_win_subprocess_kwargs(),
             )
             import json
             raw = r.stdout.strip()
