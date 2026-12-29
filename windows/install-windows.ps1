@@ -19,11 +19,35 @@ param(
     [switch]$SkipFirewall,
     [switch]$SkipScheduledTask,
     [switch]$SkipTailscale,
+    [switch]$SkipPlayit,
+    [switch]$SkipElevate,
     [switch]$SkipWizard,
     [switch]$NonInteractive
 )
 
 $ErrorActionPreference = "Stop"
+
+# Auto-elevate once in interactive mode so Firewall rules, Tailscale, Scheduled Task & clock sync all succeed automatically
+$isCurrentlyAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isCurrentlyAdmin -and -not $NonInteractive -and -not $SkipElevate) {
+    Write-Host "[SETUP] Requesting Administrator permission once so Firewall, Tailscale, Clock Sync & Background Agent can install automatically..." -ForegroundColor Cyan
+    try {
+        $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+        foreach ($k in $PSBoundParameters.Keys) {
+            $v = $PSBoundParameters[$k]
+            if ($v -is [System.Management.Automation.SwitchParameter]) {
+                if ($v.IsPresent) { $argList += "-$k" }
+            } else {
+                $argList += @("-$k", "`"$v`"")
+            }
+        }
+        $argList += "-SkipElevate"
+        Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait
+        exit $LASTEXITCODE
+    } catch {
+        Write-Host "[WARN ] Elevation declined or unavailable; continuing in standard user mode (core CLI + Playit + Cloud sync still work)." -ForegroundColor Yellow
+    }
+}
 
 function Write-Step([string]$msg) {
     Write-Host "[SETUP] $msg" -ForegroundColor Cyan
@@ -190,7 +214,7 @@ $pyVer = (& $pythonExe -c "import sys; print(f'{sys.version_info.major}.{sys.ver
 $ErrorActionPreference = $prev
 Write-Ok "Python $pyVer ($pythonExe)"
 
-# 3. Install Python dependencies (requests)
+# 3. Install Python dependencies (requests + psutil)
 Write-Step "Checking Python packages..."
 $prev = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
@@ -208,8 +232,51 @@ if (-not $hasReq) {
         throw "Failed to install Python 'requests' package."
     }
 }
+& $pythonExe -c "import psutil" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-Step "Installing 'psutil' package (fast exact Java process detection)..."
+    & $pythonExe -m pip install --upgrade psutil --no-warn-script-location
+    if ($LASTEXITCODE -ne 0) {
+        & $pythonExe -m pip install --user --upgrade psutil --no-warn-script-location
+    }
+    & $pythonExe -c "import psutil" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "Optional 'psutil' install failed; falling back to standard Win32_Process detection."
+    }
+}
 $ErrorActionPreference = $prev
 Write-Ok "Python dependencies ready."
+
+# 3b. Verify system UTC clock (prevents dual-boot Linux/Windows HMAC timestamp errors)
+Write-Step "Checking Windows system clock against real UTC..."
+try {
+    $utcNow = (Get-Date).ToUniversalTime()
+    $netDate = $null
+    try {
+        $resp = Invoke-WebRequest -Uri "https://www.cloudflare.com" -Method HEAD -UseBasicParsing -TimeoutSec 6
+        $dateStr = $resp.Headers["Date"]
+        if ($dateStr) { $netDate = [DateTimeOffset]::Parse($dateStr).UtcDateTime }
+    } catch {}
+    if ($netDate) {
+        $skewSec = [math]::Abs(($netDate - $utcNow).TotalSeconds)
+        if ($skewSec -gt 90) {
+            $skewMin = [math]::Round($skewSec / 60, 1)
+            Write-Warn "System clock differs from real UTC by ${skewMin} min (common after dual-booting Linux)."
+            if ($isCurrentlyAdmin) {
+                Write-Step "Auto-syncing Windows clock via w32tm..."
+                Start-Service -Name "w32time" -ErrorAction SilentlyContinue
+                w32tm /resync /force | Out-Null
+                Write-Ok "Windows clock resynchronized."
+            } else {
+                Write-Warn "Fix in Settings -> Time & language -> Date & time -> 'Sync now' (or run 'w32tm /resync /force' as Admin)."
+            }
+        } else {
+            Write-Ok "System clock is synchronized with UTC (skew: $([math]::Round($skewSec, 1))s)."
+        }
+    }
+} catch {
+    Write-Warn "Could not verify UTC clock online (continuing)."
+}
 
 # 4. Check / Install Java 21+ (works for modern Minecraft 1.20.5 - 26.x)
 Write-Step "Checking Java 21+..."
@@ -270,7 +337,7 @@ if (-not $tsExe -and -not $SkipTailscale) {
     if ($winget) {
         $prev = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & $winget.Source install --id Tailscale.tailscale -e --source winget --accept-package-agreements --accept-source-agreements
+        & $winget.Source install --id Tailscale.Tailscale -e --source winget --accept-package-agreements --accept-source-agreements
         $ErrorActionPreference = $prev
         $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
         $tsExe = Find-TailscaleExe
@@ -282,9 +349,16 @@ if (-not $tsExe -and -not $SkipTailscale) {
             $ProgressPreference = "SilentlyContinue"
             $tsMsi = Join-Path $env:TEMP "tailscale-setup-latest-amd64.msi"
             Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $tsMsi -UseBasicParsing
-            $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$tsMsi`"", "/qn", "/norestart" -Wait -PassThru
+            if ($isCurrentlyAdmin) {
+                $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$tsMsi`"", "/qn", "/norestart" -Wait -PassThru
+            } elseif (-not $NonInteractive) {
+                $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$tsMsi`"", "/qb", "/norestart" -Wait -PassThru
+            } else {
+                $msiProc = $null
+                Write-Warn "Tailscale MSI requires Administrator rights; re-run setup.bat normally to install Tailscale automatically."
+            }
             Remove-Item -Force -LiteralPath $tsMsi -ErrorAction SilentlyContinue
-            if ($msiProc.ExitCode -eq 0) {
+            if ($msiProc -and $msiProc.ExitCode -eq 0) {
                 $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
                 $tsExe = Find-TailscaleExe
             }
@@ -354,9 +428,34 @@ if ($tsExe) {
     Write-Warn "Tailscale not found. Install Tailscale from https://tailscale.com/download/windows for live peer handover and Voice Chat."
 }
 
-$playitFound = (Get-Command playit -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $binDir "playit.exe")) -or (Test-Path "$env:ProgramFiles\playit_gg\playit.exe")
+$localPlayit = Join-Path $binDir "playit.exe"
+$playitFound = (Get-Command playit -ErrorAction SilentlyContinue) -or (Test-Path $localPlayit) -or (Test-Path "$env:ProgramFiles\playit_gg\playit.exe")
+if (-not $playitFound -and -not $SkipPlayit) {
+    Write-Step "Downloading portable Playit.gg CLI (signed, no Admin required)..."
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = "SilentlyContinue"
+        $playitUrl = "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64-signed.exe"
+        Invoke-WebRequest -Uri $playitUrl -OutFile $localPlayit -UseBasicParsing -TimeoutSec 60
+        if (Test-Path $localPlayit) {
+            $playitFound = $true
+            Write-Ok "Installed Playit.gg CLI to '$localPlayit'."
+        }
+    } catch {
+        Write-Warn "Portable Playit.gg download failed ($($_.Exception.Message))."
+        $winget = Get-Command winget -ErrorAction SilentlyContinue
+        if ($winget) {
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & $winget.Source install --id DevelopedMethods.playit -e --source winget --accept-package-agreements --accept-source-agreements
+            $ErrorActionPreference = $prev
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+            $playitFound = [bool](Get-Command playit -ErrorAction SilentlyContinue)
+        }
+    }
+}
 if ($playitFound) {
-    Write-Ok "Playit.gg executable found."
+    Write-Ok "Playit.gg executable ready."
 } else {
     Write-Warn "Playit.gg (playit.exe) not found yet. If using 'mcserver on crossplay playit', install Playit.gg from https://playit.gg/download/windows."
 }
@@ -371,7 +470,7 @@ New-Item -ItemType Directory -Force -Path $SmpRoot, $serverDir, $backupsDir | Ou
 Write-Step "Installing mcserver CLI to '$binDir'..."
 # Stop any existing mc_agent.py process before refreshing repo files
 try {
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -like "*mc_agent.py*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 } catch {}
@@ -478,7 +577,7 @@ if ($PairToken) {
     Write-Step "Joining cluster..."
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & (Join-Path $binDir "mcserver.cmd") pair-join $PairToken --smp-root $SmpRoot
+    & (Join-Path $binDir "mcserver.cmd") pair-join $PairToken --my-id $NodeId --my-name $NodeName --smp-root $SmpRoot
     $ErrorActionPreference = $prev
 } elseif (-not $NonInteractive -and -not $SkipWizard) {
     $prev = $ErrorActionPreference

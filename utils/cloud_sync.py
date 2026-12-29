@@ -96,6 +96,11 @@ def _do_request(
             data = r.json()
         except Exception:
             data = {"ok": False, "msg": r.text[:300]}
+        if r.status_code == 401 and isinstance(data, dict) and "timestamp" in str(data.get("msg") or "").lower():
+            data["msg"] = (
+                f"{data.get('msg')} — check system UTC clock sync "
+                "(Windows dual-boot: run 'w32tm /resync /force' as Admin or click 'Sync now' in Settings -> Date & time)."
+            )
         return (200 <= r.status_code < 300 and bool(data.get("ok"))), r.status_code, data
     except Exception as e:
         return False, 0, {"ok": False, "msg": f"Cloud coordinator unreachable: {e}"}

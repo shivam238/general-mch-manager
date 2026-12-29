@@ -12,6 +12,7 @@ PAIR_TOKEN="${PAIR_TOKEN:-}"
 AGENT_PORT="${AGENT_PORT:-7842}"
 NON_INTERACTIVE=0
 SKIP_TAILSCALE=0
+SKIP_PLAYIT=0
 SKIP_FIREWALL=0
 SKIP_WIZARD=0
 
@@ -24,6 +25,7 @@ while (( $# > 0 )); do
         --port) AGENT_PORT="$2"; shift 2 ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         --skip-tailscale) SKIP_TAILSCALE=1; shift ;;
+        --skip-playit) SKIP_PLAYIT=1; shift ;;
         --skip-firewall) SKIP_FIREWALL=1; shift ;;
         --skip-wizard) SKIP_WIZARD=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -73,16 +75,23 @@ python3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1 || {
 if ! python3 -c "import requests" >/dev/null 2>&1; then
     python3 -m pip install --user -r "$REPO_ROOT/requirements.txt" >/dev/null 2>&1 \
         || python3 -m pip install --user --break-system-packages -r "$REPO_ROOT/requirements.txt" >/dev/null 2>&1 \
+        || python3 -m pip install --user requests >/dev/null 2>&1 \
+        || python3 -m pip install --user --break-system-packages requests >/dev/null 2>&1 \
         || {
-            if command -v dnf >/dev/null 2>&1; then sudo dnf install -y python3-requests || true; fi
-            if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y python3-requests || true; fi
+            if command -v dnf >/dev/null 2>&1; then sudo dnf install -y python3-requests python3-psutil || true; fi
+            if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y python3-requests python3-psutil || true; fi
         }
+fi
+if ! python3 -c "import psutil" >/dev/null 2>&1; then
+    python3 -m pip install --user psutil >/dev/null 2>&1 \
+        || python3 -m pip install --user --break-system-packages psutil >/dev/null 2>&1 \
+        || true
 fi
 python3 -c "import requests" >/dev/null 2>&1 || {
     echo "[FAIL] Python 'requests' package could not be installed." >&2
     exit 1
 }
-echo "[ OK  ] Python & requests verified."
+echo "[ OK  ] Python & dependencies verified."
 
 # 2. Java 25+ check / portable Temurin 25 install
 echo "[SETUP] Checking Java 25+..."
@@ -167,8 +176,24 @@ else
     echo "[WARN ] Tailscale not found. Install from https://tailscale.com/download/linux for live peer handover & Voice Chat."
 fi
 
+if ! command -v playit >/dev/null 2>&1 && [[ ! -x "$LOCAL_BIN/playit" ]] && (( SKIP_PLAYIT == 0 )); then
+    if command -v curl >/dev/null 2>&1; then
+        echo "[SETUP] Downloading official Playit.gg CLI to '$LOCAL_BIN/playit'..."
+        p_arch="amd64"
+        [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]] && p_arch="aarch64"
+        if curl -fsSL "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-linux-${p_arch}" -o "$LOCAL_BIN/playit.tmp"; then
+            chmod +x "$LOCAL_BIN/playit.tmp"
+            mv "$LOCAL_BIN/playit.tmp" "$LOCAL_BIN/playit"
+            echo "[ OK  ] Installed Playit.gg CLI to '$LOCAL_BIN/playit'."
+        else
+            rm -f "$LOCAL_BIN/playit.tmp"
+            echo "[WARN ] Could not auto-download Playit.gg."
+        fi
+    fi
+fi
+
 if command -v playit >/dev/null 2>&1 || [[ -x "$LOCAL_BIN/playit" ]]; then
-    echo "[ OK  ] Playit.gg binary found."
+    echo "[ OK  ] Playit.gg binary ready."
 else
     echo "[WARN ] Playit.gg ('playit') not found yet. Install it if using 'mcserver on crossplay playit'."
 fi

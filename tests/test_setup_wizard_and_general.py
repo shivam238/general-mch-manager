@@ -267,6 +267,51 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                     if p is not None and p.stdout is not None:
                         p.stdout.close()
 
+    def test_automation_configs_and_clock_skew_hint(self):
+        from utils import cloud_sync
+
+        repo = Path(__file__).resolve().parent.parent
+        reqs = (repo / "requirements.txt").read_text(encoding="utf-8").lower()
+        self.assertIn("requests", reqs)
+        self.assertIn("psutil", reqs)
+
+        ps1 = (repo / "windows" / "install-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn("Tailscale.Tailscale", ps1)
+        self.assertNotIn("Tailscale.tailscale", ps1)
+        self.assertIn("playit-windows-x86_64-signed.exe", ps1)
+        self.assertIn("UTF8Encoding($false)", ps1)
+        self.assertIn("Name LIKE 'python%'", ps1)
+        self.assertIn("w32tm /resync", ps1)
+        self.assertIn("--my-id $NodeId --my-name $NodeName", ps1)
+
+        uninst = (repo / "windows" / "uninstall-mch-manager.bat").read_text(encoding="utf-8")
+        self.assertIn("-Encoding UTF8", uninst)
+        self.assertIn("Uninstall ^& Cleanup", uninst)
+        self.assertNotIn("'agy*'", uninst)
+        self.assertNotIn("'antigravity*'", uninst)
+
+        sh = (repo / "linux" / "install-linux.sh").read_text(encoding="utf-8")
+        self.assertIn("playit-linux-", sh)
+        self.assertIn("psutil", sh)
+
+        fake_resp = mock.Mock()
+        fake_resp.status_code = 401
+        fake_resp.json.return_value = {"ok": False, "msg": "Cluster request timestamp outside allowed window"}
+        with mock.patch.object(cloud_sync.requests, "request", return_value=fake_resp):
+            ok, code, data = cloud_sync._do_request(
+                {
+                    "cloud_coordinator_url": "https://example.workers.dev",
+                    "cluster_secret": "a" * 64,
+                    "cluster_id": "test-smp",
+                    "node_id": "node-1",
+                },
+                "GET",
+                "state",
+            )
+        self.assertFalse(ok)
+        self.assertEqual(code, 401)
+        self.assertIn("w32tm /resync", data["msg"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
