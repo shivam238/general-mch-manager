@@ -17,12 +17,20 @@ from utils.cloud_sync import cloud_configured, push_server_to_cloud, register_cl
 from utils.cluster_state import (
     DEFAULT_BACKUPS_SUBDIR,
     DEFAULT_SERVER_SUBDIR,
+    _slugify_profile,
+    allocate_next_agent_port,
+    find_profile,
+    find_shared_azure_container,
     generate_cluster_secret,
+    get_active_profile_name,
+    list_server_profiles,
     load_cluster_config,
     load_ownership,
     merge_remote_peers,
+    migrate_legacy_root_profile,
     save_cluster_config,
     save_ownership,
+    set_active_profile_name,
 )
 from utils.providers_win import collect_tailscale_info, get_lan_ipv4
 
@@ -191,6 +199,7 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         "coordinator_url": cfg.get("coordinator_url", ""),
         "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
         "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
+        "cloud_prefix": cfg.get("cloud_prefix", ""),
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
         "server_jar": cfg.get("server_jar", ""),
         "mc_port": int(cfg.get("mc_port") or 25565),
@@ -244,10 +253,48 @@ def run_setup_wizard(
     allow_console_friends: bool | None = None,
     non_interactive: bool = False,
     ensure_agent_cb=None,
+    profile: str = "",
+    new_profile: bool = False,
 ) -> int:
-    cfg = load_cluster_config()
     if not non_interactive:
         _print_env_banner()
+
+    existing_profiles = list_server_profiles()
+    is_new_profile = bool(new_profile)
+    explicit_prof = str(profile or "").strip()
+
+    if explicit_prof:
+        migrate_legacy_root_profile()
+        is_new_profile = (find_profile(explicit_prof) is None)
+        slug = set_active_profile_name(explicit_prof)
+        os.environ["MC_SERVER_PROFILE"] = slug
+    elif is_new_profile and existing_profiles:
+        migrate_legacy_root_profile()
+        cand_name = cluster_name or ("new-smp" if non_interactive else _prompt("New server profile name (e.g. skyblock, modded)", "second-smp"))
+        slug = set_active_profile_name(cand_name)
+        os.environ["MC_SERVER_PROFILE"] = slug
+    elif (not non_interactive) and existing_profiles:
+        active_now = get_active_profile_name() or existing_profiles[0]["profile"]
+        print(f"Detected existing server profile(s): {', '.join(p['profile'] for p in existing_profiles)} (active: {active_now})")
+        print("  [1] Update active profile")
+        print("  [2] Add as a NEW server profile (keep existing server(s) untouched)")
+        p_ch = _prompt("Select [1/2]", "1")
+        if p_ch == "2":
+            migrate_legacy_root_profile()
+            is_new_profile = True
+            cand_name = cluster_name or _prompt("New profile name (e.g. skyblock, pixelmon)", "second-smp")
+            slug = set_active_profile_name(cand_name)
+            os.environ["MC_SERVER_PROFILE"] = slug
+
+    cfg = load_cluster_config()
+    if is_new_profile:
+        # Start fresh secrets/peers/port so we never inherit another profile's cluster state
+        cfg["enabled"] = False
+        cfg["cluster_secret"] = ""
+        cfg["peers"] = {}
+        cfg["cloud_prefix"] = ""
+        cfg["agent_port"] = allocate_next_agent_port()
+        cfg["profile_name"] = get_active_profile_name() or _slugify_profile(cluster_name or "second-smp")
 
     if not role:
         if non_interactive:
@@ -276,6 +323,18 @@ def run_setup_wizard(
             return 1
 
         cid = str(payload.get("cluster_id") or "my-smp")
+        # If user didn't explicitly pick a profile and already has a DIFFERENT cluster configured, auto-create new profile
+        if (not explicit_prof) and (not is_new_profile) and existing_profiles:
+            cur_cid = str(cfg.get("cluster_id") or "")
+            if cfg.get("enabled") and cur_cid and cur_cid != cid:
+                migrate_legacy_root_profile()
+                new_slug = set_active_profile_name(cid)
+                os.environ["MC_SERVER_PROFILE"] = new_slug
+                cfg = load_cluster_config()
+                cfg["peers"] = {}
+                cfg["agent_port"] = allocate_next_agent_port()
+                cfg["profile_name"] = new_slug
+                print(f"[INFO] Preserved existing server(s); joining '{cid}' as new profile '{new_slug}' (agent port {cfg['agent_port']}).")
         peers_preview = sorted(set(
             ([str((payload.get("peer") or {}).get("node_id") or "")] if (payload.get("peer") or {}).get("node_id") else [])
             + [str(k) for k in (payload.get("all_peers") or {}).keys()]
@@ -318,6 +377,11 @@ def run_setup_wizard(
         cfg["coordinator_url"] = payload.get("coordinator_url") or ""
         cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
         cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+        cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
+        if not cfg.get("profile_name"):
+            cfg["profile_name"] = get_active_profile_name() or _slugify_profile(cid)
+        if not cfg.get("agent_port") or (len(list_server_profiles()) > 1 and int(cfg["agent_port"]) == 7842):
+            cfg["agent_port"] = allocate_next_agent_port()
         cfg["node_id"] = d_id
         cfg["node_name"] = d_name
         cfg["smp_root"] = str(smp_root)
@@ -367,10 +431,26 @@ def run_setup_wizard(
         return 0
 
     # Branch: Create a NEW shared server cluster (host)
-    d_cluster = cluster_name or cfg.get("cluster_id") or "my-smp"
-    if not non_interactive:
+    d_cluster = cluster_name or ("" if is_new_profile else cfg.get("cluster_id")) or get_active_profile_name() or "my-smp"
+    if not non_interactive and not cluster_name:
         d_cluster = _prompt("Server / SMP Name", d_cluster)
     cid = slugify_id(d_cluster, "my-smp")
+    if (not explicit_prof) and (not is_new_profile) and existing_profiles:
+        cur_cid = str(cfg.get("cluster_id") or "")
+        if cfg.get("enabled") and cur_cid and cur_cid != cid:
+            migrate_legacy_root_profile()
+            new_slug = set_active_profile_name(cid)
+            os.environ["MC_SERVER_PROFILE"] = new_slug
+            old_name, old_id = cfg.get("node_name"), cfg.get("node_id")
+            cfg = load_cluster_config()
+            cfg["peers"] = {}
+            cfg["cluster_secret"] = ""
+            cfg["agent_port"] = allocate_next_agent_port()
+            cfg["profile_name"] = new_slug
+            if old_name and not node_name:
+                cfg["node_name"] = old_name
+            if old_id and not node_id:
+                cfg["node_id"] = old_id
 
     d_name = node_name or (cfg.get("node_name") if cfg.get("node_name") else default_user)
     if not non_interactive:
@@ -437,6 +517,13 @@ def run_setup_wizard(
     cfg["cluster_secret"] = secret
     cfg["cloud_coordinator_url"] = c_url.rstrip("/")
     cfg["cloud_blob_sas_url"] = c_sas
+    prof_slug = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or cid)
+    cfg["profile_name"] = prof_slug
+    if c_sas and not cfg.get("cloud_prefix"):
+        shared_with = find_shared_azure_container(c_sas, exclude_profile=prof_slug)
+        if shared_with:
+            cfg["cloud_prefix"] = f"clusters/{cid}"
+            print(f"[INFO] Azure container is shared with '{shared_with}' — isolated prefix set to '{cfg['cloud_prefix']}/'.")
     cfg["node_id"] = d_id
     cfg["node_name"] = d_name
     cfg["smp_root"] = str(smp_root)

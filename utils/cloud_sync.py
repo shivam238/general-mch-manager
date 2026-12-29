@@ -64,6 +64,12 @@ def cloud_configured(cfg: dict[str, Any]) -> bool:
     )
 
 
+def _scoped_blob(cfg: dict[str, Any], rel_blob: str) -> str:
+    pref = str(cfg.get("cloud_prefix") or "").strip().strip("/")
+    clean = str(rel_blob).lstrip("/")
+    return f"{pref}/{clean}" if pref else clean
+
+
 def _blob_url(sas_container_url: str, blob_name: str, extra_query: str = "") -> str:
     parsed = urlparse(str(sas_container_url).strip())
     base_path = parsed.path.rstrip("/") + "/" + blob_name.lstrip("/")
@@ -418,10 +424,10 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
     return existing
 
 
-def _list_existing_object_blobs(sas_url: str) -> dict[str, int]:
+def _list_existing_object_blobs(sas_url: str, *, prefix: str = "objects/") -> dict[str, int]:
     """List existing objects/<sha256> blobs and sizes in one/few fast paginated calls."""
     try:
-        raw = _list_container_blobs(sas_url, prefix="objects/")
+        raw = _list_container_blobs(sas_url, prefix=prefix)
         return {k: int(v.get("size", -1)) for k, v in raw.items()}
     except Exception:
         return {}
@@ -527,19 +533,21 @@ def cleanup_cloud_storage(
         return False, "Refused cleanup: Active cloud manifest SHA-256 is missing/invalid.", {}
 
     read_sas = str(cfg["cloud_blob_sas_url"]).strip()
+    manifest_prefix = _scoped_blob(cfg, "manifests/")
+    object_prefix = _scoped_blob(cfg, "objects/")
     progress(15, "Listing cloud manifests...")
-    manifest_blobs = _list_container_blobs(read_sas, prefix="manifests/")
+    manifest_blobs = _list_container_blobs(read_sas, prefix=manifest_prefix)
 
     parsed_manifests: list[tuple[float, str, str]] = []
     for bname, meta in manifest_blobs.items():
-        if not (bname.startswith("manifests/") and bname.endswith(".json")):
+        if not (bname.startswith(manifest_prefix) and bname.endswith(".json")):
             continue
-        sha = bname[len("manifests/") : -len(".json")].lower()
+        sha = bname[len(manifest_prefix) : -len(".json")].lower()
         if not _HEX64_RE.match(sha):
             continue
         parsed_manifests.append((float(meta.get("last_modified_ts") or 0.0), sha, bname))
 
-    active_blob = f"manifests/{active_sha}.json"
+    active_blob = f"{manifest_prefix}{active_sha}.json"
     if active_blob not in manifest_blobs:
         return False, f"Fail-closed: active manifest {active_blob} missing from Azure Blob.", {}
 
@@ -557,7 +565,7 @@ def cleanup_cloud_storage(
     referenced_shas: set[str] = set()
     sess = _http_session()
     for bname in sorted(kept_blobs):
-        expected_sha = bname[len("manifests/") : -len(".json")].lower()
+        expected_sha = bname[len(manifest_prefix) : -len(".json")].lower()
         m_url = _blob_url(read_sas, bname)
         r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
         if r_m.status_code != 200:
@@ -577,14 +585,14 @@ def cleanup_cloud_storage(
         return False, "Fail-closed abort: kept manifests resolved 0 referenced objects.", {}
 
     progress(50, "Scanning Azure Blob objects for unreferenced stale data...")
-    obj_blobs = _list_container_blobs(read_sas, prefix="objects/")
+    obj_blobs = _list_container_blobs(read_sas, prefix=object_prefix)
     orphaned_objects: list[tuple[str, int]] = []
     kept_object_bytes = 0
     freed_bytes = 0
     for bname, meta in obj_blobs.items():
-        if not bname.startswith("objects/"):
+        if not bname.startswith(object_prefix):
             continue
-        sha = bname[len("objects/") :].lower()
+        sha = bname[len(object_prefix) :].lower()
         if not _HEX64_RE.match(sha):
             continue
         sz = max(0, int(meta.get("size") or 0))
@@ -693,12 +701,14 @@ def push_server_to_cloud(
             unique_blobs[sha] = (server_dir / validate_rel_posix(rel_posix), sz)
 
     progress(28, "Checking which files are already synced in cloud...")
-    existing = _list_existing_object_blobs(sas_url)
+    obj_prefix = _scoped_blob(cfg, "objects/")
+    has_pref = bool(str(cfg.get("cloud_prefix") or "").strip().strip("/"))
+    existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
 
     to_upload: list[tuple[str, Path, int]] = []
     upload_bytes = 0
     for sha, (fp, sz) in unique_blobs.items():
-        bname = f"objects/{sha}"
+        bname = f"{obj_prefix}{sha}"
         if existing.get(bname) == sz:
             continue
         to_upload.append((sha, fp, sz))
@@ -718,7 +728,7 @@ def push_server_to_cloud(
     def _upload_one(item: tuple[str, Path, int]) -> None:
         nonlocal done_bytes, done_count, last_reported_pct
         sha, fp, sz = item
-        bname = f"objects/{sha}"
+        bname = f"{obj_prefix}{sha}"
         _upload_blob_file(sas_url, bname, fp, sz)
         with lock:
             done_bytes += sz
@@ -740,7 +750,7 @@ def push_server_to_cloud(
 
     progress(90, "Uploading verified manifest to cloud...")
     manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
-    _upload_blob_bytes(sas_url, f"manifests/{manifest_sha}.json", manifest_bytes, content_type="application/json")
+    _upload_blob_bytes(sas_url, _scoped_blob(cfg, f"manifests/{manifest_sha}.json"), manifest_bytes, content_type="application/json")
 
     progress(95, "Updating Cloudflare Durable Object lock state...")
     ok_m, msg_m, state = mark_cloud_synced(cfg, manifest_sha256=manifest_sha, backup_file=backup_file)
@@ -773,7 +783,7 @@ def pull_server_from_cloud(
     server_dir.mkdir(parents=True, exist_ok=True)
 
     progress(10, "Downloading cloud manifest...")
-    m_url = _blob_url(sas_url, f"manifests/{manifest_sha256}.json")
+    m_url = _blob_url(sas_url, _scoped_blob(cfg, f"manifests/{manifest_sha256}.json"))
     r_m = requests.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
     if r_m.status_code != 200:
         return False, f"Could not download cloud manifest {manifest_sha256} (HTTP {r_m.status_code})"
@@ -810,7 +820,7 @@ def pull_server_from_cloud(
         sha = str(item["sha256"]).lower()
         sess = _http_session()
         if not stage_has_verified_file(stage_root, rel_posix, sz, sha):
-            b_url = _blob_url(sas_url, f"objects/{sha}")
+            b_url = _blob_url(sas_url, _scoped_blob(cfg, f"objects/{sha}"))
             with sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0) as r:
                 if r.status_code != 200:
                     raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code})")

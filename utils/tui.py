@@ -763,6 +763,9 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
         ("mcserver cloud-cleanup [--keep N]", "Prune old unreferenced Azure blobs (--dry-run ok)"),
     ]
     cluster = [
+        ("mcserver servers | profiles", "List all configured server profiles on this PC"),
+        ("mcserver use <profile>", "Switch active server profile cleanly"),
+        ("mcserver server-remove <profile>", "Remove a saved profile (keeps world files on disk)"),
         ("mcserver pair-init [--invite|--append]", "Generate invite token to add friends cleanly"),
         ("mcserver pair-join \"<token>\"", "Join an existing cluster with an invite token"),
         ("mcserver peers", "List all hosts and endpoints in this cluster"),

@@ -5,13 +5,16 @@ import hmac
 import json
 import os
 import platform
+import re
 import secrets
+import shutil
 import socket
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 try:
     import requests
@@ -34,7 +37,13 @@ DEFAULT_AGENT_PORT = 7842
 HMAC_WINDOW_SECONDS = 120
 
 
-def get_cluster_state_dir() -> Path:
+def _slugify_profile(name: str, fallback: str = "default") -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(name or "").strip().lower()).strip("-_")
+    return (s[:48] or fallback)
+
+
+def get_base_state_dir() -> Path:
+    """Root state directory containing legacy config or `profiles/<slug>/` multi-server stores."""
     override = os.environ.get("MC_CLUSTER_STATE_DIR", "").strip()
     if override:
         p = Path(override).expanduser()
@@ -46,6 +55,212 @@ def get_cluster_state_dir() -> Path:
         p = base / "mc-host-manager"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def active_profile_file() -> Path:
+    return get_base_state_dir() / "active_profile.txt"
+
+
+def profiles_root_dir() -> Path:
+    return get_base_state_dir() / "profiles"
+
+
+def get_active_profile_name() -> str:
+    env_prof = os.environ.get("MC_SERVER_PROFILE", "").strip()
+    if env_prof:
+        return _slugify_profile(env_prof, env_prof)
+    ap = active_profile_file()
+    if ap.is_file():
+        try:
+            val = ap.read_text(encoding="utf-8", errors="replace").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    return ""
+
+
+def set_active_profile_name(profile: str) -> str:
+    slug = _slugify_profile(profile)
+    ap = active_profile_file()
+    ap.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ap.with_name(f".{ap.name}.{os.getpid()}.tmp")
+    tmp.write_text(slug + "\n", encoding="utf-8")
+    os.replace(tmp, ap)
+    return slug
+
+
+def get_cluster_state_dir(profile: str | None = None) -> Path:
+    base = get_base_state_dir()
+    if profile is not None:
+        slug = _slugify_profile(profile) if str(profile).strip() else ""
+    else:
+        env_prof = os.environ.get("MC_SERVER_PROFILE", "").strip()
+        if env_prof:
+            slug = _slugify_profile(env_prof)
+        elif os.environ.get("MC_CLUSTER_STATE_DIR", "").strip() and not active_profile_file().is_file():
+            return base
+        else:
+            slug = get_active_profile_name()
+
+    if slug:
+        p = profiles_root_dir() / slug
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    return base
+
+
+def migrate_legacy_root_profile() -> str | None:
+    """If a legacy root cluster_config.json exists, promote it cleanly into `profiles/<cluster_id>/`."""
+    base = get_base_state_dir()
+    root_cfg = base / "cluster_config.json"
+    if not root_cfg.is_file():
+        return None
+    raw = _read_json(root_cfg)
+    slug = _slugify_profile(str(raw.get("profile_name") or raw.get("cluster_id") or DEFAULT_CLUSTER_ID))
+    prof_dir = profiles_root_dir() / slug
+    prof_dir.mkdir(parents=True, exist_ok=True)
+
+    for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock"):
+        src = base / fname
+        dst = prof_dir / fname
+        if src.is_file():
+            if not dst.exists():
+                shutil.move(str(src), str(dst))
+            elif fname == "cluster.lock":
+                src.unlink(missing_ok=True)
+
+    migrated = _read_json(prof_dir / "cluster_config.json")
+    if migrated and not migrated.get("profile_name"):
+        migrated["profile_name"] = slug
+        _atomic_write_json(prof_dir / "cluster_config.json", migrated)
+
+    if not get_active_profile_name():
+        set_active_profile_name(slug)
+    return slug
+
+
+def _read_config_from_dir(state_dir: Path) -> dict[str, Any]:
+    return _read_json(state_dir / "cluster_config.json")
+
+
+def list_server_profiles() -> list[dict[str, Any]]:
+    """List all configured server profiles (including legacy un-migrated root profile if present)."""
+    base = get_base_state_dir()
+    active = get_active_profile_name()
+    out: list[dict[str, Any]] = []
+
+    root_cfg_file = base / "cluster_config.json"
+    if root_cfg_file.is_file():
+        raw = _read_config_from_dir(base)
+        slug = _slugify_profile(str(raw.get("profile_name") or raw.get("cluster_id") or DEFAULT_CLUSTER_ID))
+        out.append({
+            "profile": slug,
+            "legacy_root": True,
+            "state_dir": str(base),
+            "active": (not active or active == slug),
+            "config": raw,
+            "ownership": _read_json(base / "cluster_ownership.json"),
+        })
+
+    pr = profiles_root_dir()
+    if pr.is_dir():
+        for sub in sorted(pr.iterdir()):
+            if not sub.is_dir() or not (sub / "cluster_config.json").is_file():
+                continue
+            raw = _read_config_from_dir(sub)
+            slug = sub.name
+            out.append({
+                "profile": slug,
+                "legacy_root": False,
+                "state_dir": str(sub),
+                "active": (active == slug),
+                "config": raw,
+                "ownership": _read_json(sub / "cluster_ownership.json"),
+            })
+    return out
+
+
+def find_profile(name: str) -> dict[str, Any] | None:
+    target = str(name or "").strip().lower()
+    target_slug = _slugify_profile(target, "")
+    for item in list_server_profiles():
+        cid = str((item.get("config") or {}).get("cluster_id") or "").lower()
+        if item["profile"].lower() == target or item["profile"].lower() == target_slug or (cid and cid == target):
+            return item
+    return None
+
+
+def select_server_profile(name: str) -> tuple[bool, str, dict[str, Any] | None]:
+    migrate_legacy_root_profile()
+    hit = find_profile(name)
+    if not hit:
+        return False, f"Server profile '{name}' not found. Run 'mcserver servers' to list profiles.", None
+    slug = set_active_profile_name(hit["profile"])
+    os.environ["MC_SERVER_PROFILE"] = slug
+    return True, f"Switched active server profile to '{slug}'", load_cluster_config()
+
+
+def allocate_next_agent_port(start_port: int = DEFAULT_AGENT_PORT) -> int:
+    used: set[int] = set()
+    for item in list_server_profiles():
+        p = int((item.get("config") or {}).get("agent_port") or DEFAULT_AGENT_PORT)
+        used.add(p)
+    cand = max(1024, int(start_port))
+    while cand < 65000:
+        if cand not in used:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.15)
+                if s.connect_ex(("127.0.0.1", cand)) != 0:
+                    return cand
+        cand += 1
+    return start_port
+
+
+def find_shared_azure_container(sas_url: str, *, exclude_profile: str = "") -> str | None:
+    raw = str(sas_url or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    key = (parsed.netloc.lower(), parsed.path.rstrip("/"))
+    if not key[0]:
+        return None
+    excl_slug = _slugify_profile(exclude_profile, "") if exclude_profile else ""
+    for item in list_server_profiles():
+        if excl_slug and item["profile"] == excl_slug:
+            continue
+        other_sas = str((item.get("config") or {}).get("cloud_blob_sas_url") or "").strip()
+        if not other_sas:
+            continue
+        op = urlparse(other_sas)
+        if (op.netloc.lower(), op.path.rstrip("/")) == key:
+            return item["profile"]
+    return None
+
+
+def remove_server_profile(name: str, *, running_check_fn=None) -> tuple[bool, str]:
+    migrate_legacy_root_profile()
+    hit = find_profile(name)
+    if not hit:
+        return False, f"Server profile '{name}' not found."
+    cfg = hit.get("config") or {}
+    if running_check_fn and running_check_fn(cfg):
+        return False, f"Minecraft is currently running on profile '{hit['profile']}'. Stop it first ('mcserver --server {hit['profile']} off')."
+
+    prof_dir = Path(hit["state_dir"])
+    if prof_dir == get_base_state_dir():
+        for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock"):
+            (prof_dir / fname).unlink(missing_ok=True)
+    else:
+        shutil.rmtree(prof_dir, ignore_errors=True)
+
+    rem = list_server_profiles()
+    if get_active_profile_name() == hit["profile"]:
+        if rem:
+            set_active_profile_name(rem[0]["profile"])
+        else:
+            active_profile_file().unlink(missing_ok=True)
+    return True, f"Removed profile '{hit['profile']}' (Minecraft server/world files preserved on disk)."
 
 
 def cluster_config_path() -> Path:
@@ -141,6 +356,7 @@ def load_cluster_config() -> dict[str, Any]:
     default_node_id = f"{hostname.lower().split('.')[0]}-{'win11' if os.name == 'nt' else 'linux'}"
     cfg: dict[str, Any] = {
         "enabled": bool(raw.get("enabled", False)),
+        "profile_name": str(raw.get("profile_name") or get_active_profile_name() or ""),
         "cluster_id": str(raw.get("cluster_id") or DEFAULT_CLUSTER_ID),
         "node_id": str(raw.get("node_id") or default_node_id),
         "node_name": str(raw.get("node_name") or hostname),
@@ -157,6 +373,7 @@ def load_cluster_config() -> dict[str, Any]:
         "coordinator_url": str(raw.get("coordinator_url") or ""),
         "cloud_coordinator_url": str(raw.get("cloud_coordinator_url") or ""),
         "cloud_blob_sas_url": str(raw.get("cloud_blob_sas_url") or ""),
+        "cloud_prefix": str(raw.get("cloud_prefix") or "").strip().strip("/"),
         "java_bin": str(raw.get("java_bin") or ""),
         "min_ram": str(raw.get("min_ram") or "1536M"),
         "max_ram": str(raw.get("max_ram") or "3584M"),

@@ -34,24 +34,41 @@ from utils.cloud_sync import (
     remove_cloud_peer,
 )
 from utils.cluster_state import (
+    _slugify_profile,
+    allocate_next_agent_port,
     append_history,
     cluster_mutex,
     evaluate_local_start_safety,
+    find_profile,
     generate_cluster_secret,
+    get_active_profile_name,
+    get_cluster_state_dir,
     is_console_allowed,
+    list_server_profiles,
     load_cluster_config,
     load_ownership,
     merge_remote_peers,
+    migrate_legacy_root_profile,
     peer_endpoints,
     query_peer_status,
+    remove_server_profile,
     save_cluster_config,
     save_ownership,
+    select_server_profile,
+    set_active_profile_name,
     sign_cluster_headers,
 )
 from utils.handover import perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, wait_for_minecraft_stopped
 from utils.providers_win import _systemd_playit_active, collect_tailscale_info, get_lan_ipv4, has_systemd_playit
 from utils.tui import (
+    BOLD,
+    CYAN,
+    DIM,
+    GREEN,
+    RESET,
+    YELLOW,
+    box_lines,
     detect_mc_log_stage,
     enable_terminal_vt,
     format_status_row,
@@ -70,14 +87,35 @@ def _agent_base_url(cfg: dict[str, Any]) -> str:
     return f"http://127.0.0.1:{int(cfg.get('agent_port') or 7842)}"
 
 
-def _agent_alive(cfg: dict[str, Any]) -> bool:
+def _ping_agent(port: int) -> tuple[bool, dict[str, Any]]:
     if requests is None:
-        return is_port_listening_tcp(int(cfg.get("agent_port") or 7842))
+        return is_port_listening_tcp(int(port or 7842)), {}
     try:
-        r = requests.get(f"{_agent_base_url(cfg)}/v1/cluster/ping", timeout=1.5)
-        return r.status_code == 200
+        r = requests.get(f"http://127.0.0.1:{int(port or 7842)}/v1/cluster/ping", timeout=1.5)
+        if r.status_code == 200:
+            try:
+                data = r.json()
+                return True, (data if isinstance(data, dict) else {})
+            except Exception:
+                return True, {}
     except Exception:
+        pass
+    return False, {}
+
+
+def _agent_alive(cfg: dict[str, Any]) -> bool:
+    port = int(cfg.get("agent_port") or 7842)
+    up, data = _ping_agent(port)
+    if not up:
         return False
+    ping_dir = str(data.get("state_dir") or "").strip()
+    if ping_dir:
+        try:
+            if Path(ping_dir).resolve() != get_cluster_state_dir().resolve():
+                return False
+        except OSError:
+            pass
+    return True
 
 
 def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
@@ -87,6 +125,21 @@ def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
     agent_script = repo_root / "mc_agent.py"
     if not agent_script.is_file():
         return False, f"mc_agent.py not found at {agent_script}"
+
+    # If a DIFFERENT profile's agent already holds this port on loopback, bump this profile cleanly
+    cur_port = int(cfg.get("agent_port") or 7842)
+    up_other, data_other = _ping_agent(cur_port)
+    if up_other:
+        other_dir = str(data_other.get("state_dir") or "").strip()
+        if other_dir:
+            try:
+                if Path(other_dir).resolve() != get_cluster_state_dir().resolve():
+                    new_port = allocate_next_agent_port(cur_port + 1)
+                    cfg["agent_port"] = new_port
+                    save_cluster_config(cfg)
+                    cur_port = new_port
+            except OSError:
+                pass
 
     log_dir = Path(cfg["backups_dir"]).parent
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -102,10 +155,16 @@ def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
         if pw.is_file():
             py_exe = str(pw)
 
+    agent_env = os.environ.copy()
+    agent_env["MC_CLUSTER_STATE_DIR"] = str(get_cluster_state_dir().resolve())
+    agent_env["MC_AGENT_PORT"] = str(cur_port)
+    agent_env.pop("MC_SERVER_PROFILE", None)
+
     with open(log_path, "a", encoding="utf-8") as fh:
         subprocess.Popen(
             [py_exe, str(agent_script)],
             cwd=str(repo_root),
+            env=agent_env,
             stdout=fh,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -513,6 +572,7 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "coordinator_url": cfg.get("coordinator_url", ""),
         "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
         "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
+        "cloud_prefix": cfg.get("cloud_prefix", ""),
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
         "server_jar": cfg.get("server_jar", ""),
         "mc_port": int(cfg.get("mc_port") or 25565),
@@ -561,6 +621,30 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         print(f"[FAIL] Invalid pairing token: {e}", file=sys.stderr)
         return 1
 
+    token_cid = str(payload.get("cluster_id") or cfg["cluster_id"])
+    existing_profs = list_server_profiles()
+    if (
+        existing_profs
+        and cfg.get("enabled")
+        and str(cfg.get("cluster_id") or "")
+        and str(cfg.get("cluster_id") or "") != token_cid
+        and not os.environ.get("MC_SERVER_PROFILE", "").strip()
+    ):
+        migrate_legacy_root_profile()
+        new_slug = set_active_profile_name(token_cid)
+        os.environ["MC_SERVER_PROFILE"] = new_slug
+        old_name, old_id = cfg.get("node_name"), cfg.get("node_id")
+        cfg = load_cluster_config()
+        cfg["peers"] = {}
+        cfg["profile_name"] = new_slug
+        if not args.my_name and old_name:
+            cfg["node_name"] = old_name
+        if not args.my_id and old_id:
+            cfg["node_id"] = old_id
+        if not args.port:
+            cfg["agent_port"] = allocate_next_agent_port()
+        print(f"[INFO] Preserved existing server(s); joining '{token_cid}' as profile '{new_slug}' (agent port {cfg['agent_port']}).")
+
     target = payload.get("target") or {}
     peer = payload.get("peer") or {}
     port = int(args.port or target.get("port") or cfg.get("agent_port") or 7842)
@@ -568,11 +652,14 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     my_name = str(args.my_name or target.get("name") or cfg["node_name"]).strip()
 
     cfg["enabled"] = True
-    cfg["cluster_id"] = payload.get("cluster_id") or cfg["cluster_id"]
+    cfg["cluster_id"] = token_cid
+    if not cfg.get("profile_name"):
+        cfg["profile_name"] = get_active_profile_name() or _slugify_profile(token_cid)
     cfg["cluster_secret"] = payload["cluster_secret"]
     cfg["coordinator_url"] = payload.get("coordinator_url") or ""
     cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
     cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+    cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
     cfg["node_id"] = my_id
     cfg["node_name"] = my_name
     cfg["agent_port"] = port
@@ -1377,15 +1464,169 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
     return 0
 
 
+def _profile_running(p_cfg: dict[str, Any]) -> bool:
+    rt = inspect_minecraft_runtime(
+        str(p_cfg.get("server_dir") or ""),
+        server_jar=str(p_cfg.get("server_jar") or "fabric-server-launch.jar"),
+        tmux_session=str(p_cfg.get("tmux_session") or ""),
+        mc_port=int(p_cfg.get("mc_port") or 25565),
+    )
+    return bool(rt.get("running"))
+
+
+def cmd_servers() -> int:
+    profs = list_server_profiles()
+    if not profs:
+        print("No server profiles configured yet. Run 'mcserver setup' (or 'mcserver pair-join \"<token>\"').")
+        return 0
+
+    rows: list[tuple[bool, str, str, bool, bool, int, int, str]] = []
+    for item in profs:
+        pcfg = item.get("config") or {}
+        ag_port = int(pcfg.get("agent_port") or 7842)
+        mc_port = int(pcfg.get("mc_port") or 25565)
+        running = _profile_running(pcfg) if pcfg.get("server_dir") else False
+        up, _ = _ping_agent(ag_port)
+        rows.append((
+            bool(item.get("active")),
+            str(item["profile"]),
+            str(pcfg.get("cluster_id") or "-"),
+            running,
+            up,
+            mc_port,
+            ag_port,
+            str(pcfg.get("server_dir") or ""),
+        ))
+
+    if not ui_is_live():
+        print("========== SERVER PROFILES ==========")
+        for active, slug, cid, running, ag_up, mc_p, ag_p, sdir in rows:
+            mark = "*" if active else " "
+            mc_s = "Running" if running else "Stopped"
+            ag_s = f"up:{ag_p}" if ag_up else f"off:{ag_p}"
+            print(f"  {mark} {slug:<20} cluster={cid:<18} mc={mc_s:<8} agent={ag_s:<10} port={mc_p} dir={sdir}")
+        return 0
+
+    box_rows: list[str] = []
+    for active, slug, cid, running, ag_up, mc_p, ag_p, sdir in rows:
+        mark = f"{GREEN}*{RESET}" if active else f"{DIM} {RESET}"
+        mc_col = f"{GREEN}Running{RESET}" if running else f"{DIM}Stopped{RESET}"
+        ag_col = f"{GREEN}:{ag_p}{RESET}" if ag_up else f"{DIM}off:{ag_p}{RESET}"
+        box_rows.append(
+            f"  {mark} {CYAN if active else BOLD}{slug:<18}{RESET}  cluster={cid:<16}  MC={mc_col}  Agent={ag_col}  TCP:{mc_p}"
+        )
+        box_rows.append(f"      {DIM}{sdir}{RESET}")
+    print()
+    for ln in box_lines("MCSERVER PROFILES", box_rows, width=96):
+        print(ln)
+    print()
+    return 0
+
+
+def cmd_use(rest: list[str]) -> int:
+    profs = list_server_profiles()
+    if not profs:
+        print("[FAIL] No server profiles configured yet. Run 'mcserver setup' first.", file=sys.stderr)
+        return 1
+    target = rest[0].strip() if rest else ""
+    if not target:
+        if not sys.stdin.isatty():
+            print("Usage: mcserver use <profile>", file=sys.stderr)
+            return 2
+        print("\nAvailable server profiles:")
+        for idx, item in enumerate(profs, 1):
+            mark = "*" if item.get("active") else " "
+            pcfg = item.get("config") or {}
+            print(f"  [{idx}] {mark} {item['profile']} ({pcfg.get('server_dir')})")
+        pick = input("Choose profile number or name: ").strip()
+        if not pick:
+            return 0
+        if pick.isdigit() and 1 <= int(pick) <= len(profs):
+            target = profs[int(pick) - 1]["profile"]
+        else:
+            target = pick
+    ok, msg, new_cfg = select_server_profile(target)
+    if not ok:
+        print(f"[FAIL] {msg}", file=sys.stderr)
+        return 1
+    print(f"[ OK ] {msg} ({new_cfg['server_dir']}, agent port {new_cfg['agent_port']})")
+    return 0
+
+
+def cmd_server_remove(rest: list[str]) -> int:
+    target = rest[0].strip() if rest else ""
+    if not target:
+        print("[FAIL] Usage: mcserver server-remove <profile>", file=sys.stderr)
+        return 2
+    ok, msg = remove_server_profile(target, running_check_fn=_profile_running)
+    print(f"[{' OK ' if ok else 'FAIL'}] {msg}", file=(sys.stdout if ok else sys.stderr))
+    return 0 if ok else 1
+
+
 def print_win_help(cfg: dict[str, Any] | None = None) -> None:
     os_label = "Windows" if platform.system() == "Windows" else "Linux"
     allow_con = (cfg is None) or is_console_allowed(cfg)
     print_help_box(os_label, allow_console=allow_con)
 
 
+def _extract_server_override(args: list[str]) -> tuple[str, list[str]]:
+    prof = ""
+    cleaned: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--server", "--profile", "-s") and i + 1 < len(args):
+            prof = args[i + 1].strip()
+            i += 2
+            continue
+        if a.startswith("--server="):
+            prof = a.split("=", 1)[1].strip()
+            i += 1
+            continue
+        if a.startswith("--profile="):
+            prof = a.split("=", 1)[1].strip()
+            i += 1
+            continue
+        cleaned.append(a)
+        i += 1
+    return prof, cleaned
+
+
 def main(argv: list[str] | None = None) -> int:
     enable_terminal_vt()
-    args = list(sys.argv[1:] if argv is None else argv)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    server_override, args = _extract_server_override(raw_args)
+    prev_state_env = os.environ.get("MC_CLUSTER_STATE_DIR")
+    prev_prof_env = os.environ.get("MC_SERVER_PROFILE")
+
+    try:
+        cmd_peek = args[0].lower() if args else ""
+        if server_override and cmd_peek not in ("setup", "wizard", "pair-join"):
+            hit = find_profile(server_override)
+            if not hit:
+                print(f"[FAIL] Server profile '{server_override}' not found. Run 'mcserver servers' to list profiles.", file=sys.stderr)
+                return 1
+            if hit.get("legacy_root"):
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(hit["state_dir"])
+                os.environ.pop("MC_SERVER_PROFILE", None)
+            else:
+                os.environ["MC_SERVER_PROFILE"] = str(hit["profile"])
+        elif server_override and cmd_peek == "pair-join":
+            migrate_legacy_root_profile()
+            os.environ["MC_SERVER_PROFILE"] = set_active_profile_name(server_override)
+        return _dispatch_main(args, server_override=server_override)
+    finally:
+        if prev_state_env is None:
+            os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+        else:
+            os.environ["MC_CLUSTER_STATE_DIR"] = prev_state_env
+        if prev_prof_env is None:
+            os.environ.pop("MC_SERVER_PROFILE", None)
+        else:
+            os.environ["MC_SERVER_PROFILE"] = prev_prof_env
+
+
+def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     cfg = load_cluster_config()
 
     if not args or args[0] in ("help", "-h", "--help"):
@@ -1394,6 +1635,13 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd = args[0].lower()
     rest = args[1:]
+
+    if cmd in ("servers", "profiles"):
+        return cmd_servers()
+    if cmd in ("use", "switch"):
+        return cmd_use(rest)
+    if cmd in ("server-remove", "profile-remove"):
+        return cmd_server_remove(rest)
 
     if cmd in ("setup", "wizard"):
         from setup_wizard import run_setup_wizard
@@ -1411,6 +1659,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--cloud-url", default="")
         p.add_argument("--cloud-sas", default="")
         p.add_argument("--token", default="")
+        p.add_argument("--profile", default="")
+        p.add_argument("--new-profile", action="store_true")
         p.add_argument("--allow-friends-console", action="store_true")
         p.add_argument("--non-interactive", action="store_true")
         ns = p.parse_args(rest)
@@ -1431,6 +1681,8 @@ def main(argv: list[str] | None = None) -> int:
             allow_console_friends=(True if ns.allow_friends_console else None),
             non_interactive=ns.non_interactive,
             ensure_agent_cb=ensure_local_agent,
+            profile=(ns.profile or server_override),
+            new_profile=ns.new_profile,
         )
     if cmd == "pre-start":
         return cmd_pre_start(

@@ -664,6 +664,103 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                     self.assertEqual(watcher.step(), "clean")
                     self.assertFalse(peer_has_unsynced_local_changes(cfg, load_ownership(cfg), {"running": False}))
 
+    def test_multi_server_profiles_switch_join_remove_and_cloud_prefix(self):
+        import mc_cli
+        import setup_wizard
+        from utils import cloud_sync
+        from utils.cluster_state import list_server_profiles, load_cluster_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_host = root / "host_state"
+            st_friend = root / "friend_state"
+            srv1 = root / "servers" / "alpha" / "server"
+            srv2 = root / "servers" / "skyblock" / "server"
+            srv1.mkdir(parents=True, exist_ok=True)
+            srv2.mkdir(parents=True, exist_ok=True)
+            (srv1 / "paper-1.21.4.jar").write_bytes(b"ALPHA")
+            (srv2 / "fabric-server-launch.jar").write_bytes(b"SKYBLOCK")
+
+            shared_sas = "https://acct.blob.core.windows.net/shared-container?sv=2023-11-03&sig=mock"
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st_host), "MC_PAIR_SKIP_AUTO_IP": "1"}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "mock")), \
+                 mock.patch.object(setup_wizard, "register_cloud_peer", return_value=(True, "ok", {})), \
+                 mock.patch.object(mc_cli, "register_cloud_peer", return_value=(True, "ok", {})):
+
+                # 1. Create Profile 1 as legacy root first (simulating existing single-server user!)
+                rc1 = mc_cli.main([
+                    "setup", "--non-interactive", "--role", "host",
+                    "--cluster", "alpha-smp", "--my-name", "Shivam", "--my-id", "shivam-pc",
+                    "--server-path", str(srv1), "--mc-port", "25565",
+                    "--cloud-url", "https://coord.example", "--cloud-sas", shared_sas,
+                ])
+                self.assertEqual(rc1, 0)
+                c1 = load_cluster_config()
+                self.assertEqual(c1["cluster_id"], "alpha-smp")
+                self.assertEqual(c1["cloud_prefix"], "")
+                port1 = int(c1["agent_port"])
+
+                # 2. Add 2nd server sharing the SAME Azure container -> auto-migrates #1, picks new port, sets cloud_prefix!
+                rc2 = mc_cli.main([
+                    "setup", "--non-interactive", "--new-profile", "--profile", "skyblock",
+                    "--role", "host", "--cluster", "skyblock-smp", "--my-name", "Shivam", "--my-id", "shivam-pc",
+                    "--server-path", str(srv2), "--mc-port", "25566",
+                    "--cloud-url", "https://coord.example", "--cloud-sas", shared_sas,
+                ])
+                self.assertEqual(rc2, 0)
+                c2 = load_cluster_config()
+                self.assertEqual(c2["cluster_id"], "skyblock-smp")
+                self.assertEqual(c2["cloud_prefix"], "clusters/skyblock-smp")
+                self.assertNotEqual(int(c2["agent_port"]), port1)
+
+                profs = list_server_profiles()
+                self.assertEqual({p["profile"] for p in profs}, {"alpha-smp", "skyblock"})
+
+                # 3. Switching profiles with `mcserver use` & one-shot `--server` flag
+                self.assertEqual(mc_cli.main(["use", "alpha-smp"]), 0)
+                self.assertEqual(load_cluster_config()["cluster_id"], "alpha-smp")
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_list:
+                    self.assertEqual(mc_cli.main(["servers"]), 0)
+                    out_list = buf_list.getvalue()
+                self.assertIn("alpha-smp", out_list)
+                self.assertIn("skyblock", out_list)
+
+                # One-shot `--server skyblock status` must show skyblock WITHOUT changing active profile!
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_st:
+                    self.assertEqual(mc_cli.main(["--server", "skyblock", "status"]), 0)
+                    self.assertIn("25566", buf_st.getvalue())
+                self.assertEqual(load_cluster_config()["cluster_id"], "alpha-smp")
+
+                # Verify cloud blob keys respect cloud_prefix cleanly
+                self.assertEqual(cloud_sync._scoped_blob(c1, "objects/abc"), "objects/abc")
+                self.assertEqual(cloud_sync._scoped_blob(c2, "objects/abc"), "clusters/skyblock-smp/objects/abc")
+
+                # 4. Build invite tokens for BOTH clusters and ensure friend `pair-join` keeps both isolated!
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as b_t1:
+                    self.assertEqual(mc_cli.main(["pair-init", "--invite"]), 0)
+                    tok1 = next(ln.strip().split('"')[1] for ln in b_t1.getvalue().splitlines() if "MCHOST-PAIR-v1:" in ln)
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as b_t2:
+                    self.assertEqual(mc_cli.main(["--server", "skyblock", "pair-init", "--invite"]), 0)
+                    tok2 = next(ln.strip().split('"')[1] for ln in b_t2.getvalue().splitlines() if "MCHOST-PAIR-v1:" in ln)
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st_friend), "MC_PAIR_SKIP_AUTO_IP": "1"}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "mock")), \
+                 mock.patch.object(mc_cli, "register_cloud_peer", return_value=(True, "ok", {})):
+                self.assertEqual(mc_cli.main(["pair-join", tok1, "--my-id", "friend-win11", "--my-name", "Friend", "--smp-root", str(root / "f_alpha")]), 0)
+                self.assertEqual(mc_cli.main(["pair-join", tok2, "--my-id", "friend-win11", "--my-name", "Friend", "--smp-root", str(root / "f_sky")]), 0)
+                f_profs = list_server_profiles()
+                self.assertEqual(len(f_profs), 2)
+                f_sky = load_cluster_config()
+                self.assertEqual(f_sky["cluster_id"], "skyblock-smp")
+                self.assertEqual(f_sky["cloud_prefix"], "clusters/skyblock-smp")
+
+                # Removing profile deletes metadata only, never Minecraft files
+                (srv2 / "world_marker.txt").write_text("KEEP", encoding="utf-8")
+                self.assertEqual(mc_cli.main(["server-remove", "skyblock-smp"]), 0)
+                self.assertEqual(len(list_server_profiles()), 1)
+                self.assertTrue((srv2 / "world_marker.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

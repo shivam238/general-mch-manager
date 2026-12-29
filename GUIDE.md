@@ -121,7 +121,10 @@ flowchart LR
 | Command | Description |
 |---|---|
 | `mcserver pair-init [--invite \| --append]` | Generate an invite token to add friends (`--invite` / `--append` for multi-host expansion). |
-| `mcserver pair-join "<token>"` | Join a cluster using an invite token (optional `--my-id`, `--my-name`, `--smp-root`, `--port`). |
+| `mcserver pair-join "<token>"` | Join a cluster using an invite token (auto-creates a new server profile if you already host another cluster!). |
+| `mcserver servers` / `mcserver profiles` | List all configured server profiles on this PC, active marker, ports, MC & agent status. |
+| `mcserver use <profile>` / `mcserver switch <profile>` | Switch active default server profile cleanly (or run any command one-off with `--server <profile>` / `-s <profile>`). |
+| `mcserver server-remove <profile>` | Remove a saved server profile cleanly (never deletes Minecraft world/server files on disk). |
 | `mcserver peers` | List all configured hosts, IDs, OS, and endpoints in the cluster. |
 | `mcserver peer-add --id <id> --ip <ip> [--name <name>] [--port 7842]` | Manually add or update a peer's IP/endpoint. |
 | `mcserver peer-remove <node_id>` | Remove a peer entry locally (without rotating the cluster secret). |
@@ -162,12 +165,14 @@ Every sync hashes the entire persistent `server_dir` — **not just `world/`**:
 
 ## 7. Configuration Reference (`cluster_config.json`)
 
-Stored under `%LOCALAPPDATA%\mc-host-manager\state\cluster_config.json` (Windows) or `~/.config/mc-host-manager/cluster_config.json` (Linux):
+Stored under `%LOCALAPPDATA%\mc-host-manager\` (Windows) or `~/.local/state/mc-host-manager/` (Linux). Single-server installs use root `cluster_config.json`; multi-server setups store isolated configs in `profiles/<profile>/cluster_config.json` (plus `active_profile.txt`), auto-assigning separate `agent_port` (`7842`, `7843`, ...) and isolated Azure `cloud_prefix` (`clusters/<cluster_id>`) when sharing a container.
 
 | Key | Default / Notes |
 |---|---|
 | `enabled` | `true` once joined/initialized as multi-host cluster |
+| `profile_name` | Profile slug name (when using multiple server profiles) |
 | `cluster_id` / `cluster_secret` | Unique cluster name and shared 256-bit hex HMAC secret |
+| `cloud_prefix` | Optional Azure Blob path prefix (`clusters/<id>`) auto-set if sharing one Azure container across servers |
 | `node_id` / `node_name` | Unique host ID (`shivam-fedora`) and display name |
 | `server_dir` / `backups_dir` | Local Minecraft server directory and `.tar.gz` backups directory |
 | `server_jar` | Startup server JAR filename (e.g. `fabric-server-launch.jar`) |

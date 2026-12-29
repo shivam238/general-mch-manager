@@ -12,6 +12,7 @@ from utils import backup_manager
 from utils.cluster_state import (
     append_history,
     cluster_mutex,
+    get_cluster_state_dir,
     is_console_allowed,
     load_cluster_config,
     load_ownership,
@@ -236,7 +237,12 @@ class OfflineAutoSyncWatcher:
 
 def handle_cluster_get(handler, path: str, mc_server) -> bool:
     if path == "/v1/cluster/ping":
-        _send_json(handler, {"ok": True, "service": "mc-host-agent", "os": platform.system().lower()})
+        payload: dict[str, Any] = {"ok": True, "service": "mc-host-agent", "os": platform.system().lower()}
+        if _is_loopback(handler.client_address):
+            cfg = load_cluster_config()
+            payload["cluster_id"] = cfg.get("cluster_id")
+            payload["state_dir"] = str(get_cluster_state_dir().resolve())
+        _send_json(handler, payload)
         return True
 
     if path == "/v1/cluster/status":

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
 from utils.cluster_api import OfflineAutoSyncWatcher, handle_cluster_get, handle_cluster_post, win_providers
-from utils.cluster_state import load_cluster_config
+from utils.cluster_state import get_cluster_state_dir, load_cluster_config
 from utils.server_controller import ServerController
 
 mc_agent_server = ServerController()
@@ -38,6 +38,9 @@ class AgentHandler(BaseHTTPRequestHandler):
 
 
 def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
+    pinned_dir = str(get_cluster_state_dir().resolve())
+    os.environ["MC_CLUSTER_STATE_DIR"] = pinned_dir
+    os.environ.pop("MC_SERVER_PROFILE", None)
     cfg = load_cluster_config()
     host = bind_host or os.environ.get("MC_AGENT_BIND", "0.0.0.0")
     listen_port = int(port or os.environ.get("MC_AGENT_PORT") or cfg.get("agent_port") or 7842)
