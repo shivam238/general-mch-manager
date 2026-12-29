@@ -35,6 +35,10 @@ from utils.sync_manifest import (
     apply_staged_sync,
     build_manifest,
     compute_sync_plan,
+    load_manifest_cache,
+    manifest_stat_cache_path,
+    record_applied_manifest_cache,
+    save_manifest_cache,
     stage_has_verified_file,
     staging_dir_for,
     verify_manifest_digest,
@@ -227,9 +231,11 @@ def handle_handover_prepare(
             save_ownership(own)
             return 500, {"ok": False, "msg": f"Verified backup creation failed: {e}"}
 
-        # Build deterministic SHA-256 sync manifest
+        # Build deterministic SHA-256 sync manifest (using stat cache for unchanged files)
         try:
-            manifest = build_manifest(cfg["server_dir"])
+            cache_path = manifest_stat_cache_path(cfg)
+            manifest = build_manifest(cfg["server_dir"], cached_manifest=load_manifest_cache(cache_path))
+            save_manifest_cache(cache_path, manifest)
         except Exception as e:
             own["transfer_state"] = "idle"
             own["pending_new_owner"] = ""
@@ -599,6 +605,7 @@ def perform_handover_to_me(
         )
         if not ok_apply:
             return False, apply_msg, own
+        record_applied_manifest_cache(cfg["server_dir"], manifest_stat_cache_path(cfg), manifest)
 
         # Step 8: Atomically commit exclusive ownership transfer E -> E + 1
         progress(94, "Transferring exclusive host ownership...")

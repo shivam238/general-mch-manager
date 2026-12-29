@@ -26,6 +26,10 @@ from utils.sync_manifest import (
     apply_staged_sync,
     build_manifest,
     compute_sync_plan,
+    load_manifest_cache,
+    manifest_stat_cache_path,
+    record_applied_manifest_cache,
+    save_manifest_cache,
     sha256_file,
     stage_has_verified_file,
     staging_dir_for,
@@ -671,7 +675,13 @@ def push_server_to_cloud(
     server_dir = Path(cfg["server_dir"]).expanduser().resolve()
 
     progress(5, "Building SHA-256 manifest of server files...")
-    manifest = build_manifest(server_dir, progress_cb=lambda p, m: progress(5 + int(p * 0.2), m))
+    cache_path = manifest_stat_cache_path(cfg)
+    manifest = build_manifest(
+        server_dir,
+        progress_cb=lambda p, m: progress(5 + int(p * 0.2), m),
+        cached_manifest=load_manifest_cache(cache_path),
+    )
+    save_manifest_cache(cache_path, manifest)
     manifest_sha = manifest["manifest_sha256"]
 
     # Deduplicate by sha256 so identical files upload only once
@@ -852,5 +862,6 @@ def pull_server_from_cloud(
     )
     if not ok_apply:
         return False, apply_msg
+    record_applied_manifest_cache(server_dir, manifest_stat_cache_path(cfg), manifest)
     progress(100, apply_msg)
     return True, apply_msg

@@ -162,6 +162,7 @@ def load_cluster_config() -> dict[str, Any]:
         "max_ram": str(raw.get("max_ram") or "3584M"),
         "backup_retention": int(raw.get("backup_retention") or 10),
         "pre_sync_backup": str(raw.get("pre_sync_backup") or "delta"),
+        "auto_sync_offline_changes": bool(raw.get("auto_sync_offline_changes", True)),
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
         "portable_cli": bool(raw.get("portable_cli", False)),
         "peers": raw.get("peers") if isinstance(raw.get("peers"), dict) else {},

@@ -4,10 +4,11 @@ from __future__ import annotations
 import os
 import signal
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
-from utils.cluster_api import handle_cluster_get, handle_cluster_post, win_providers
+from utils.cluster_api import OfflineAutoSyncWatcher, handle_cluster_get, handle_cluster_post, win_providers
 from utils.cluster_state import load_cluster_config
 from utils.server_controller import ServerController
 
@@ -54,12 +55,30 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _shutdown)
 
+    stop_evt = threading.Event()
+    try:
+        poll_s = max(0.2, float(os.environ.get("MC_AUTO_SYNC_INTERVAL") or 12.0))
+    except (TypeError, ValueError):
+        poll_s = 12.0
+    watcher = OfflineAutoSyncWatcher(mc_agent_server)
+
+    def _auto_sync_loop() -> None:
+        while not stop_evt.wait(poll_s):
+            try:
+                watcher.step()
+            except Exception:
+                pass
+
+    sync_thread = threading.Thread(target=_auto_sync_loop, daemon=True)
+    sync_thread.start()
+
     print(f"[mc-agent] Listening on {host}:{listen_port} (node_id={cfg['node_id']})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_evt.set()
         if mc_agent_server.is_running():
             mc_agent_server.stop(timeout_seconds=120.0)
         win_providers.stop_all()

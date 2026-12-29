@@ -26,7 +26,15 @@ from utils.handover import (
 )
 from utils.process_guard import inspect_minecraft_runtime, wait_for_minecraft_stopped
 from utils.providers_win import WindowsProviderManager
-from utils.sync_manifest import validate_rel_posix
+from utils.sync_manifest import (
+    build_manifest,
+    compute_local_stat_fingerprint,
+    has_local_stat_changes,
+    load_manifest_cache,
+    manifest_stat_cache_path,
+    save_manifest_cache,
+    validate_rel_posix,
+)
 
 win_providers = WindowsProviderManager()
 _local_op_lock = threading.Lock()
@@ -70,6 +78,144 @@ def _verify_cluster_auth(handler, method: str, path: str, body_bytes: bytes = b"
     return True, cfg
 
 
+def peer_has_unsynced_local_changes(
+    cfg: dict[str, Any],
+    own: dict[str, Any],
+    rt: dict[str, Any],
+) -> bool:
+    """Fast O(stat) check for whether this stopped owner host has unpushed offline mod/config edits."""
+    if not cfg.get("enabled") or rt.get("running"):
+        return False
+    if own.get("owner_id") != cfg.get("node_id") or own.get("mc_state") != "stopped" or own.get("transfer_state") != "idle":
+        return False
+    synced_sha = str(own.get("last_manifest_sha256") or "")
+    cache_data = load_manifest_cache(manifest_stat_cache_path(cfg))
+    return has_local_stat_changes(
+        cfg["server_dir"],
+        cache_data,
+        expected_manifest_sha=synced_sha,
+    )
+
+
+class OfflineAutoSyncWatcher:
+    """Background watcher that auto-pushes offline mod/config edits to Cloud once settled."""
+
+    def __init__(self, mc_server) -> None:
+        self.mc_server = mc_server
+        self._last_dirty_fp: str = ""
+        self._settled_ticks: int = 0
+
+    def step(self) -> str:
+        from utils.cloud_sync import cloud_configured, fetch_cloud_state, push_server_to_cloud
+
+        cfg = load_cluster_config()
+        if not cfg.get("enabled") or not cfg.get("auto_sync_offline_changes", True):
+            return "skipped"
+        if not cloud_configured(cfg) or self.mc_server.is_running():
+            return "skipped"
+        srv_dir = Path(cfg["server_dir"]).expanduser()
+        if not srv_dir.is_dir():
+            return "skipped"
+
+        own = load_ownership(cfg)
+        my_id = str(cfg.get("node_id") or "")
+        if own.get("owner_id") != my_id or own.get("mc_state") != "stopped" or own.get("transfer_state") != "idle":
+            return "skipped"
+
+        synced_sha = str(own.get("last_manifest_sha256") or "")
+        cache_path = manifest_stat_cache_path(cfg)
+        cache_data = load_manifest_cache(cache_path)
+
+        if cache_data is None:
+            if not synced_sha:
+                return "skipped"
+            if not _local_op_lock.acquire(blocking=False):
+                return "busy"
+            try:
+                manifest = build_manifest(srv_dir)
+                save_manifest_cache(cache_path, manifest)
+                cache_data = manifest
+                if manifest["manifest_sha256"] == synced_sha:
+                    self._last_dirty_fp = ""
+                    self._settled_ticks = 0
+                    return "cache_initialized"
+            finally:
+                _local_op_lock.release()
+
+        if not has_local_stat_changes(srv_dir, cache_data, expected_manifest_sha=synced_sha):
+            self._last_dirty_fp = ""
+            self._settled_ticks = 0
+            return "clean"
+
+        fp = compute_local_stat_fingerprint(srv_dir)
+        if not fp:
+            return "skipped"
+        if fp != self._last_dirty_fp:
+            self._last_dirty_fp = fp
+            self._settled_ticks = 0
+            return "settling"
+        self._settled_ticks += 1
+
+        if not _local_op_lock.acquire(blocking=False):
+            return "busy"
+        try:
+            with cluster_mutex(timeout_seconds=2.0):
+                cfg = load_cluster_config()
+                own = load_ownership(cfg)
+                if self.mc_server.is_running() or own.get("owner_id") != cfg["node_id"] or own.get("mc_state") != "stopped" or own.get("transfer_state") != "idle":
+                    return "skipped"
+                rt = inspect_minecraft_runtime(
+                    cfg["server_dir"],
+                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                    mc_port=int(cfg.get("mc_port", 25565)),
+                    vc_port=int(cfg.get("voicechat_port", 24454)),
+                )
+                if rt["running"]:
+                    return "skipped"
+
+                ok_cs, _, cstate = fetch_cloud_state(cfg)
+                if not ok_cs:
+                    return "error:cloud_unreachable"
+                if str(cstate.get("owner_id") or "") != cfg["node_id"] or str(cstate.get("mc_state") or "stopped") != "stopped":
+                    return "skipped"
+
+                # Double-check if current content hash actually differs from DO manifest
+                cached_now = load_manifest_cache(cache_path)
+                manifest_check = build_manifest(srv_dir, cached_manifest=cached_now)
+                save_manifest_cache(cache_path, manifest_check)
+                if manifest_check["manifest_sha256"] == str(cstate.get("manifest_sha256") or ""):
+                    own["last_manifest_sha256"] = manifest_check["manifest_sha256"]
+                    save_ownership(own)
+                    self._last_dirty_fp = ""
+                    self._settled_ticks = 0
+                    return "clean"
+
+                ok_p, msg_p, cstate2 = push_server_to_cloud(
+                    cfg,
+                    backup_file=str(own.get("last_backup_file") or ""),
+                )
+                if not ok_p:
+                    return f"error:{msg_p}"
+                own2 = load_ownership(cfg)
+                own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
+                own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or manifest_check["manifest_sha256"])
+                save_ownership(own2)
+                self._last_dirty_fp = ""
+                self._settled_ticks = 0
+                print(
+                    f"[mc-agent] Auto-synced offline changes to Cloud (epoch {own2['epoch']})",
+                    flush=True,
+                )
+                return "synced"
+        except TimeoutError:
+            return "busy"
+        except Exception as e:
+            return f"error:{e}"
+        finally:
+            _local_op_lock.release()
+
+
 def handle_cluster_get(handler, path: str, mc_server) -> bool:
     if path == "/v1/cluster/ping":
         _send_json(handler, {"ok": True, "service": "mc-host-agent", "os": platform.system().lower()})
@@ -94,6 +240,7 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
             "os": cfg["os"],
             "ownership": own,
             "runtime": rt,
+            "local_offline_changes": peer_has_unsynced_local_changes(cfg, own, rt),
         })
         return True
 

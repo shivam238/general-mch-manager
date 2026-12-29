@@ -163,6 +163,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
         c_mc_state = str(cstate.get("mc_state") or "stopped")
         c_sync_state = str(cstate.get("sync_state") or "uninitialized")
         c_manifest = str(cstate.get("manifest_sha256") or "")
+        skip_peer_poll = ""
 
         if c_epoch > 0 and c_owner and c_owner != my_id:
             if c_mc_state == "running":
@@ -170,7 +171,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     print(f"[FAIL] Minecraft is running on {c_owner_name} ({c_owner}).", file=sys.stderr)
                     return 1
                 print(f"[INFO] Minecraft is currently running on {c_owner_name} ({c_owner}). Starting safe live handover...")
-                ok_h, msg_h, _ = perform_handover_to_me(
+                ok_h, msg_h, new_own = perform_handover_to_me(
                     cfg,
                     expected_owner_id=c_owner,
                     progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
@@ -179,6 +180,9 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                 if not ok_h:
                     print(f"[FAIL] {msg_h}", file=sys.stderr)
                     return 1
+                if new_own.get("last_manifest_sha256"):
+                    c_manifest = str(new_own["last_manifest_sha256"])
+                skip_peer_poll = c_owner
                 print(f"[ OK ] {msg_h}")
             elif c_sync_state != "synced" or not c_manifest:
                 # Previous owner stopped without finishing cloud upload; try P2P handover if reachable
@@ -186,7 +190,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                 if ok_p and not no_handover:
                     if not ui_is_live():
                         print(f"[INFO] {c_owner_name} has unsynced local state and is online. Pulling via direct handover...")
-                    (ok_h, msg_h, _), _ = run_with_progress_box(
+                    (ok_h, msg_h, new_own), _ = run_with_progress_box(
                         f"MC SERVER • HANDOVER ({c_owner_name} -> {cfg['node_name']})",
                         lambda cb: perform_handover_to_me(
                             cfg,
@@ -199,6 +203,9 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     if not ok_h:
                         print(f"[FAIL] {msg_h}", file=sys.stderr)
                         return 1
+                    if new_own.get("last_manifest_sha256"):
+                        c_manifest = str(new_own["last_manifest_sha256"])
+                    skip_peer_poll = c_owner
                 else:
                     print(
                         f"[FAIL] Fail-closed: previous host '{c_owner_name}' stopped without finishing cloud upload (sync_state={c_sync_state}) and is offline.\n"
@@ -207,8 +214,35 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     )
                     return 1
             else:
+                # Check if online previous host has unpushed offline mod/config edits before pulling Cloud
+                handled_via_p2p = False
+                if not no_handover and c_owner in (cfg.get("peers") or {}):
+                    ok_p, _, pdata = query_peer_status(cfg, c_owner, timeout=2.0)
+                    if ok_p:
+                        skip_peer_poll = c_owner
+                        if (pdata.get("runtime") or {}).get("running") or pdata.get("local_offline_changes"):
+                            if not ui_is_live():
+                                print(f"[INFO] {c_owner_name} is online with newer local changes. Syncing via direct handover...")
+                            (ok_h, msg_h, new_own), _ = run_with_progress_box(
+                                f"MC SERVER • HANDOVER ({c_owner_name} -> {cfg['node_name']})",
+                                lambda cb: perform_handover_to_me(
+                                    cfg,
+                                    expected_owner_id=c_owner,
+                                    progress_cb=cb,
+                                    backup_mode=("off" if skip_backup else None),
+                                ),
+                                label="Direct Handover",
+                            )
+                            if not ok_h:
+                                print(f"[FAIL] {msg_h}", file=sys.stderr)
+                                return 1
+                            if new_own.get("last_manifest_sha256"):
+                                c_manifest = str(new_own["last_manifest_sha256"])
+                            handled_via_p2p = True
+                            print(format_status_row("ok", "Live Peer Sync", msg_h) if ui_is_live() else f"[ OK ] {msg_h}")
+
                 # Other PC is stopped & cloud is synced -> pull directly from cloud even if other PC is OFF!
-                if own.get("last_manifest_sha256") != c_manifest or not (Path(cfg["server_dir"]).expanduser() / "world").is_dir():
+                if not handled_via_p2p and (own.get("last_manifest_sha256") != c_manifest or not (Path(cfg["server_dir"]).expanduser() / "world").is_dir()):
                     if not ui_is_live():
                         print(f"[INFO] Latest world is in cloud from {c_owner_name} (even if their PC is OFF). Syncing delta...")
                     (ok_pull, msg_pull), _ = run_with_progress_box(
@@ -246,7 +280,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
 
         # Also check reachable peers aren't running Minecraft unexpectedly
         for pid in (cfg.get("peers") or {}).keys():
-            if pid == my_id:
+            if pid == my_id or pid == skip_peer_poll:
                 continue
             ok_p, _, pdata = query_peer_status(cfg, pid, timeout=2.5)
             if ok_p and (pdata.get("runtime") or {}).get("running"):
@@ -286,7 +320,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
 
         (ok, msg, _), _ = run_with_progress_box(
             "MC SERVER • PEER HANDOVER",
-            lambda cb: perform_handover_to_me(cfg, progress_cb=cb),
+            lambda cb: perform_handover_to_me(cfg, progress_cb=cb, backup_mode=("off" if skip_backup else None)),
             label="Peer Handover",
         )
         if not ok:

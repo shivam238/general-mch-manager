@@ -564,6 +564,106 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
         self.assertIn("mcserver restore [archive|index]", out_help)
         self.assertNotIn("mcserver console", out_help)
 
+    def test_manifest_stat_cache_offline_dirty_detection_and_auto_sync_watcher(self):
+        import time as _time
+        from utils import cloud_sync
+        from utils.cluster_api import OfflineAutoSyncWatcher, peer_has_unsynced_local_changes
+        from utils.cluster_state import load_ownership, save_cluster_config, save_ownership
+        from utils.sync_manifest import (
+            build_manifest,
+            has_local_stat_changes,
+            load_manifest_cache,
+            manifest_stat_cache_path,
+            record_applied_manifest_cache,
+            save_manifest_cache,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_dir = root / "state"
+            smp = root / "smp"
+            srv = smp / "server"
+            bkp = smp / "backups"
+            (srv / "mods").mkdir(parents=True, exist_ok=True)
+            (srv / "world").mkdir(parents=True, exist_ok=True)
+            for i in range(5):
+                (srv / "mods" / f"static-{i}.jar").write_bytes(f"MOD{i}".encode() * 100)
+            (srv / "world" / "level.dat").write_bytes(b"LVL_INITIAL")
+
+            m1 = build_manifest(srv)
+            cache_file = bkp.parent / ".mc-manifest-stat-cache.json"
+            save_manifest_cache(cache_file, m1)
+
+            # Edit ONLY 1 file -> cached build_manifest must read ONLY that 1 file from disk!
+            _time.sleep(0.02)
+            (srv / "mods" / "new-mod.jar").write_bytes(b"BRAND_NEW_MOD")
+            hash_calls = []
+            orig_sha = __import__("utils.sync_manifest", fromlist=["sha256_file"]).sha256_file
+            def _counting_sha(fp, *a, **kw):
+                hash_calls.append(Path(fp).name)
+                return orig_sha(fp, *a, **kw)
+
+            with mock.patch("utils.sync_manifest.sha256_file", side_effect=_counting_sha):
+                m2 = build_manifest(srv, cached_manifest=load_manifest_cache(cache_file))
+            self.assertEqual(hash_calls, ["new-mod.jar"])
+            self.assertNotEqual(m1["manifest_sha256"], m2["manifest_sha256"])
+
+            # Applied manifest cache matches local stats -> zero false offline dirty flags
+            record_applied_manifest_cache(srv, cache_file, m2)
+            self.assertFalse(has_local_stat_changes(srv, load_manifest_cache(cache_file), expected_manifest_sha=m2["manifest_sha256"]))
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st_dir)}):
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "auto-sync-smp",
+                    "node_id": "host-1",
+                    "node_name": "Host1",
+                    "smp_root": str(smp),
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                    "cluster_secret": "a" * 64,
+                    "cloud_coordinator_url": "https://coord.example",
+                    "cloud_blob_sas_url": "https://blob.example/container?sv=mock",
+                    "auto_sync_offline_changes": True,
+                })
+                save_ownership({
+                    "cluster_id": "auto-sync-smp",
+                    "epoch": 4,
+                    "owner_id": "host-1",
+                    "owner_name": "Host1",
+                    "mc_state": "stopped",
+                    "transfer_state": "idle",
+                    "last_manifest_sha256": m2["manifest_sha256"],
+                })
+                own = load_ownership(cfg)
+                self.assertFalse(peer_has_unsynced_local_changes(cfg, own, {"running": False}))
+
+                # Drop an offline mod -> peer_has_unsynced_local_changes flips True immediately!
+                (srv / "mods" / "offline-mod.jar").write_bytes(b"OFFLINE_MOD_JAR")
+                self.assertTrue(peer_has_unsynced_local_changes(cfg, own, {"running": False}))
+
+                class _FakeMC:
+                    def is_running(self):
+                        return False
+
+                watcher = OfflineAutoSyncWatcher(_FakeMC())
+                pushed = []
+
+                def _fake_push(c, *, backup_file="", progress_cb=None):
+                    m3 = build_manifest(srv, cached_manifest=load_manifest_cache(manifest_stat_cache_path(c)))
+                    save_manifest_cache(manifest_stat_cache_path(c), m3)
+                    pushed.append(m3["manifest_sha256"])
+                    return True, "ok", {"epoch": 5, "manifest_sha256": m3["manifest_sha256"]}
+
+                with mock.patch.object(cloud_sync, "fetch_cloud_state", return_value=(True, "OK", {"owner_id": "host-1", "mc_state": "stopped", "manifest_sha256": m2["manifest_sha256"]})), \
+                     mock.patch.object(cloud_sync, "push_server_to_cloud", side_effect=_fake_push):
+                    self.assertEqual(watcher.step(), "settling")
+                    self.assertEqual(pushed, [])
+                    self.assertEqual(watcher.step(), "synced")
+                    self.assertEqual(len(pushed), 1)
+                    self.assertEqual(watcher.step(), "clean")
+                    self.assertFalse(peer_has_unsynced_local_changes(cfg, load_ownership(cfg), {"running": False}))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

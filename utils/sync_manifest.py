@@ -83,17 +83,9 @@ def validate_rel_posix(rel_posix: str) -> Path:
     return p
 
 
-def build_manifest(
-    server_dir: str | Path,
-    *,
-    progress_cb: Callable[[int, str], None] | None = None,
-) -> dict[str, Any]:
-    """Scan server_dir and compute a deterministic SHA-256 manifest of persistent files."""
-    root = Path(server_dir).expanduser().resolve()
-    if not root.is_dir():
-        raise RuntimeError(f"Server directory not found: {root}")
-
-    candidates: list[tuple[Path, str]] = []
+def _scan_persistent_entries(root: Path) -> tuple[list[tuple[Path, str, int, int]], list[str]]:
+    """Walk persistent server files and empty dirs, respecting all sync exclusions."""
+    entries: list[tuple[Path, str, int, int]] = []
     empty_dirs: list[str] = []
 
     for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
@@ -118,30 +110,159 @@ def build_manifest(
             rel_parts = rel_root.parts + (fn,)
             if is_excluded_rel(rel_parts, is_dir=False):
                 continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
             rel_posix = "/".join(rel_parts)
-            candidates.append((fp, rel_posix))
+            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+            entries.append((fp, rel_posix, int(st.st_size), mtime_ns))
             kept_files.append(fn)
 
         if rel_root.parts and not kept_dirs and not kept_files:
             empty_dirs.append("/".join(rel_root.parts))
 
+    return entries, sorted(empty_dirs)
+
+
+def manifest_stat_cache_path(cfg: dict[str, Any]) -> Path:
+    return Path(cfg["backups_dir"]).expanduser().parent / ".mc-manifest-stat-cache.json"
+
+
+def load_manifest_cache(cache_path: str | Path) -> dict[str, Any] | None:
+    p = Path(cache_path).expanduser()
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_manifest_cache(cache_path: str | Path, manifest: dict[str, Any]) -> None:
+    p = Path(cache_path).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+
+
+def compute_local_stat_fingerprint(server_dir: str | Path) -> str:
+    """Fast zero-read SHA-256 fingerprint over relative path, size, and mtime_ns."""
+    root = Path(server_dir).expanduser().resolve()
+    if not root.is_dir():
+        return ""
+    entries, empty_dirs = _scan_persistent_entries(root)
+    h = hashlib.sha256()
+    for _, rel_posix, sz, mtime_ns in entries:
+        h.update(f"{rel_posix}|{sz}|{mtime_ns}\n".encode("utf-8"))
+    for ed in empty_dirs:
+        h.update(f"D|{ed}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def has_local_stat_changes(
+    server_dir: str | Path,
+    cached_manifest: dict[str, Any] | None,
+    *,
+    expected_manifest_sha: str = "",
+) -> bool:
+    """Return True if local server_dir differs from cached_manifest (size/mtime/file set)."""
+    if expected_manifest_sha and cached_manifest is not None:
+        if str(cached_manifest.get("manifest_sha256") or "") != expected_manifest_sha:
+            return True
+    if cached_manifest is None or not isinstance(cached_manifest.get("files"), dict):
+        return False
+
+    root = Path(server_dir).expanduser().resolve()
+    if not root.is_dir():
+        return False
+
+    entries, empty_dirs = _scan_persistent_entries(root)
+    prev_files: dict[str, Any] = cached_manifest["files"]
+    prev_dirs = sorted(str(d) for d in (cached_manifest.get("empty_dirs") or []))
+    if empty_dirs != prev_dirs or len(entries) != len(prev_files):
+        return True
+    for _, rel_posix, sz, mtime_ns in entries:
+        pm = prev_files.get(rel_posix)
+        if not isinstance(pm, dict):
+            return True
+        if int(pm.get("size", -1)) != sz or int(pm.get("mtime_ns", -2)) != mtime_ns:
+            return True
+    return False
+
+
+def record_applied_manifest_cache(
+    server_dir: str | Path,
+    cache_path: str | Path,
+    applied_manifest: dict[str, Any],
+) -> None:
+    """Record local (size, mtime_ns) paired with verified SHA-256 digests from applied_manifest."""
+    root = Path(server_dir).expanduser().resolve()
+    if not root.is_dir() or not isinstance(applied_manifest, dict):
+        return
+    remote_files = applied_manifest.get("files") or {}
+    entries, empty_dirs = _scan_persistent_entries(root)
+    local_files: dict[str, dict[str, Any]] = {}
+    for fp, rel_posix, sz, mtime_ns in entries:
+        rm = remote_files.get(rel_posix)
+        sha = str(rm.get("sha256") or "").lower() if (isinstance(rm, dict) and int(rm.get("size", -1)) == sz) else sha256_file(fp)
+        local_files[rel_posix] = {"size": sz, "mtime_ns": mtime_ns, "sha256": sha}
+    snapshot = {
+        "version": MANIFEST_VERSION,
+        "manifest_sha256": str(applied_manifest.get("manifest_sha256") or ""),
+        "empty_dirs": empty_dirs,
+        "files": local_files,
+    }
+    save_manifest_cache(cache_path, snapshot)
+
+
+def build_manifest(
+    server_dir: str | Path,
+    *,
+    progress_cb: Callable[[int, str], None] | None = None,
+    cached_manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Scan server_dir and compute a deterministic SHA-256 manifest, reusing unchanged (size, mtime_ns) hashes."""
+    root = Path(server_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise RuntimeError(f"Server directory not found: {root}")
+
+    entries, empty_dirs = _scan_persistent_entries(root)
+    prev_files: dict[str, Any] = (cached_manifest.get("files") or {}) if isinstance(cached_manifest, dict) else {}
+
     files_map: dict[str, dict[str, Any]] = {}
     total_bytes = 0
-    total = len(candidates)
-    for idx, (fp, rel_posix) in enumerate(candidates, 1):
-        st = fp.stat()
-        digest = sha256_file(fp)
+    total = len(entries)
+    last_reported_pct = -1
+    for idx, (fp, rel_posix, sz, mtime_ns) in enumerate(entries, 1):
+        pm = prev_files.get(rel_posix)
+        cached_sha = ""
+        if isinstance(pm, dict) and int(pm.get("size", -1)) == sz and int(pm.get("mtime_ns", -2)) == mtime_ns:
+            cand_sha = str(pm.get("sha256") or "").lower()
+            if len(cand_sha) == 64:
+                cached_sha = cand_sha
+        digest = cached_sha if cached_sha else sha256_file(fp)
         files_map[rel_posix] = {
-            "size": int(st.st_size),
+            "size": sz,
             "sha256": digest,
-            "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+            "mtime_ns": mtime_ns,
         }
-        total_bytes += int(st.st_size)
-        if progress_cb is not None and (idx % 50 == 0 or idx == total):
-            progress_cb(int((idx / max(1, total)) * 100), f"Hashing server files ({idx}/{total})...")
+        total_bytes += sz
+        if progress_cb is not None:
+            pct = int((idx / max(1, total)) * 100)
+            if (not cached_sha and (idx % 25 == 0 or pct != last_reported_pct)) or idx == total or idx % 500 == 0:
+                last_reported_pct = pct
+                progress_cb(pct, f"Hashing server files ({idx}/{total})...")
 
     canonical = json.dumps(
-        {"files": files_map, "empty_dirs": sorted(empty_dirs)},
+        {"files": files_map, "empty_dirs": empty_dirs},
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -152,7 +273,7 @@ def build_manifest(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "total_files": len(files_map),
         "total_bytes": total_bytes,
-        "empty_dirs": sorted(empty_dirs),
+        "empty_dirs": empty_dirs,
         "files": files_map,
         "manifest_sha256": manifest_sha,
     }
