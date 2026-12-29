@@ -1,4 +1,4 @@
-"""Cross-platform ANSI boxed TUI & live progress renderer (Linux & Windows)."""
+"""Cross-platform ANSI boxed TUI, animated spinner & progress renderer (Linux & Windows)."""
 from __future__ import annotations
 
 import os
@@ -84,12 +84,14 @@ def _box_chars() -> dict[str, str]:
             "ml": "├", "mr": "┤", "h": "─", "v": "│",
             "ok": "✓", "fail": "✗", "skip": "○", "warn": "!",
             "dot": "●", "ptr": "❯",
+            "bar_on": "█", "bar_off": "░", "pulse": "━", "track": "─",
         }
     return {
         "tl": "+", "tr": "+", "bl": "+", "br": "+",
         "ml": "+", "mr": "+", "h": "-", "v": "|",
         "ok": "OK", "fail": "X", "skip": "o", "warn": "!",
         "dot": "*", "ptr": ">",
+        "bar_on": "#", "bar_off": "-", "pulse": "=", "track": "-",
     }
 
 
@@ -99,29 +101,38 @@ def _spinner_frames() -> tuple[str, ...]:
     return ("|", "/", "-", "\\")
 
 
-def _box_width(preferred: int = 62) -> int:
+def _box_width(preferred: int = 68) -> int:
     try:
         cols = shutil.get_terminal_size((80, 24)).columns
     except Exception:
         cols = 80
-    return max(52, min(preferred, cols - 2))
+    return max(54, min(preferred, cols - 2))
 
 
-def box_lines(title: str, rows: list[str], *, width: int = 62, sections: list[list[str]] | None = None) -> list[str]:
-    """Build lines for a bordered cyan box. Pass `sections` instead of `rows` to put dividers between blocks."""
+def _fit_line_for_box(line: str, inner: int) -> tuple[str, int]:
+    """Clip visible text cleanly to `inner` without breaking ANSI sequences when not clipped."""
+    vis = _visible_len(line)
+    if vis <= inner:
+        return line, vis
+    ell = "…" if _supports_unicode() else "."
+    plain = _ANSI_RE.sub("", line)
+    clipped = plain[: max(1, inner - 1)] + ell
+    return clipped, len(clipped)
+
+
+def box_lines(title: str, rows: list[str], *, width: int = 68, sections: list[list[str]] | None = None) -> list[str]:
+    """Build lines for a bordered cyan box. Pass `sections` instead of `rows` to insert dividers."""
     w = _box_width(width)
     inner = w - 2
     ch = _box_chars()
     out: list[str] = [f"{CYAN}{ch['tl']}{ch['h'] * inner}{ch['tr']}{RESET}"]
 
-    t_vis = len(_ANSI_RE.sub("", title))
-    if t_vis >= inner:
-        t_pad_l = 1
-        t_pad_r = max(0, inner - t_vis - 1)
-    else:
-        t_pad_l = (inner - t_vis) // 2
-        t_pad_r = inner - t_vis - t_pad_l
-    out.append(f"{CYAN}{ch['v']}{RESET}{' ' * t_pad_l}{BOLD}{WHITE}{title}{RESET}{' ' * t_pad_r}{CYAN}{ch['v']}{RESET}")
+    t_plain = _ANSI_RE.sub("", title)
+    if len(t_plain) > inner - 2:
+        t_plain = t_plain[: max(1, inner - 3)] + ("…" if _supports_unicode() else ".")
+    t_pad_l = max(0, (inner - len(t_plain)) // 2)
+    t_pad_r = max(0, inner - len(t_plain) - t_pad_l)
+    out.append(f"{CYAN}{ch['v']}{RESET}{' ' * t_pad_l}{BOLD}{WHITE}{t_plain}{RESET}{' ' * t_pad_r}{CYAN}{ch['v']}{RESET}")
     out.append(f"{CYAN}{ch['ml']}{ch['h'] * inner}{ch['mr']}{RESET}")
 
     blocks = sections if sections is not None else [rows]
@@ -129,19 +140,23 @@ def box_lines(title: str, rows: list[str], *, width: int = 62, sections: list[li
         if b_idx > 0:
             out.append(f"{CYAN}{ch['ml']}{ch['h'] * inner}{ch['mr']}{RESET}")
         for line in block:
-            vis = _visible_len(line)
-            if vis > inner:
-                plain = _ANSI_RE.sub("", line)
-                line = plain[: max(1, inner - 1)] + ("…" if _supports_unicode() else ".")
-                vis = _visible_len(line)
+            fitted, vis = _fit_line_for_box(line, inner)
             pad = max(0, inner - vis)
-            out.append(f"{CYAN}{ch['v']}{RESET}{line}{' ' * pad}{CYAN}{ch['v']}{RESET}")
+            out.append(f"{CYAN}{ch['v']}{RESET}{fitted}{' ' * pad}{CYAN}{ch['v']}{RESET}")
 
     out.append(f"{CYAN}{ch['bl']}{ch['h'] * inner}{ch['br']}{RESET}")
     return out
 
 
-def format_status_row(state: str, label: str, msg: str, dur: str = "", tick: int = 0) -> str:
+def format_status_row(
+    state: str,
+    label: str,
+    msg: str,
+    dur: str = "",
+    tick: int = 0,
+    msg_width: int = 34,
+) -> str:
+    """Format a fixed-width row so icons, labels, messages, and timers never shift horizontally."""
     ch = _box_chars()
     frames = _spinner_frames()
     if state == "spin":
@@ -157,9 +172,41 @@ def format_status_row(state: str, label: str, msg: str, dur: str = "", tick: int
     else:
         icon, col = ch["skip"], DIM
 
-    dur_part = f" {DIM}({dur}){RESET}" if dur else ""
-    msg_part = f"{DIM}{msg}{RESET}" if state == "skip" else msg
-    return f"  {col}{icon}{RESET} {label:<16} {msg_part}{dur_part}"
+    ell = "…" if _supports_unicode() else "."
+    label_pad = f"{label[:17]:<17}"
+    msg_clean = msg if len(msg) <= msg_width else (msg[: max(1, msg_width - 1)] + ell)
+    msg_pad = f"{msg_clean:<{msg_width}}"
+
+    if state == "skip":
+        msg_styled = f"{DIM}{msg_pad}{RESET}"
+    elif state == "warn_spin" or state == "warn":
+        msg_styled = f"{YELLOW}{msg_pad}{RESET}"
+    else:
+        msg_styled = msg_pad
+
+    dur_part = f" {DIM}{dur:>7}{RESET}" if dur else ""
+    return f"  {col}{icon}{RESET} {label_pad} {msg_styled}{dur_part}"
+
+
+def render_progress_bar(pct: int, width: int = 22) -> str:
+    ch = _box_chars()
+    clamped = max(0, min(100, int(pct)))
+    filled = int(round((clamped / 100.0) * width))
+    empty = max(0, width - filled)
+    return f"{GREEN}{ch['bar_on'] * filled}{DIM}{ch['bar_off'] * empty}{RESET} {BOLD}{clamped:3d}%{RESET}"
+
+
+def render_pulse_bar(tick: int, width: int = 24, seg_len: int = 6) -> str:
+    """Smooth back-and-forth sliding bar for indeterminate operations (booting/stopping)."""
+    ch = _box_chars()
+    span = max(1, width - seg_len)
+    cycle = span * 2
+    pos = tick % cycle
+    offset = pos if pos <= span else (cycle - pos)
+    left = ch["track"] * offset
+    mid = ch["pulse"] * seg_len
+    right = ch["track"] * max(0, width - offset - seg_len)
+    return f"{DIM}{left}{RESET}{CYAN}{BOLD}{mid}{RESET}{DIM}{right}{RESET}"
 
 
 def read_key(timeout: float | None = None) -> str:
@@ -182,9 +229,9 @@ def read_key(timeout: float | None = None) -> str:
                 if ch == " ":
                     return "SPACE"
                 up = ch.upper()
-                if up == "K":
+                if up in ("K", "W"):
                     return "UP"
-                if up == "J":
+                if up in ("J", "S"):
                     return "DOWN"
                 return up
             if deadline is not None and time.monotonic() >= deadline:
@@ -224,9 +271,9 @@ def read_key(timeout: float | None = None) -> str:
         if b1 == b" ":
             return "SPACE"
         ch = b1.decode("utf-8", errors="ignore").upper()
-        if ch == "K":
+        if ch in ("K", "W"):
             return "UP"
-        if ch == "J":
+        if ch in ("J", "S"):
             return "DOWN"
         return ch
     finally:
@@ -235,13 +282,14 @@ def read_key(timeout: float | None = None) -> str:
 
 @contextmanager
 def _hidden_cursor() -> Iterator[None]:
-    if ui_is_live():
+    live = ui_is_live()
+    if live:
         sys.stdout.write("\x1b[?25l")
         sys.stdout.flush()
     try:
         yield
     finally:
-        if ui_is_live():
+        if live:
             sys.stdout.write("\x1b[?25h")
             sys.stdout.flush()
 
@@ -267,7 +315,7 @@ def prompt_mode_tui() -> str | None:
     """Interactive arrow-key / 1-2 menu returning 'local', 'crossplay', or None on cancel."""
     options = [
         ("local", "Local", "LAN / localhost only"),
-        ("crossplay", "Crossplay", "Playit.gg / Tailscale / Azure Relay"),
+        ("crossplay", "Crossplay", "Tailscale / Playit.gg / Azure Relay"),
     ]
     cursor = 0
     ch = _box_chars()
@@ -276,18 +324,19 @@ def prompt_mode_tui() -> str | None:
         while True:
             rows = ["", f"  {BOLD}Select your server hosting mode{RESET}", ""]
             for idx, (_key, title, desc) in enumerate(options):
+                padded = f"[{idx+1}] {title:<13}"
                 if idx == cursor:
                     ptr = f"{CYAN}{BOLD}{ch['ptr']}{RESET}"
-                    lbl = f"{BOLD}{WHITE}[{idx+1}] {title:<11}{RESET} {DIM}{desc}{RESET}"
+                    lbl = f"{BOLD}{WHITE}{padded}{RESET} {desc}"
                 else:
                     ptr = " "
-                    lbl = f"[{idx+1}] {title:<11} {DIM}{desc}{RESET}"
+                    lbl = f"{padded} {DIM}{desc}{RESET}"
                 rows.append(f"    {ptr} {lbl}")
             rows.extend([
                 "",
-                f"  {DIM}Up/Down / 1-2 Select   Enter Confirm   Esc Cancel{RESET}",
+                f"  {DIM}Up/Down or 1/2 Select   Enter Confirm   Esc Cancel{RESET}",
             ])
-            lines = box_lines("MC SERVER • HOSTING MODE", rows, width=62)
+            lines = box_lines("MC SERVER • HOSTING MODE", rows, width=68)
             lines_drawn = _redraw_lines(lines_drawn, lines)
 
             key = read_key()
@@ -309,8 +358,8 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
     """Interactive multi-select checkbox TUI for crossplay providers."""
     items = [
         ("playit", "Playit.gg", "Public tunnel"),
-        ("tailscale", "Tailscale", "Private friends + UDP Voice Chat"),
-        ("azure", "Azure / SSH Relay", "Custom relay_ssh host"),
+        ("tailscale", "Tailscale", "Private mesh + UDP Voice Chat"),
+        ("azure", "Azure / SSH Relay", "Custom SSH relay host"),
     ]
     selected = [k in default_providers for k, _, _ in items]
     cursor = 1 if len(items) > 1 and selected[1] else 0
@@ -326,10 +375,11 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
                 mark = f"{GREEN}{BOLD}[{ch['ok']}]{RESET}" if selected[idx] else f"{DIM}[ ]{RESET}"
                 padded = f"{title:<19}"
                 name_fmt = f"{BOLD}{WHITE}{padded}{RESET}" if idx == cursor else padded
-                rows.append(f"    {ptr} {mark} {name_fmt} {DIM}{desc}{RESET}")
+                desc_fmt = desc if idx == cursor else f"{DIM}{desc}{RESET}"
+                rows.append(f"    {ptr} {mark} {name_fmt} {desc_fmt}")
             rows.append("")
             if chosen_names:
-                rows.append(f"  {DIM}Selected:{RESET} {GREEN}{', '.join(chosen_names)}{RESET}")
+                rows.append(f"  {DIM}Selected:{RESET} {GREEN}{BOLD}{', '.join(chosen_names)}{RESET}")
             else:
                 rows.append(f"  {DIM}Selected:{RESET} {YELLOW}None{RESET}")
             if warn_msg:
@@ -372,7 +422,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
 
 
 def detect_mc_log_stage(server_dir: str | Path, elapsed_s: float) -> str:
-    """Inspect latest.log lightly for friendly live startup stage messages."""
+    """Inspect latest.log lightly for steady, accurate live startup stage messages."""
     latest = Path(server_dir).expanduser() / "logs" / "latest.log"
     try:
         if latest.is_file():
@@ -380,14 +430,16 @@ def detect_mc_log_stage(server_dir: str | Path, elapsed_s: float) -> str:
             joined = "\n".join(tail)
             if re.search(r"Done \(", joined):
                 return "Server ready, verifying port..."
+            if re.search(r"Voice chat server started", joined):
+                return "Voice Chat ready..."
             if re.search(r"Preparing start region|Preparing level", joined):
-                return "Loading world..."
+                return "Loading world chunks..."
             if re.search(r"Loading libraries|Unpacking|FabricLoader", joined):
-                return "Loading mods & libraries..."
+                return "Loading mods & plugins..."
     except Exception:
         pass
     if elapsed_s > 25:
-        return "Starting Minecraft (taking a bit longer)..."
+        return "Starting Minecraft (slow)..."
     return "Starting Minecraft..."
 
 
@@ -396,15 +448,15 @@ def run_with_live_box(
     task_fn: Callable[[], Any],
     status_rows_fn: Callable[[float, int], list[str]],
     *,
-    poll_interval: float = 0.12,
+    poll_interval: float = 0.08,
 ) -> tuple[Any, float]:
-    """Execute blocking `task_fn()` in a worker thread while rendering an animated live box."""
+    """Execute blocking `task_fn()` in a worker thread while rendering a smooth 12.5 FPS live box."""
     box_res: dict[str, Any] = {"done": False, "val": None, "err": None}
 
     def _worker() -> None:
         try:
             box_res["val"] = task_fn()
-        except Exception as e:  # pragma: no cover - propagated below
+        except Exception as e:  # pragma: no cover
             box_res["err"] = e
         finally:
             box_res["done"] = True
@@ -418,8 +470,9 @@ def run_with_live_box(
     with _hidden_cursor():
         while not box_res["done"]:
             elapsed = time.monotonic() - t0
-            rows = [""] + status_rows_fn(elapsed, tick) + ["", f"  {DIM}Elapsed: {elapsed:.2f}s{RESET}"]
-            lines = box_lines(title, rows, width=64)
+            footer = f"  {render_pulse_bar(tick, width=28)}   {DIM}Elapsed: {elapsed:5.1f}s{RESET}"
+            rows = [""] + status_rows_fn(elapsed, tick) + ["", footer]
+            lines = box_lines(title, rows, width=70)
             lines_drawn = _redraw_lines(lines_drawn, lines)
             tick += 1
             th.join(timeout=poll_interval)
@@ -428,6 +481,68 @@ def run_with_live_box(
     if box_res["err"] is not None:
         raise box_res["err"]
     return box_res["val"], (time.monotonic() - t0)
+
+
+def run_with_progress_box(
+    title: str,
+    task_fn: Callable[[Callable[[int, str], None]], Any],
+    *,
+    label: str = "Sync / Archive",
+    poll_interval: float = 0.08,
+) -> tuple[Any, float]:
+    """Run a task accepting `progress_cb(pct, msg)` inside one steady live progress box."""
+    if not ui_is_live():
+        t0 = time.monotonic()
+        res = task_fn(lambda pct, msg: print(f"  [{pct:3d}%] {msg}", flush=True))
+        return res, (time.monotonic() - t0)
+
+    state_lock = threading.Lock()
+    prog: dict[str, Any] = {"pct": 0, "msg": "Preparing...", "done": False, "val": None, "err": None}
+
+    def _cb(pct: int, msg: str) -> None:
+        with state_lock:
+            prog["pct"] = max(0, min(100, int(pct)))
+            prog["msg"] = str(msg or "").strip()
+
+    def _worker() -> None:
+        try:
+            prog["val"] = task_fn(_cb)
+        except Exception as e:  # pragma: no cover
+            prog["err"] = e
+        finally:
+            with state_lock:
+                prog["done"] = True
+
+    t0 = time.monotonic()
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+
+    tick = 0
+    lines_drawn = 0
+    with _hidden_cursor():
+        while True:
+            with state_lock:
+                done = bool(prog["done"])
+                pct = int(prog["pct"])
+                msg = str(prog["msg"])
+            if done:
+                break
+            elapsed = time.monotonic() - t0
+            rows = [
+                "",
+                format_status_row("spin", label, msg, f"{elapsed:5.1f}s", tick=tick, msg_width=38),
+                "",
+                f"  {render_progress_bar(pct, width=28)}   {DIM}Elapsed: {elapsed:5.1f}s{RESET}",
+            ]
+            lines = box_lines(title, rows, width=74)
+            lines_drawn = _redraw_lines(lines_drawn, lines)
+            tick += 1
+            th.join(timeout=poll_interval)
+        _clear_drawn_lines(lines_drawn)
+
+    if prog["err"] is not None:
+        raise prog["err"]
+    return prog["val"], (time.monotonic() - t0)
 
 
 def print_startup_summary(
@@ -473,7 +588,7 @@ def print_startup_summary(
         addr_rows.append(f"  {BOLD}Relay / Azure:{RESET}     {addrs['azure']}")
 
     print()
-    for ln in box_lines("STARTUP COMPLETE • JOINING ADDRESSES", [], width=64, sections=[status_rows, addr_rows]):
+    for ln in box_lines("STARTUP COMPLETE • JOINING ADDRESSES", [], width=70, sections=[status_rows, addr_rows]):
         print(ln)
     print()
 

@@ -317,10 +317,24 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
         import time
         from utils import tui
 
-        lines = tui.box_lines("MC SERVER • TEST", [tui.format_status_row("ok", "Minecraft", "Ready", "1.2s"), tui.format_status_row("skip", "Playit.gg", "Not selected")], width=60)
+        lines = tui.box_lines("MC SERVER • TEST", [tui.format_status_row("ok", "Minecraft", "Ready", "1.2s"), tui.format_status_row("skip", "Playit.gg", "Not selected")], width=68)
         vis_widths = {tui._visible_len(ln) for ln in lines}
         self.assertEqual(len(vis_widths), 1)
         self.assertTrue(any("MC SERVER • TEST" in ln for ln in lines))
+
+        # Fixed-width rows ensure duration column never jumps horizontally
+        r1 = tui.format_status_row("spin", "Minecraft Server", "Starting...", "1.2s", tick=0)
+        r2 = tui.format_status_row("spin", "Minecraft Server", "Loading world chunks...", "12.4s", tick=3)
+        self.assertEqual(tui._visible_len(r1), tui._visible_len(r2))
+        self.assertIn("50%", tui._ANSI_RE.sub("", tui.render_progress_bar(50)))
+        self.assertEqual(len(tui._ANSI_RE.sub("", tui.render_pulse_bar(4, width=20, seg_len=5))), 20)
+
+        p_res, p_el = tui.run_with_progress_box(
+            "TEST PROGRESS",
+            lambda cb: (cb(50, "Halfway"), cb(100, "Done"), "ok_p")[2],
+        )
+        self.assertEqual(p_res, "ok_p")
+        self.assertGreaterEqual(p_el, 0.0)
 
         with mock.patch.object(tui, "read_key", side_effect=lambda: "ENTER"), \
              mock.patch.object(tui, "ui_is_live", return_value=False), \

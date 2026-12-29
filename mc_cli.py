@@ -60,6 +60,7 @@ from utils.tui import (
     prompt_mode_tui,
     prompt_providers_tui,
     run_with_live_box,
+    run_with_progress_box,
     ui_is_live,
 )
 
@@ -181,11 +182,12 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
                 # Previous owner stopped without finishing cloud upload; try P2P handover if reachable
                 ok_p, _, _ = query_peer_status(cfg, c_owner, timeout=4.0)
                 if ok_p and not no_handover:
-                    print(f"[INFO] {c_owner_name} has unsynced local state and is online. Pulling via direct handover...")
-                    ok_h, msg_h, _ = perform_handover_to_me(
-                        cfg,
-                        expected_owner_id=c_owner,
-                        progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                    if not ui_is_live():
+                        print(f"[INFO] {c_owner_name} has unsynced local state and is online. Pulling via direct handover...")
+                    (ok_h, msg_h, _), _ = run_with_progress_box(
+                        f"MC SERVER • HANDOVER ({c_owner_name} -> {cfg['node_name']})",
+                        lambda cb: perform_handover_to_me(cfg, expected_owner_id=c_owner, progress_cb=cb),
+                        label="Direct Handover",
                     )
                     if not ok_h:
                         print(f"[FAIL] {msg_h}", file=sys.stderr)
@@ -200,24 +202,26 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
             else:
                 # Other PC is stopped & cloud is synced -> pull directly from cloud even if other PC is OFF!
                 if own.get("last_manifest_sha256") != c_manifest or not (Path(cfg["server_dir"]).expanduser() / "world").is_dir():
-                    print(f"[INFO] Latest world is in cloud from {c_owner_name} (even if their PC is OFF). Syncing delta...")
-                    ok_pull, msg_pull = pull_server_from_cloud(
-                        cfg,
-                        manifest_sha256=c_manifest,
-                        progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                    if not ui_is_live():
+                        print(f"[INFO] Latest world is in cloud from {c_owner_name} (even if their PC is OFF). Syncing delta...")
+                    (ok_pull, msg_pull), _ = run_with_progress_box(
+                        f"MC SERVER • CLOUD PULL ({c_owner_name})",
+                        lambda cb: pull_server_from_cloud(cfg, manifest_sha256=c_manifest, progress_cb=cb),
+                        label="Cloud Download",
                     )
                     if not ok_pull:
                         print(f"[FAIL] Cloud sync pull failed: {msg_pull}", file=sys.stderr)
                         return 1
-                    print(f"[ OK ] {msg_pull}")
+                    print(format_status_row("ok", "Cloud Sync", msg_pull) if ui_is_live() else f"[ OK ] {msg_pull}")
         elif c_epoch > 0 and c_owner == my_id and c_sync_state == "synced" and c_manifest:
             # If we somehow missed a cloud update, pull if local doesn't have a world
             if not (Path(cfg["server_dir"]).expanduser() / "world").is_dir():
-                print("[INFO] Restoring world from cloud...")
-                ok_pull, msg_pull = pull_server_from_cloud(
-                    cfg,
-                    manifest_sha256=c_manifest,
-                    progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                if not ui_is_live():
+                    print("[INFO] Restoring world from cloud...")
+                (ok_pull, msg_pull), _ = run_with_progress_box(
+                    "MC SERVER • CLOUD RESTORE",
+                    lambda cb: pull_server_from_cloud(cfg, manifest_sha256=c_manifest, progress_cb=cb),
+                    label="Cloud Download",
                 )
                 if not ok_pull:
                     print(f"[FAIL] Cloud sync pull failed: {msg_pull}", file=sys.stderr)
@@ -259,17 +263,19 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
         return 0
 
     if safety.get("needs_handover") and not no_handover:
-        print(f"[INFO] {safety['reason']}")
-        print("[INFO] Initiating safe two-computer hosting handover...")
+        if not ui_is_live():
+            print(f"[INFO] {safety['reason']}")
+            print("[INFO] Initiating safe two-computer hosting handover...")
 
-        def _cb(pct: int, msg: str) -> None:
-            print(f"  [{pct:3d}%] {msg}", flush=True)
-
-        ok, msg, _ = perform_handover_to_me(cfg, progress_cb=_cb)
+        (ok, msg, _), _ = run_with_progress_box(
+            "MC SERVER • PEER HANDOVER",
+            lambda cb: perform_handover_to_me(cfg, progress_cb=cb),
+            label="Peer Handover",
+        )
         if not ok:
             print(f"[FAIL] {msg}", file=sys.stderr)
             return 1
-        print(f"[ OK ] {msg}")
+        print(format_status_row("ok", "Handover", msg) if ui_is_live() else f"[ OK ] {msg}")
         return 0
 
     print(f"[FAIL] {safety['reason']}", file=sys.stderr)
@@ -323,11 +329,12 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
 
     if cloud_configured(cfg):
         mark_cloud_stopped(cfg)
-        print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
-        ok_push, msg_push, cstate = push_server_to_cloud(
-            cfg,
-            backup_file=str(own.get("last_backup_file") or ""),
-            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+        if not ui_is_live():
+            print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
+        (ok_push, msg_push, cstate), push_s = run_with_progress_box(
+            "MC SERVER • CLOUD SYNC",
+            lambda cb: push_server_to_cloud(cfg, backup_file=str(own.get("last_backup_file") or ""), progress_cb=cb),
+            label="Cloud Upload",
         )
         if not ok_push:
             print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
@@ -338,7 +345,11 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
             own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
             own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
             save_ownership(own2)
-        print(f"[ OK ] {msg_push}")
+        if ui_is_live():
+            print(format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s"))
+            print()
+        else:
+            print(f"[ OK ] {msg_push}")
     return 0
 
 
@@ -1055,14 +1066,19 @@ def cmd_win_backup(cfg: dict[str, Any]) -> int:
     if rt["running"]:
         print("[FAIL] Minecraft is currently running. Run 'mcserver off' first for a consistent backup.", file=sys.stderr)
         return 1
-    print("\n========== MANUAL BACKUP ==========")
-    arc = backup_manager.create_verified_tar_backup(
-        cfg["server_dir"],
-        cfg["backups_dir"],
-        keep=int(cfg.get("backup_retention", 10)),
-        progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}"),
+    if not ui_is_live():
+        print("\n========== MANUAL BACKUP ==========")
+    arc, bkp_s = run_with_progress_box(
+        "MC SERVER • BACKUP",
+        lambda cb: backup_manager.create_verified_tar_backup(
+            cfg["server_dir"],
+            cfg["backups_dir"],
+            keep=int(cfg.get("backup_retention", 10)),
+            progress_cb=cb,
+        ),
+        label="Verified Archive",
     )
-    print(f"[ OK ] Backup verified: {arc}")
+    print(format_status_row("ok", "Backup Verified", Path(arc).name, f"{bkp_s:.2f}s") if ui_is_live() else f"[ OK ] Backup verified: {arc}")
     return 0
 
 
@@ -1111,12 +1127,13 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
         print(f"[FAIL] Backup file not found: {target}", file=sys.stderr)
         return 1
 
-    print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
+    if not ui_is_live():
+        print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
     try:
-        ok_res, res_msg = backup_manager.restore_tar_backup(
-            target,
-            cfg["server_dir"],
-            progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}", flush=True),
+        (ok_res, res_msg), rst_s = run_with_progress_box(
+            "MC SERVER • RESTORE",
+            lambda cb: backup_manager.restore_tar_backup(target, cfg["server_dir"], progress_cb=cb),
+            label="Verify & Restore",
         )
     except Exception as e:
         print(f"[FAIL] Restore aborted safely (previous files preserved): {e}", file=sys.stderr)
@@ -1124,7 +1141,7 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
     if not ok_res:
         print(f"[FAIL] Restore aborted safely: {res_msg}", file=sys.stderr)
         return 1
-    print(f"[ OK ] Restored backup '{target.name}'.")
+    print(format_status_row("ok", "Restore Complete", target.name, f"{rst_s:.2f}s") if ui_is_live() else f"[ OK ] Restored backup '{target.name}'.")
     return 0
 
 
