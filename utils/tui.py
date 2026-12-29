@@ -602,6 +602,55 @@ def print_startup_summary(
     print()
 
 
+def _wrap_plain(text: str, max_width: int) -> list[str]:
+    """Wrap text cleanly to `max_width` without losing characters."""
+    s = str(text)
+    w = max(8, int(max_width))
+    if len(s) <= w:
+        return [s]
+    out: list[str] = []
+    while s:
+        if len(s) <= w:
+            out.append(s)
+            break
+        cut = max(s.rfind(" ", 0, w + 1), s.rfind("/", 0, w + 1), s.rfind("\\", 0, w + 1))
+        if cut <= w // 3:
+            cut = w
+        else:
+            cut += 1 if s[cut] in ("/", "\\") else 0
+        chunk = s[:cut].rstrip()
+        if not chunk:
+            chunk = s[:w]
+            cut = w
+        out.append(chunk)
+        s = s[cut:].lstrip()
+    return out
+
+
+def _kv_wrapped_rows(
+    label: str,
+    value: str,
+    *,
+    inner_width: int,
+    label_col: int = 18,
+    value_prefix: str = "",
+    value_suffix: str = "",
+) -> list[str]:
+    """Format a key-value row with exact label column alignment and clean wrapping instead of truncation."""
+    lbl_text = f"{label}"
+    lbl_pad = f"{lbl_text:<{label_col}}"
+    max_val = max(16, inner_width - 4 - len(lbl_pad))
+    plain_val = _ANSI_RE.sub("", value)
+    if len(plain_val) <= max_val:
+        return [f"  {DIM}{lbl_pad}{RESET}{value_prefix}{value}{value_suffix}"]
+    chunks = _wrap_plain(plain_val, max_val)
+    indent = " " * (2 + len(lbl_pad))
+    rows = [f"  {DIM}{lbl_pad}{RESET}{value_prefix}{chunks[0]}{value_suffix}"]
+    for ch_line in chunks[1:]:
+        rows.append(f"{indent}{value_prefix}{ch_line}{value_suffix}")
+    return rows
+
+
 def print_status_box(
     cfg: dict[str, Any],
     own: dict[str, Any],
@@ -612,30 +661,32 @@ def print_status_box(
 ) -> None:
     """Print clean boxed colorized `mcserver status` report."""
     ch = _box_chars()
+    w = _box_width(98)
+    inner = w - 2
+    lbl_w = 18
     running = bool(rt.get("running"))
     mc_badge = f"{GREEN}{ch['dot']} Running{RESET}" if running else f"{DIM}{ch['skip']} Stopped{RESET}"
 
-    top_rows = [
-        f"  {DIM}Host:{RESET}             {BOLD}{cfg['node_name']}{RESET} ({cfg['node_id']}, {cfg['os']})",
-        f"  {DIM}Server Dir:{RESET}       {cfg['server_dir']}",
-        f"  {DIM}Minecraft:{RESET}        {mc_badge}",
-        f"  {DIM}Cluster:{RESET}          {cfg.get('cluster_id')} ({'Enabled' if cfg.get('enabled') else 'Standalone'})",
-        f"  {DIM}Active Owner:{RESET}     {BOLD}{own.get('owner_name')}{RESET} ({own.get('owner_id')}, epoch {own.get('epoch')})",
-        f"  {DIM}Transfer State:{RESET}   {own.get('transfer_state')}",
-        f"  {DIM}Last Backup:{RESET}      {own.get('last_backup_file') or 'None recorded'}",
-    ]
+    top_rows: list[str] = []
+    top_rows.extend(_kv_wrapped_rows("Host:", f"{cfg['node_name']} ({cfg['node_id']}, {cfg['os']})", inner_width=inner, label_col=lbl_w, value_prefix=BOLD, value_suffix=RESET))
+    top_rows.extend(_kv_wrapped_rows("Server Dir:", str(cfg["server_dir"]), inner_width=inner, label_col=lbl_w))
+    top_rows.append(f"  {DIM}{'Minecraft:':<{lbl_w}}{RESET}{mc_badge}")
+    top_rows.extend(_kv_wrapped_rows("Cluster:", f"{cfg.get('cluster_id')} ({'Enabled' if cfg.get('enabled') else 'Standalone'})", inner_width=inner, label_col=lbl_w))
+    top_rows.extend(_kv_wrapped_rows("Active Owner:", f"{own.get('owner_name')} ({own.get('owner_id')}, epoch {own.get('epoch')})", inner_width=inner, label_col=lbl_w))
+    top_rows.extend(_kv_wrapped_rows("Transfer State:", str(own.get("transfer_state")), inner_width=inner, label_col=lbl_w))
+    top_rows.extend(_kv_wrapped_rows("Last Backup:", str(own.get("last_backup_file") or "None recorded"), inner_width=inner, label_col=lbl_w))
 
     tcp_ok = bool(rt.get("tcp_port_open"))
     udp_ok = bool(rt.get("udp_voicechat_open"))
-    port_rows = [
-        f"  {DIM}Java TCP {cfg['mc_port']}:{RESET}    " + (f"{GREEN}listening{RESET}" if tcp_ok else f"{DIM}not listening{RESET}"),
-        f"  {DIM}Voice UDP {cfg['voicechat_port']}:{RESET}  " + (f"{GREEN}listening{RESET}" if udp_ok else f"{DIM}not listening{RESET}"),
+    port_rows: list[str] = [
+        f"  {DIM}{('Java TCP ' + str(cfg['mc_port']) + ':'):<{lbl_w}}{RESET}" + (f"{GREEN}listening{RESET}" if tcp_ok else f"{DIM}not listening{RESET}"),
+        f"  {DIM}{('Voice UDP ' + str(cfg['voicechat_port']) + ':'):<{lbl_w}}{RESET}" + (f"{GREEN}listening{RESET}" if udp_ok else f"{DIM}not listening{RESET}"),
     ]
     if ts is not None:
         ts_str = f"{GREEN}Connected ({ts['ipv4']}){RESET}" if ts.get("connected") else f"{YELLOW}{ts.get('backend_state')}{RESET}"
         pl_str = (cfg.get("providers") or {}).get("playit_address") or "Local agent"
-        port_rows.append(f"  {DIM}Tailscale:{RESET}        {ts_str}")
-        port_rows.append(f"  {DIM}Playit.gg:{RESET}        {pl_str}")
+        port_rows.append(f"  {DIM}{'Tailscale:':<{lbl_w}}{RESET}{ts_str}")
+        port_rows.extend(_kv_wrapped_rows("Playit.gg:", str(pl_str), inner_width=inner, label_col=lbl_w))
 
     sections = [top_rows, port_rows]
 
@@ -644,12 +695,15 @@ def print_status_box(
         if ok_cs:
             sync_s = str(cs.get("sync_state") or "-")
             sync_col = GREEN if sync_s == "synced" else YELLOW
-            c_rows = [
-                f"  {DIM}Cloud Owner:{RESET}      {BOLD}{cs.get('owner_name') or cs.get('owner_id') or '-'}{RESET} (epoch {cs.get('epoch')})",
-                f"  {DIM}Cloud State:{RESET}      {cs.get('mc_state')} | {sync_col}{sync_s}{RESET}",
-            ]
+            c_rows = _kv_wrapped_rows(
+                "Cloud Owner:",
+                f"{cs.get('owner_name') or cs.get('owner_id') or '-'} (epoch {cs.get('epoch')})",
+                inner_width=inner,
+                label_col=lbl_w,
+            )
+            c_rows.append(f"  {DIM}{'Cloud State:':<{lbl_w}}{RESET}{cs.get('mc_state')} | {sync_col}{sync_s}{RESET}")
         else:
-            c_rows = [f"  {DIM}Cloud Status:{RESET}     {RED}UNREACHABLE ({msg_cs}){RESET}"]
+            c_rows = _kv_wrapped_rows("Cloud Status:", f"UNREACHABLE ({msg_cs})", inner_width=inner, label_col=lbl_w, value_prefix=RED, value_suffix=RESET)
         sections.append(c_rows)
 
     if peer_rows:
@@ -659,12 +713,108 @@ def print_status_box(
                 pr = pdata.get("runtime") or {}
                 po = pdata.get("ownership") or {}
                 p_mc = "running" if pr.get("running") else "stopped"
-                p_rows.append(f"  {GREEN}{ch['dot']} {pid}:{RESET} ONLINE | MC={p_mc} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
+                ep_raw = str(pdata.get("_endpoint") or "")
+                ep_host = ep_raw.rsplit(":", 1)[0] if ":" in ep_raw else ep_raw
+                via = f" ({ep_host})" if ep_host else ""
+                summary = f"Agent ONLINE{via} | MC={p_mc} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}"
+                prefix_plain = f"  {ch['dot']} {pid}: "
+                max_tail = max(20, inner - len(prefix_plain) - 2)
+                chunks = _wrap_plain(summary, max_tail)
+                p_rows.append(f"  {GREEN}{ch['dot']} {pid}:{RESET} {chunks[0]}")
+                for extra in chunks[1:]:
+                    p_rows.append(f"{' ' * len(prefix_plain)}{extra}")
             else:
-                p_rows.append(f"  {RED}{ch['skip']} {pid}:{RESET} UNREACHABLE ({msg_p})")
+                p_rows.extend(_kv_wrapped_rows(f"{ch['skip']} {pid}:", f"OFFLINE / UNREACHABLE ({msg_p})", inner_width=inner, label_col=max(16, len(pid) + 4), value_prefix=RED, value_suffix=RESET))
         sections.append(p_rows)
 
     print()
-    for ln in box_lines("MCSERVER STATUS", [], width=88, sections=sections):
+    for ln in box_lines("MCSERVER STATUS", [], width=w, sections=sections):
+        print(ln)
+    print()
+
+
+def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Return grouped `(section_title, [(command, description), ...])` entries for `mcserver help`."""
+    lifecycle = [
+        ("mcserver setup | wizard", "Interactive setup wizard (new cluster or friend join)"),
+        ("mcserver on | start [--no-backup]", "Interactive start menu (optional skip pre-sync backup)"),
+        ("mcserver on local [--no-backup]", "Start server locally on LAN / localhost only"),
+        ("mcserver on crossplay [providers...]", "Start crossplay (tailscale, playit, azure, full)"),
+        ("mcserver on public [--no-backup]", "Start with Playit.gg + Tailscale together"),
+        ("mcserver off | shutdown | stop", "Gracefully stop Minecraft, backup prompt & cloud sync"),
+        ("mcserver restart", "Restart Minecraft preserving active providers"),
+        ("mcserver full restart", "Full stop + restart of Minecraft and providers"),
+    ]
+    monitor = [
+        ("mcserver status", "Show local server, ports, cloud lock & peer agent state"),
+    ]
+    if allow_console:
+        monitor.append(("mcserver console", "Attach to live Minecraft server console"))
+    monitor.append(("mcserver help", "Show this command reference"))
+
+    sync_bkp = [
+        ("mcserver backup", "Create verified full .tar.gz + .sha256 backup"),
+        ("mcserver restore [archive|index]", "Restore verified Full or Pre-Sync Delta backup safely"),
+        ("mcserver handover", "Sync latest server state & take exclusive ownership"),
+        ("mcserver sync-push", "Upload stopped local server delta to Cloud & mark synced"),
+        ("mcserver cloud-cleanup [--keep N]", "Prune old unreferenced Azure blobs (--dry-run ok)"),
+    ]
+    cluster = [
+        ("mcserver pair-init [--invite|--append]", "Generate invite token to add friends cleanly"),
+        ("mcserver pair-join \"<token>\"", "Join an existing cluster with an invite token"),
+        ("mcserver peers", "List all hosts and endpoints in this cluster"),
+        ("mcserver peer-add --id <id> --ip <ip>", "Manually add or update a peer host entry"),
+        ("mcserver peer-remove <node_id>", "Remove a peer host entry (no secret rotation)"),
+        ("mcserver kick <node_id> [--force]", "Revoke peer access & rotate cluster secret"),
+        ("mcserver leave [--force-abandon]", "Leave this cluster cleanly and notify peers"),
+        ("mcserver recover --confirm-peer-offline", "Break-glass ownership recovery when peer PC is dead"),
+        ("mcserver agent [start|status]", "Start or check background cluster agent daemon"),
+    ]
+    return [
+        ("SERVER LIFECYCLE", lifecycle),
+        ("MONITORING & CONSOLE", monitor),
+        ("BACKUPS & CLOUD SYNC", sync_bkp),
+        ("MULTI-HOST CLUSTER & AGENT", cluster),
+    ]
+
+
+def print_help_box(os_label: str, *, allow_console: bool = True) -> None:
+    """Render clean boxed command reference in live terminals, or aligned plain text otherwise."""
+    groups = build_help_sections(allow_console=allow_console)
+    title_text = f"MCServer CLI ({os_label}) — General Multi-Host Minecraft Manager"
+    all_cmds = [cmd for _, items in groups for cmd, _ in items]
+    max_cmd = max(len(c) for c in all_cmds)
+
+    if not ui_is_live():
+        print(title_text)
+        print()
+        for sec_title, items in groups:
+            print(sec_title)
+            for cmd, desc in items:
+                print(f"  {cmd:<{max_cmd + 2}}{desc}")
+            print()
+        return
+
+    w = _box_width(98)
+    inner = w - 2
+    cmd_col = min(max_cmd + 2, max(28, inner // 2))
+    desc_col = max(20, inner - 4 - cmd_col)
+
+    sections: list[list[str]] = []
+    for sec_title, items in groups:
+        sec_rows = [f"  {BOLD}{sec_title}{RESET}"]
+        for cmd, desc in items:
+            wrapped_desc = _wrap_plain(desc, desc_col)
+            if len(cmd) <= cmd_col - 2:
+                sec_rows.append(f"  {CYAN}{cmd:<{cmd_col}}{RESET}{wrapped_desc[0]}")
+            else:
+                sec_rows.append(f"  {CYAN}{cmd}{RESET}")
+                sec_rows.append(f"  {'':<{cmd_col}}{wrapped_desc[0]}")
+            for cont in wrapped_desc[1:]:
+                sec_rows.append(f"  {'':<{cmd_col}}{cont}")
+        sections.append(sec_rows)
+
+    print()
+    for ln in box_lines(title_text, [], width=w, sections=sections):
         print(ln)
     print()

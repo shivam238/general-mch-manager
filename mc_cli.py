@@ -55,6 +55,7 @@ from utils.tui import (
     detect_mc_log_stage,
     enable_terminal_vt,
     format_status_row,
+    print_help_box,
     print_startup_summary,
     print_status_box,
     prompt_mode_tui,
@@ -1330,38 +1331,9 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
 
 
 def print_win_help(cfg: dict[str, Any] | None = None) -> None:
-    console_line = "  mcserver console                            Attach to live Minecraft server console\n" if (cfg is None or is_console_allowed(cfg)) else ""
     os_label = "Windows" if platform.system() == "Windows" else "Linux"
-    print(
-        f"""MCServer CLI ({os_label}) — General Multi-Host Minecraft Manager
-
-Usage:
-  mcserver setup | wizard                     Run interactive friendly setup wizard
-  mcserver on | start [--no-backup]           Interactive mode/provider menu
-  mcserver on local [--no-backup]             Start locally (LAN / localhost)
-  mcserver on crossplay [playit|tailscale|relay|full]
-  mcserver on public [--no-backup]            Start with Playit.gg + Tailscale
-  mcserver off | shutdown | stop              Gracefully stop Minecraft, backup prompt & sync
-  mcserver restart                            Restart Minecraft preserving current providers
-  mcserver full restart                       Full stop + restart of Minecraft & providers
-  mcserver status                             Show local server, cluster ownership, peers & ports
-  mcserver backup                             Create verified .tar.gz + .sha256 backup
-  mcserver restore [archive|index]            Restore verified full or pre-sync delta backup safely
-{console_line}  mcserver handover                           Transfer ownership & sync latest server state to this PC
-  mcserver sync-push                          Upload stopped local server delta to Cloud & mark synced
-  mcserver cloud-cleanup [--keep 5] [--dry-run]  Prune old Azure blobs beyond latest N snapshots
-  mcserver pair-init [--invite|--append]      Generate invite token for friends
-  mcserver pair-join "<token>"                Join a cluster with an invite token
-  mcserver peers                              List all hosts in this multi-host cluster
-  mcserver peer-add --id <id> --ip <ip>       Manually add/update a peer host
-  mcserver peer-remove <node_id>              Remove a peer host from list (no secret rotation)
-  mcserver kick <node_id> [--force]           Kick & revoke peer + rotate cluster secret
-  mcserver leave [--force-abandon]            Cleanly leave this cluster & notify peers
-  mcserver recover --confirm-peer-offline     Break-glass recovery if previous owner is offline
-  mcserver agent [start|status]               Manage background peer/runner agent
-  mcserver help                               Show this help
-"""
-    )
+    allow_con = (cfg is None) or is_console_allowed(cfg)
+    print_help_box(os_label, allow_console=allow_con)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -511,6 +511,59 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertTrue(seen_flags.get("skip_backup"))
 
+    def test_status_box_no_truncation_alignment_and_help_box_ui(self):
+        import os as _os
+        from utils import tui
+
+        long_srv = "/home/darkeeidea/Games/minecraft/minecraft server/darkeeidea_smp/cardboard-server"
+        cfg = {
+            "node_name": "Shivam",
+            "node_id": "shivam-fedora",
+            "os": "linux",
+            "server_dir": long_srv,
+            "cluster_id": "darkeeidea-smp",
+            "enabled": True,
+            "mc_port": 25565,
+            "voicechat_port": 24454,
+            "providers": {"playit_address": "lr-mystical.tun.ply.gg"},
+        }
+        own = {"owner_name": "Shivam", "owner_id": "shivam-fedora", "epoch": 25, "transfer_state": "idle", "last_backup_file": "bkp.tar.gz"}
+        rt = {"running": False, "tcp_port_open": False, "udp_voicechat_open": False}
+        ts = {"connected": True, "ipv4": "100.72.65.38"}
+        cs = (True, "OK", {"owner_name": "Shivam", "epoch": 25, "mc_state": "stopped", "sync_state": "synced"})
+        peers = [("samyank-win11", True, "OK", {
+            "_endpoint": "100.105.88.41:7842",
+            "runtime": {"running": False},
+            "ownership": {"owner_id": "samyank-win11", "epoch": 23},
+        })]
+
+        # Narrow 84-col terminal must wrap long Server Dir cleanly WITHOUT clipping with '...'
+        with mock.patch("shutil.get_terminal_size", return_value=_os.terminal_size((84, 30))), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as buf_st:
+            tui.print_status_box(cfg, own, rt, ts, cs, peers)
+            out_st = buf_st.getvalue()
+        plain_lines = [tui._ANSI_RE.sub("", ln) for ln in out_st.strip().splitlines()]
+        self.assertEqual(len({len(ln) for ln in plain_lines}), 1)
+        joined = "".join(plain_lines)
+        self.assertIn("cardboard-server", joined)
+        self.assertIn("Agent ONLINE (100.105.88.41)", joined)
+        # Java TCP and Voice UDP values start at exact same column
+        tcp_line = next(ln for ln in plain_lines if "Java TCP 25565:" in ln)
+        udp_line = next(ln for ln in plain_lines if "Voice UDP 24454:" in ln)
+        self.assertEqual(tcp_line.index("not listening"), udp_line.index("not listening"))
+
+        # Boxed help UI in live mode: uniform box width & hides console when disabled
+        with mock.patch.object(tui, "ui_is_live", return_value=True), \
+             mock.patch("shutil.get_terminal_size", return_value=_os.terminal_size((98, 40))), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as buf_help:
+            tui.print_help_box("Linux", allow_console=False)
+            out_help = tui._ANSI_RE.sub("", buf_help.getvalue())
+        help_lines = [ln for ln in out_help.strip().splitlines() if ln]
+        self.assertEqual(len({len(ln) for ln in help_lines}), 1)
+        self.assertIn("SERVER LIFECYCLE", out_help)
+        self.assertIn("mcserver restore [archive|index]", out_help)
+        self.assertNotIn("mcserver console", out_help)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
