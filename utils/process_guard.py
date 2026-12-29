@@ -108,7 +108,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 cmd = " ".join(proc.info.get("cmdline") or []).lower()
                 if server_str and (cwd == server_str or server_str in cmd):
                     pids.append(int(proc.info["pid"]))
-                elif jar_low and jar_low in cmd:
+                elif not cwd and jar_low and jar_low in cmd:
                     pids.append(int(proc.info["pid"]))
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
@@ -134,7 +134,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                         cwd = os.readlink(entry / "cwd").lower()
                     except OSError:
                         pass
-                    if (server_str and (cwd == server_str or server_str in cmdline)) or (jar_low and jar_low in cmdline):
+                    if (server_str and (cwd == server_str or server_str in cmdline)) or (not cwd and jar_low and jar_low in cmdline):
                         pids.append(pid)
                 except OSError:
                     continue

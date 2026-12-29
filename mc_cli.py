@@ -439,6 +439,9 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
         "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
+        "server_jar": cfg.get("server_jar", ""),
+        "mc_port": int(cfg.get("mc_port") or 25565),
+        "voicechat_port": int(cfg.get("voicechat_port") or 24454),
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
@@ -505,6 +508,12 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         cfg["backups_dir"] = str(root / "backups")
     if "default_allow_console" in payload:
         cfg["allow_console"] = bool(payload["default_allow_console"])
+    if payload.get("server_jar"):
+        cfg["server_jar"] = str(payload["server_jar"])
+    if payload.get("mc_port") is not None:
+        cfg["mc_port"] = int(payload["mc_port"])
+    if payload.get("voicechat_port") is not None:
+        cfg["voicechat_port"] = int(payload["voicechat_port"])
 
     # Merge existing local peers + primary inviter + all_peers from multi-host token
     cfg["peers"] = dict(cfg.get("peers") or {})

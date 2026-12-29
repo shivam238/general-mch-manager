@@ -191,6 +191,9 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
         "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
+        "server_jar": cfg.get("server_jar", ""),
+        "mc_port": int(cfg.get("mc_port") or 25565),
+        "voicechat_port": int(cfg.get("voicechat_port") or 24454),
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
@@ -321,6 +324,13 @@ def run_setup_wizard(
         cfg["backups_dir"] = str(backups_dir)
         cfg["min_ram"] = chosen_min
         cfg["max_ram"] = chosen_max
+        if payload.get("server_jar"):
+            cfg["server_jar"] = str(payload["server_jar"])
+        if payload.get("mc_port") is not None:
+            cfg["mc_port"] = int(payload["mc_port"])
+        if payload.get("voicechat_port") is not None:
+            cfg["voicechat_port"] = int(payload["voicechat_port"])
+        _ensure_launch_script(server_dir, str(cfg.get("server_jar") or "server.jar"), chosen_min, chosen_max)
         cfg["allow_console"] = allow_con
         cfg["portable_cli"] = True
 

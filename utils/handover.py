@@ -73,10 +73,20 @@ def _stop_local_minecraft_for_handover(
     )
 
     if rt["running"]:
-        if platform.system() != "Windows":
+        if mc_controller is not None and mc_controller.is_running():
+            log("Sending save-all + stop to managed Minecraft process...")
+            if not mc_controller.stop(timeout_seconds=180.0, force_kill_on_timeout=False):
+                return False, "Minecraft process did not exit within timeout."
+        elif platform.system() != "Windows" and rt.get("tmux_session"):
             mc_bin = _fedora_mcserver_bin()
+            is_legacy_bash = False
             if mc_bin:
-                log("Stopping Fedora Cardboard server via mcserver off (non-interactive handover)...")
+                try:
+                    is_legacy_bash = b"mc_cli.py" not in Path(mc_bin).read_bytes()
+                except OSError:
+                    is_legacy_bash = False
+            if is_legacy_bash and mc_bin:
+                log("Stopping legacy Fedora server via mcserver off (non-interactive handover)...")
                 env = os.environ.copy()
                 env["MCSERVER_HANDOVER_STOP"] = "1"
                 env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
@@ -86,23 +96,17 @@ def _stop_local_minecraft_for_handover(
                 if r.returncode != 0:
                     return False, f"Fedora mcserver off failed (rc={r.returncode}): {r.stdout}\n{r.stderr}".strip()
             else:
-                if rt["tmux_session"]:
-                    subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "save-all", "Enter"], check=False)
-                    time.sleep(2)
-                    subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "stop", "Enter"], check=False)
+                subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "save-all", "Enter"], check=False)
+                time.sleep(2)
+                subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "stop", "Enter"], check=False)
         else:
-            if mc_controller is not None and mc_controller.is_running():
-                log("Sending save-all + stop to Windows Minecraft process...")
-                if not mc_controller.stop(timeout_seconds=180.0, force_kill_on_timeout=False):
-                    return False, "Windows Minecraft process did not exit within timeout."
-            else:
-                # Try local agent stop endpoint if server is running in another runner process
-                agent_port = int(cfg.get("agent_port") or 7842)
-                if requests is not None:
-                    try:
-                        requests.post(f"http://127.0.0.1:{agent_port}/v1/local/stop", json={"skip_backup": True}, timeout=190)
-                    except Exception:
-                        pass
+            # Fallback only when not running inside the active agent's ServerController
+            agent_port = int(cfg.get("agent_port") or 7842)
+            if requests is not None:
+                try:
+                    requests.post(f"http://127.0.0.1:{agent_port}/v1/local/stop", json={"skip_backup": True}, timeout=190)
+                except Exception:
+                    pass
 
     log("Waiting for confirmed Java process exit and port release...")
     stopped_ok, final_rt = wait_for_minecraft_stopped(
@@ -204,6 +208,8 @@ def handle_handover_prepare(
 
         own["mc_state"] = "stopped"
         own["mc_pid"] = None
+        own["active_providers"] = []
+        own["joining_addresses"] = {}
         save_ownership(own)
 
         # Create verified backup before transferring hosting
