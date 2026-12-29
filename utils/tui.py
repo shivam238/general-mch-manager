@@ -540,6 +540,6 @@ def print_status_box(
         sections.append(p_rows)
 
     print()
-    for ln in box_lines("MCSERVER STATUS", [], width=70, sections=sections):
+    for ln in box_lines("MCSERVER STATUS", [], width=88, sections=sections):
         print(ln)
     print()
