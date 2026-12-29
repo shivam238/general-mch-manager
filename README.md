@@ -75,6 +75,7 @@ The installer automatically checks/installs Python 3.10+, `requests`, Java 21+, 
 
 ## Documentation & License
 
+- Complete User & Technical Reference: [GUIDE.md](GUIDE.md)
 - Detailed setup & Cloud deployment guide: [SETUP.md](SETUP.md)
 - Cloudflare Worker + Durable Object source: [cloudflare_worker/worker.js](cloudflare_worker/worker.js)
 - License: MIT ([LICENSE.md](LICENSE.md))

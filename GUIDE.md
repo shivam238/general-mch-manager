@@ -1,0 +1,199 @@
+# General MC Host Manager — Complete User & Technical Guide
+
+Cross-platform (**Linux + Windows 10/11**) multi-host Minecraft server manager. Built so **2, 3, or any number of trusted friends** can co-host the exact same Minecraft Java/Fabric/Paper/Forge/Cardboard server safely — with **single-active-host locking**, **verified delta sync**, **instant delta pre-sync backups**, **background offline mod auto-sync**, and **one-command restores**.
+
+---
+
+## 1. How It Works (Architecture Overview)
+
+Only **one PC** can run Minecraft for a cluster at any moment (enforced via HMAC-SHA256 signed peer heartbeats, local mutexes, and—when configured—an atomic **Cloudflare Durable Object** lock).
+
+```mermaid
+flowchart LR
+    CLI["mcserver CLI (mc_cli.py)"] --> Agent["mc_agent.py Daemon (:7842)"]
+    Agent --> MC["Minecraft Java Process + Providers (Tailscale / Playit.gg)"]
+    Agent --> Watcher["OfflineAutoSyncWatcher (30s idle scandir)"]
+    Agent <-->|"HMAC P2P Sync & Status"| Peer["Other Friends' mc_agent.py (:7842)"]
+    Agent <-->|"Atomic Lock & Epoch"| CF["Cloudflare Worker + Durable Object"]
+    Agent <-->|"Verified Delta Blobs"| AZ["Azure Blob Storage"]
+```
+
+### Two Sync & Hosting Modes
+
+| Mode | Requirements | When Other PCs Are OFF | How World/Mod Changes Sync |
+|---|---|---|---|
+| **P2P Direct via Tailscale** | Tailscale on each host (free) | Current owner's PC must be online for handover | Direct encrypted delta transfer (`mc_agent` → `mc_agent`) |
+| **Always-On Cloud** | Tailscale + Cloudflare Worker + Azure Blob SAS | Any friend can host even if **all other PCs are OFF** | Delta blobs pushed on `mcserver off`, `sync-push`, or auto-synced in background |
+
+---
+
+## 2. Quick Installation & Cluster Setup
+
+### Primary Host (First Setup)
+
+1. **Install on your OS:**
+   - **Linux:**
+     ```bash
+     git clone https://github.com/shivam238/general-mch-manager.git
+     cd general-mch-manager
+     bash setup.sh
+     ```
+   - **Windows 10/11:** Download/clone repo and run `setup.bat` (**Run as administrator** so firewall rules & Scheduled Task configure cleanly).
+2. The installer sets up Python, `requests`, `psutil`, Java, Tailscale, `playit` binary (where supported), `mcserver` on `PATH`, and starts the **`mc_agent.py`** background daemon on port `7842`.
+3. Follow **`mcserver wizard`** (auto-launched):
+   - Choose **`[1] Create a NEW shared Minecraft server cluster`**.
+   - Point it to your existing Minecraft server folder (auto-detects JARs, `server.properties` ports, RAM).
+   - Pick **P2P Direct** or **Always-On Cloud**.
+   - Copy the generated invite command:
+     ```bash
+     mcserver pair-join "MCHOST-PAIR-v1:..."
+     ```
+
+### Adding Friends (2nd, 3rd, 4th+ Hosts)
+
+1. Send your friend the invite token from `mcserver pair-init --invite` (or `--append` to add additional hosts cleanly without re-creating the cluster).
+2. Friend runs installer (`setup.sh` or `setup.bat`) and either pastes the token into `mcserver wizard` (`[2] Join an EXISTING friend's cluster`) or runs:
+   ```bash
+   mcserver pair-join "MCHOST-PAIR-v1:..."
+   ```
+3. Run `mcserver status` to verify both peers see each other, then start hosting with `mcserver on`.
+
+---
+
+## 3. Daily Usage Walkthrough
+
+### Starting the Server (`mcserver on`)
+- **Interactive Box Menu:** Run `mcserver on` → choose **Local** or **Crossplay** → pick providers (`Tailscale` is pre-selected by default; toggle `Playit.gg` or `Azure / SSH Relay` with `Space`, confirm with `Enter`).
+- **One-liners (no menu):**
+  - `mcserver on local` — Host for `localhost` & home LAN only.
+  - `mcserver on crossplay tailscale` — Friends join via Tailscale IP + UDP Voice Chat (`24454` by default).
+  - `mcserver on public` — Starts both **Playit.gg** (public address) and **Tailscale**.
+  - `mcserver on local --no-backup` (or any `on` variant with `--no-backup`) — Skip pre-sync safety backup for fastest startup.
+- **What happens automatically during `mcserver on`:**
+  1. Checks Cloud lock & online peers.
+  2. If another friend is still running Minecraft, triggers **live P2P handover** (gracefully stops them, pulls only changed files, transfers lock).
+  3. If the previous owner's PC is ON with unpushed offline mod/config edits (`local_offline_changes`), pulls those latest changes live via P2P.
+  4. Otherwise pulls changed delta objects from Cloud (even when all friends' PCs are OFF).
+  5. Creates a fast **Delta Pre-Sync Backup** (`pre-sync-delta-*.tar.gz`) of overwritten/deleted files, verifies all destination SHA-256 hashes, acquires the exclusive lock, and boots Java + selected providers.
+
+### Stopping the Server (`mcserver off` / `mcserver stop`)
+1. Sends graceful `save-all` + `stop` to Minecraft.
+2. Stops temporary providers (`Playit.gg` / relay) while **preserving your personal Tailscale connection**.
+3. Prompts whether to create a local full verified `.tar.gz` backup (`[Y/N]`, default `N` under 1h uptime, `Y` after 1h+).
+4. Uploads changed objects + verified manifest to Cloud (using stat cache so unchanged files are skipped in milliseconds) and releases lock (`stopped | synced`).
+5. Running `mcserver stop` when Minecraft is already stopped cleanly verifies providers and reports `Already stopped`.
+
+---
+
+## 4. Complete Command Reference
+
+### A. Server Lifecycle
+| Command | Description |
+|---|---|
+| `mcserver setup` / `mcserver wizard` | Run interactive Setup Wizard (supports `--non-interactive`, `--role`, `--cluster`, `--my-name`, `--my-id`, `--server-path`, `--jar`, `--mc-port`, `--voicechat-port`, `--cloud-url`, `--cloud-sas`, `--token`, `--allow-friends-console`). |
+| `mcserver on` / `mcserver start` | Open interactive mode + provider selection UI and start server. |
+| `mcserver on local [--no-backup]` | Start locally (`localhost` + LAN IP only). |
+| `mcserver on crossplay [providers...]` | Start crossplay with `playit`, `tailscale`, `azure`/`relay`, or `full`. |
+| `mcserver on public [--no-backup]` | Start with `Playit.gg` + `Tailscale`. |
+| `mcserver off` / `stop` / `shutdown` | Gracefully stop server, clean up providers, optional backup prompt, and push delta to Cloud. |
+| `mcserver restart` | Stop and restart Minecraft preserving current providers. |
+| `mcserver full restart` | Full stop + clean restart preserving current providers (skips backup prompt). |
+
+> Flag aliases: `--no-backup` and `--skip-backup` both skip creating a pre-sync backup during `on` / `pre-start`.
+
+### B. Monitoring & Live Console
+| Command | Description |
+|---|---|
+| `mcserver status` | Boxed dashboard showing local host, full `Server Dir` (auto-wrapped cleanly), active owner + epoch, port bindings, providers, Cloud state, and every peer's live agent status (`Agent ONLINE/OFFLINE`, `MC=running/stopped`). |
+| `mcserver console` | Attach to live Minecraft server console to view logs and send commands. Use `Ctrl+C` or `.detach` to exit without stopping Minecraft. Disabled when `allow_console` is `false` (default on friend/Windows joins). |
+| `mcserver help` (or `mcserver`) | Boxed categorized command reference (`console` automatically hidden if disabled). |
+
+### C. Backups, Restores & Cloud Sync
+| Command | Description |
+|---|---|
+| `mcserver backup` | Manually create a full verified `.tar.gz` + `.sha256` snapshot (server must be stopped; keeps latest `backup_retention`, default `10`). |
+| `mcserver restore [archive\|index]` | List and restore any verified **`[Full]`** (`minecraft-server-*.tar.gz`) or **`[Delta Pre-Sync]`** (`pre-sync-delta-*.tar.gz`) backup safely via atomic staging + rollback protection. |
+| `mcserver handover` | Explicitly transfer ownership and sync latest state from the current host to this PC (`mcserver on` does this automatically too). |
+| `mcserver sync-push [--force-seed]` | Push stopped local server manifest/delta to Cloud and mark `synced`. Use `--force-seed` only when intentionally seeding/overwriting another host's older Cloud state. |
+| `mcserver cloud-cleanup [--keep 5] [--dry-run]` | Prune old Azure Blob snapshots and unreferenced objects beyond the latest `N` manifests (`--dry-run` previews freed space without deleting). |
+
+### D. Multi-Host Cluster & Background Agent
+| Command | Description |
+|---|---|
+| `mcserver pair-init [--invite \| --append]` | Generate an invite token to add friends (`--invite` / `--append` for multi-host expansion). |
+| `mcserver pair-join "<token>"` | Join a cluster using an invite token (optional `--my-id`, `--my-name`, `--smp-root`, `--port`). |
+| `mcserver peers` | List all configured hosts, IDs, OS, and endpoints in the cluster. |
+| `mcserver peer-add --id <id> --ip <ip> [--name <name>] [--port 7842]` | Manually add or update a peer's IP/endpoint. |
+| `mcserver peer-remove <node_id>` | Remove a peer entry locally (without rotating the cluster secret). |
+| `mcserver kick <node_id> [--force]` | Permanently revoke a member's access, remove them from peer lists, **and rotate `cluster_secret`** across remaining online hosts. |
+| `mcserver leave [--force-abandon]` | Leave the cluster cleanly and notify online peers (`--force-abandon` cleans local cluster state even if unreachable/owner). |
+| `mcserver recover --confirm-peer-offline` | Break-glass ownership recovery when the previous owner suffered permanent hardware loss and is verified OFF. |
+| `mcserver agent [start\|status]` | Start or check whether `mc_agent.py` is running on port `7842` (or configured `agent_port`). |
+
+---
+
+## 5. Sync, Caching & Backup Internals
+
+### What Gets Synced vs. Excluded (`utils/sync_manifest.py`)
+Every sync hashes the entire persistent `server_dir` — **not just `world/`**:
+- **Synced:** `world/`, `world_nether/`, `world_the_end/`, `mods/`, `plugins/`, `config/`, `server.properties`, `whitelist.json`, `ops.json`, server `.jar`, etc.
+- **Excluded (machine-local / ephemeral):**
+  - Directories: `backups`, `client-pack`, `logs`, `crash-reports`, `cache`, `.fabric`, `.paper`, `.mc-sync-staging*`, `.mc-sync-rollback*`, `.mc-host-shared`, `.git`, `__pycache__`
+  - Files: `start.sh`, `start.bat`, `run.sh`, `run.bat`, `session.lock`, `.mc_project_key`, `.remote_console.json`, `.mc-runner.pid`, `.mc-runner.log`, `.mc-runner.lock`
+
+### Fast Stat Manifest Cache & Background Auto-Sync
+- **Stat Cache (`.mc-manifest-stat-cache.json`):** Stores each file's `(size, mtime_ns, sha256)`. Unchanged files skip re-hashing on subsequent `mcserver off` / `handover` / `sync-push` runs; only new or modified files are read from disk.
+- **Background Auto-Sync (`OfflineAutoSyncWatcher` in `mc_agent.py`):** Every `30s` (configurable via `MC_AUTO_SYNC_INTERVAL`), when this PC holds ownership and Minecraft is stopped, runs a single-syscall `os.scandir` check (~`150ms` for ~21k files, ~`0.5%` CPU / ~`44 MB` RAM). If you add/remove mods or edit configs offline, waits one settle cycle and pushes the delta to Cloud automatically.
+- **Online Peer Dirty Check on `mcserver on`:** If the previous Cloud owner's PC is online and has unpushed local changes (`local_offline_changes=true`), `mcserver on` syncs via live P2P handover instead of pulling stale Cloud data.
+
+### Delta Pre-Sync Backups vs Full Backups
+- **Delta Pre-Sync (`pre-sync-delta-YYYY-MM-DD_HH-MM-SS.tar.gz`):** Created before `mcserver on` applies incoming sync changes. Archives **only files overwritten or deleted** + records newly-added files in `.mc-delta-manifest.json` inside the archive. Takes ~`1–3s` (typically KB–few MB instead of GBs). Restoring it via `mcserver restore` reverts only those synced changes while leaving untouched mods/files alone.
+- **Full Verified Backup (`minecraft-server-YYYY-MM-DD_HH-MM-SS.tar.gz`):** Created by `mcserver backup` or `mcserver off` backup prompt. Packs the complete server folder (excluding `logs`, `cache`, `libraries`, `versions`, etc.) with `.sha256` verification. Both backup types independently retain up to `backup_retention` (`10`) verified archives.
+
+---
+
+## 6. Security & Access Control
+
+- **Authenticated P2P & Coordinator API:** All cluster HTTP endpoints verify HMAC-SHA256 request signatures (`X-MC-Cluster-Timestamp`, `X-MC-Cluster-Nonce`, `X-MC-Cluster-Signature`) using `cluster_secret` with replay/timestamp skew rejection.
+- **Console Lockout Policy (`allow_console`):** By default on Linux creator setups `allow_console` is `true`, while friend joins / Windows default to `false` (blocking `mcserver console` and `/v1/local/console/*` with HTTP `403`).
+- **Member Revocation (`mcserver kick`):** Rotates `cluster_secret` immediately and pushes the new secret to surviving online peers + marks the revoked peer so old credentials fail with HTTP `401`/`403`.
+
+---
+
+## 7. Configuration Reference (`cluster_config.json`)
+
+Stored under `%LOCALAPPDATA%\mc-host-manager\state\cluster_config.json` (Windows) or `~/.config/mc-host-manager/cluster_config.json` (Linux):
+
+| Key | Default / Notes |
+|---|---|
+| `enabled` | `true` once joined/initialized as multi-host cluster |
+| `cluster_id` / `cluster_secret` | Unique cluster name and shared 256-bit hex HMAC secret |
+| `node_id` / `node_name` | Unique host ID (`shivam-fedora`) and display name |
+| `server_dir` / `backups_dir` | Local Minecraft server directory and `.tar.gz` backups directory |
+| `server_jar` | Startup server JAR filename (e.g. `fabric-server-launch.jar`) |
+| `mc_port` / `voicechat_port` | Game TCP port (`25565`) and Simple Voice Chat UDP port (`24454`) |
+| `agent_port` | Background `mc_agent.py` port (`7842`) |
+| `min_ram` / `max_ram` | JVM heap bounds (`-Xms` / `-Xmx`, e.g. `1536M` / `3584M`) |
+| `backup_retention` | Max verified archives kept per backup type (`10`) |
+| `pre_sync_backup` | `"delta"` (default — fast changes-only), `"full"`, or `"off"` |
+| `auto_sync_offline_changes` | `true` (default) — auto-push stopped offline mod/config edits to Cloud |
+| `allow_console` | `true` (Linux host default) / `false` (Windows & invited friends default) |
+
+---
+
+## 8. Troubleshooting & Clean Uninstall
+
+- **401 HMAC / Timestamp skew on dual-boot Windows:**
+  Sync Windows clock to UTC internet time: run `w32tm /resync /force` as Administrator (or click **Sync now** in Windows Settings → Date & time).
+- **Java Native Memory (`mmap`) / OOM crash on Windows startup:**
+  Lower `min_ram` / `max_ram` in `cluster_config.json` (or `start.bat`) so JVM `-Xmx` fits comfortably inside available free RAM/pagefile (e.g. `1536M` / `3584M`).
+- **Fail-closed error ("previous host unreachable" / crashed PC):**
+  Wait for the previous host PC to come back online (`mcserver on` auto-resumes), **or** if their PC died/is confirmed permanently offline, run:
+  ```bash
+  mcserver recover --confirm-peer-offline
+  ```
+- **Cleanly Uninstall Everything:**
+  - Stop Minecraft first (`mcserver off`), optionally leave the cluster (`mcserver leave`).
+  - **Linux:** run `bash uninstall.sh` (or `linux/uninstall-mch-manager.sh`)
+  - **Windows:** run `uninstall.bat`
+  - Removes agent service/task, firewall rules, `PATH` wrapper, and state config (never deletes your Minecraft world unless you explicitly type the `DELETE-WORLD` confirmation).
