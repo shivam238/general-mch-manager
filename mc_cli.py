@@ -1086,9 +1086,22 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
         print(format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s"))
         print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)"))
     else:
+        if not was_running:
+            code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=60.0)
+            if code != 200 or not resp.get("ok"):
+                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                return 1
+            if ui_is_live():
+                print()
+                print(format_status_row("skip", "Minecraft Server", "Already stopped"))
+                print(format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)"))
+                print()
+            else:
+                print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
+            return 0
+
         print("\n========== SHUTDOWN ==========")
-        if was_running:
-            print("Sending graceful save-all + stop to Minecraft...")
+        print("Sending graceful save-all + stop to Minecraft...")
         code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
         if code != 200 or not resp.get("ok"):
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
