@@ -1,0 +1,563 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import platform
+import secrets
+import socket
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+DEFAULT_CLUSTER_ID = "my-smp"
+DEFAULT_SMP_NAME = "my_mc_server"
+DEFAULT_SERVER_SUBDIR = "server"
+DEFAULT_BACKUPS_SUBDIR = "backups"
+DEFAULT_SERVER_JAR = "server.jar"
+DEFAULT_TMUX_SESSION = ""
+DEFAULT_AGENT_PORT = 7842
+HMAC_WINDOW_SECONDS = 120
+
+
+def get_cluster_state_dir() -> Path:
+    override = os.environ.get("MC_CLUSTER_STATE_DIR", "").strip()
+    if override:
+        p = Path(override).expanduser()
+    elif os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+        p = base / "mc-host-manager"
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+        p = base / "mc-host-manager"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def cluster_config_path() -> Path:
+    return get_cluster_state_dir() / "cluster_config.json"
+
+
+def cluster_ownership_path() -> Path:
+    return get_cluster_state_dir() / "cluster_ownership.json"
+
+
+def cluster_lock_path() -> Path:
+    return get_cluster_state_dir() / "cluster.lock"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def is_console_allowed(cfg: dict[str, Any]) -> bool:
+    """Block console access by default on Windows hosts unless explicitly enabled in cluster_config."""
+    if "allow_console" in cfg:
+        return bool(cfg.get("allow_console"))
+    return platform.system() != "Windows"
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    raw = json.dumps(data, ensure_ascii=False, indent=2)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(raw)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+@contextmanager
+def cluster_mutex(timeout_seconds: float = 10.0) -> Iterator[None]:
+    """Cross-platform OS-level exclusive mutex for local cluster operations."""
+    lp = cluster_lock_path()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lp, "a+", encoding="utf-8")
+    deadline = time.monotonic() + max(0.5, float(timeout_seconds))
+    acquired = False
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except (OSError, BlockingIOError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Another mcserver cluster/handover operation is currently in progress.")
+                time.sleep(0.1)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
+
+
+def default_smp_root() -> Path:
+    return Path.home() / "Games" / "minecraft" / DEFAULT_SMP_NAME
+
+
+def load_cluster_config() -> dict[str, Any]:
+    raw = _read_json(cluster_config_path())
+    root = Path(raw.get("smp_root") or default_smp_root()).expanduser()
+    server_dir = Path(raw.get("server_dir") or (root / DEFAULT_SERVER_SUBDIR)).expanduser()
+    backups_dir = Path(raw.get("backups_dir") or (root / DEFAULT_BACKUPS_SUBDIR)).expanduser()
+    hostname = socket.gethostname()
+    default_node_id = f"{hostname.lower().split('.')[0]}-{'win11' if os.name == 'nt' else 'linux'}"
+    cfg: dict[str, Any] = {
+        "enabled": bool(raw.get("enabled", False)),
+        "cluster_id": str(raw.get("cluster_id") or DEFAULT_CLUSTER_ID),
+        "node_id": str(raw.get("node_id") or default_node_id),
+        "node_name": str(raw.get("node_name") or hostname),
+        "os": "windows" if os.name == "nt" else "linux",
+        "smp_root": str(root),
+        "server_dir": str(server_dir),
+        "backups_dir": str(backups_dir),
+        "server_jar": str(raw.get("server_jar") or DEFAULT_SERVER_JAR),
+        "tmux_session": str(raw.get("tmux_session") or ("" if os.name == "nt" else DEFAULT_TMUX_SESSION)),
+        "mc_port": int(raw.get("mc_port") or 25565),
+        "voicechat_port": int(raw.get("voicechat_port") or 24454),
+        "agent_port": int(raw.get("agent_port") or DEFAULT_AGENT_PORT),
+        "cluster_secret": str(raw.get("cluster_secret") or ""),
+        "coordinator_url": str(raw.get("coordinator_url") or ""),
+        "cloud_coordinator_url": str(raw.get("cloud_coordinator_url") or ""),
+        "cloud_blob_sas_url": str(raw.get("cloud_blob_sas_url") or ""),
+        "java_bin": str(raw.get("java_bin") or ""),
+        "min_ram": str(raw.get("min_ram") or "1536M"),
+        "max_ram": str(raw.get("max_ram") or "3584M"),
+        "backup_retention": int(raw.get("backup_retention") or 10),
+        "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
+        "portable_cli": bool(raw.get("portable_cli", False)),
+        "peers": raw.get("peers") if isinstance(raw.get("peers"), dict) else {},
+        "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {},
+    }
+    return cfg
+
+
+def save_cluster_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    _atomic_write_json(cluster_config_path(), cfg)
+    return load_cluster_config()
+
+
+def merge_remote_peers(
+    cfg: dict[str, Any],
+    remote_peers: dict[str, Any] | None,
+    *,
+    persist: bool = True,
+) -> bool:
+    """Merge discovered peer endpoints from Cloudflare DO or multi-host tokens into cfg['peers']."""
+    if not isinstance(remote_peers, dict) or not remote_peers:
+        return False
+    my_id = str(cfg.get("node_id") or "").strip()
+    peers = cfg.setdefault("peers", {})
+    if not isinstance(peers, dict):
+        peers = {}
+        cfg["peers"] = peers
+    changed = False
+
+    for pid, meta in remote_peers.items():
+        pid_clean = str(pid or "").strip()
+        if not pid_clean or pid_clean == my_id or not isinstance(meta, dict):
+            continue
+        port = int(meta.get("port") or cfg.get("agent_port") or DEFAULT_AGENT_PORT)
+        name = str(meta.get("name") or pid_clean).strip() or pid_clean
+        raw_eps = meta.get("endpoints") if isinstance(meta.get("endpoints"), list) else []
+        eps: list[str] = []
+        for ep in raw_eps:
+            ep_s = str(ep or "").strip()
+            if ep_s:
+                if ":" not in ep_s:
+                    ep_s = f"{ep_s}:{port}"
+                if ep_s not in eps:
+                    eps.append(ep_s)
+
+        existing = peers.get(pid_clean)
+        if not isinstance(existing, dict):
+            peers[pid_clean] = {
+                "name": name,
+                "endpoints": eps,
+                "port": port,
+                "os": str(meta.get("os") or ""),
+            }
+            changed = True
+            continue
+
+        merged_eps = list(eps)
+        for old_ep in existing.get("endpoints") or []:
+            old_s = str(old_ep or "").strip()
+            if old_s and old_s not in merged_eps:
+                merged_eps.append(old_s)
+        if (
+            existing.get("name") != name
+            or list(existing.get("endpoints") or []) != merged_eps
+            or int(existing.get("port") or port) != port
+        ):
+            existing["name"] = name
+            existing["endpoints"] = merged_eps
+            existing["port"] = port
+            if meta.get("os"):
+                existing["os"] = str(meta["os"])
+            changed = True
+
+    if changed and persist and cluster_config_path().is_file():
+        save_cluster_config(cfg)
+    return changed
+
+
+def load_ownership(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    if cfg is None:
+        cfg = load_cluster_config()
+    raw = _read_json(cluster_ownership_path())
+    if not raw:
+        return {
+            "cluster_id": cfg["cluster_id"],
+            "epoch": 1,
+            "owner_id": cfg["node_id"],
+            "owner_name": cfg["node_name"],
+            "mc_state": "stopped",
+            "mc_pid": None,
+            "transfer_state": "idle",
+            "transfer_id": "",
+            "pending_new_owner": "",
+            "last_manifest_sha256": "",
+            "last_backup_file": "",
+            "active_providers": [],
+            "joining_addresses": {},
+            "updated_at_utc": utc_now_iso(),
+            "history": [],
+        }
+    raw.setdefault("cluster_id", cfg["cluster_id"])
+    raw.setdefault("epoch", 1)
+    raw.setdefault("owner_id", cfg["node_id"])
+    raw.setdefault("owner_name", cfg["node_name"])
+    raw.setdefault("mc_state", "stopped")
+    raw.setdefault("mc_pid", None)
+    raw.setdefault("transfer_state", "idle")
+    raw.setdefault("transfer_id", "")
+    raw.setdefault("pending_new_owner", "")
+    raw.setdefault("last_manifest_sha256", "")
+    raw.setdefault("last_backup_file", "")
+    raw.setdefault("active_providers", [])
+    raw.setdefault("joining_addresses", {})
+    raw.setdefault("updated_at_utc", utc_now_iso())
+    raw.setdefault("history", [])
+    return raw
+
+
+def save_ownership(ownership: dict[str, Any]) -> dict[str, Any]:
+    out = dict(ownership)
+    out["updated_at_utc"] = utc_now_iso()
+    hist = list(out.get("history") or [])
+    if len(hist) > 25:
+        out["history"] = hist[-25:]
+    _atomic_write_json(cluster_ownership_path(), out)
+    return out
+
+
+def append_history(ownership: dict[str, Any], event: str, detail: str = "") -> None:
+    hist = list(ownership.get("history") or [])
+    hist.append({
+        "at": utc_now_iso(),
+        "event": event,
+        "epoch": int(ownership.get("epoch", 0)),
+        "owner_id": ownership.get("owner_id", ""),
+        "detail": detail,
+    })
+    ownership["history"] = hist[-25:]
+
+
+def generate_cluster_secret() -> str:
+    return secrets.token_hex(32)
+
+
+def sign_cluster_headers(
+    cluster_secret: str,
+    method: str,
+    path: str,
+    body_bytes: bytes = b"",
+    *,
+    sender_id: str = "",
+) -> dict[str, str]:
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(8)
+    body_hash = hashlib.sha256(body_bytes).hexdigest()
+    canonical = f"{method.upper()}\n{path}\n{ts}\n{nonce}\n{body_hash}".encode("utf-8")
+    sig = hmac.new(cluster_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return {
+        "X-MC-Cluster-TS": ts,
+        "X-MC-Cluster-Nonce": nonce,
+        "X-MC-Cluster-Sig": sig,
+        "X-MC-Cluster-Sender": sender_id,
+    }
+
+
+def verify_cluster_headers(
+    cluster_secret: str,
+    method: str,
+    path: str,
+    headers: Any,
+    body_bytes: bytes = b"",
+) -> tuple[bool, str]:
+    if not cluster_secret:
+        return False, "Cluster secret not configured on this host"
+    ts_raw = str(headers.get("X-MC-Cluster-TS", "") or "").strip()
+    nonce = str(headers.get("X-MC-Cluster-Nonce", "") or "").strip()
+    sig = str(headers.get("X-MC-Cluster-Sig", "") or "").strip()
+    if not ts_raw or not nonce or not sig:
+        return False, "Missing cluster authentication headers"
+    try:
+        ts = int(ts_raw)
+    except ValueError:
+        return False, "Invalid timestamp header"
+    now = int(time.time())
+    if abs(now - ts) > HMAC_WINDOW_SECONDS:
+        return False, "Cluster request timestamp outside allowed clock skew window"
+
+    body_hash = hashlib.sha256(body_bytes).hexdigest()
+    canonical = f"{method.upper()}\n{path}\n{ts_raw}\n{nonce}\n{body_hash}".encode("utf-8")
+    expected = hmac.new(cluster_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig.lower(), expected.lower()):
+        return False, "Invalid cluster HMAC signature"
+    return True, "OK"
+
+
+def fetch_coordinator_state(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any] | None, str | None]:
+    """Read optional external CAS coordinator state (ETag-protected)."""
+    coord = str(cfg.get("coordinator_url") or "").strip().rstrip("/")
+    if not coord:
+        return True, "No external coordinator configured", None, None
+    if requests is None:
+        return False, "requests library missing for coordinator check", None, None
+    cid = str(cfg.get("cluster_id") or DEFAULT_CLUSTER_ID)
+    url = f"{coord}/cluster/{cid}.json"
+    try:
+        r = requests.get(url, headers={"X-Firebase-ETag": "true"}, timeout=4.0)
+        if r.status_code != 200:
+            return False, f"External coordinator HTTP {r.status_code}", None, None
+        etag = r.headers.get("ETag")
+        data = r.json()
+        return True, "OK", (data if isinstance(data, dict) else None), etag
+    except Exception as e:
+        return False, f"External coordinator unreachable: {e}", None, None
+
+
+def cas_update_coordinator_state(
+    cfg: dict[str, Any],
+    new_state: dict[str, Any],
+    expected_etag: str | None,
+) -> tuple[bool, str]:
+    coord = str(cfg.get("coordinator_url") or "").strip().rstrip("/")
+    if not coord:
+        return True, "No external coordinator"
+    if requests is None:
+        return False, "requests library missing"
+    cid = str(cfg.get("cluster_id") or DEFAULT_CLUSTER_ID)
+    url = f"{coord}/cluster/{cid}.json"
+    headers: dict[str, str] = {}
+    if expected_etag:
+        headers["If-Match"] = expected_etag
+    try:
+        r = requests.put(url, json=new_state, headers=headers, timeout=5.0)
+        if r.status_code in (200, 204):
+            return True, "Coordinator updated"
+        if r.status_code == 412:
+            return False, "External coordinator CAS conflict (412)"
+        return False, f"External coordinator update failed (HTTP {r.status_code})"
+    except Exception as e:
+        return False, f"External coordinator update error: {e}"
+
+
+def peer_endpoints(cfg: dict[str, Any], peer_id: str) -> list[str]:
+    peers = cfg.get("peers") or {}
+    row = peers.get(peer_id) or {}
+    endpoints: list[str] = []
+    for ep in row.get("endpoints") or []:
+        ep_s = str(ep).strip()
+        if ep_s and ep_s not in endpoints:
+            endpoints.append(ep_s)
+    ts_ip = str(row.get("tailscale_ip") or "").strip()
+    port = int(row.get("port") or cfg.get("agent_port") or DEFAULT_AGENT_PORT)
+    if ts_ip:
+        cand = f"{ts_ip}:{port}"
+        if cand not in endpoints:
+            endpoints.append(cand)
+    lan_ip = str(row.get("lan_ip") or "").strip()
+    if lan_ip:
+        cand = f"{lan_ip}:{port}"
+        if cand not in endpoints:
+            endpoints.append(cand)
+    return endpoints
+
+
+def query_peer_status(cfg: dict[str, Any], peer_id: str, timeout: float = 6.0) -> tuple[bool, str, dict[str, Any]]:
+    if requests is None:
+        return False, "Python 'requests' package is required", {}
+    eps = peer_endpoints(cfg, peer_id)
+    if not eps:
+        return False, f"No network endpoints configured for peer '{peer_id}'", {}
+    secret = str(cfg.get("cluster_secret") or "")
+    path = "/v1/cluster/status"
+    errs: list[str] = []
+    for ep in eps:
+        url = f"http://{ep}{path}"
+        try:
+            headers = sign_cluster_headers(secret, "GET", path, b"", sender_id=cfg["node_id"])
+            r = requests.get(url, headers=headers, timeout=timeout)
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, dict) and data.get("ok"):
+                    data["_endpoint"] = ep
+                    return True, "OK", data
+            errs.append(f"{ep}: HTTP {r.status_code}")
+        except Exception as e:
+            errs.append(f"{ep}: {e}")
+    return False, f"Peer '{peer_id}' unreachable ({'; '.join(errs) or 'no response'})", {}
+
+
+def evaluate_local_start_safety(
+    cfg: dict[str, Any],
+    ownership: dict[str, Any],
+    local_runtime: dict[str, Any],
+) -> dict[str, Any]:
+    """Fail-closed evaluation of whether this host may start Minecraft locally."""
+    if not cfg.get("enabled"):
+        return {
+            "can_start": True,
+            "needs_handover": False,
+            "owner_id": cfg["node_id"],
+            "reason": "Standalone mode (two-host cluster not paired yet).",
+        }
+
+    if not cfg.get("cluster_secret"):
+        return {
+            "can_start": False,
+            "needs_handover": False,
+            "owner_id": ownership.get("owner_id", ""),
+            "reason": "Cluster secret missing. Re-run pairing setup before starting.",
+        }
+
+    transfer_state = str(ownership.get("transfer_state") or "idle")
+    owner_id = str(ownership.get("owner_id") or "")
+    my_id = str(cfg["node_id"])
+    local_epoch = int(ownership.get("epoch") or 1)
+
+    # Verify optional external coordinator if configured
+    coord_ok, coord_msg, coord_data, _ = fetch_coordinator_state(cfg)
+    if not coord_ok:
+        return {
+            "can_start": False,
+            "needs_handover": False,
+            "owner_id": owner_id,
+            "reason": f"Fail-closed: {coord_msg}",
+        }
+    if coord_data is not None:
+        c_epoch = int(coord_data.get("epoch") or 0)
+        c_owner = str(coord_data.get("owner_id") or "")
+        if c_epoch > local_epoch or (c_owner and c_owner != my_id):
+            return {
+                "can_start": False,
+                "needs_handover": (c_owner != my_id),
+                "owner_id": c_owner or owner_id,
+                "reason": f"Coordinator reports active owner '{c_owner}' at epoch {c_epoch} (local: '{owner_id}' @ {local_epoch}).",
+            }
+
+    if transfer_state != "idle":
+        return {
+            "can_start": False,
+            "needs_handover": (owner_id != my_id),
+            "owner_id": owner_id,
+            "reason": f"Fail-closed: interrupted or active handover (transfer_state={transfer_state}). Complete handover or run safe recovery.",
+        }
+
+    if owner_id != my_id:
+        return {
+            "can_start": False,
+            "needs_handover": True,
+            "owner_id": owner_id,
+            "reason": f"Host ownership belongs to '{ownership.get('owner_name') or owner_id}' (epoch {local_epoch}).",
+        }
+
+    # We appear to be the owner at local_epoch. Verify with peer(s) if reachable.
+    for peer_id in (cfg.get("peers") or {}).keys():
+        if peer_id == my_id:
+            continue
+        ok_p, _msg_p, pdata = query_peer_status(cfg, peer_id, timeout=5.0)
+        if ok_p:
+            p_own = pdata.get("ownership") or {}
+            p_epoch = int(p_own.get("epoch") or 0)
+            p_owner = str(p_own.get("owner_id") or "")
+            p_run = pdata.get("runtime") or {}
+            if p_run.get("running"):
+                return {
+                    "can_start": False,
+                    "needs_handover": False,
+                    "owner_id": p_owner or peer_id,
+                    "reason": f"Fail-closed: peer '{peer_id}' is currently running Minecraft!",
+                }
+            if p_epoch > local_epoch:
+                return {
+                    "can_start": False,
+                    "needs_handover": (p_owner != my_id),
+                    "owner_id": p_owner,
+                    "reason": f"Fail-closed: peer '{peer_id}' has newer epoch {p_epoch} (owner '{p_owner}') > local epoch {local_epoch}.",
+                }
+            if p_epoch == local_epoch and p_owner and p_owner != my_id:
+                return {
+                    "can_start": False,
+                    "needs_handover": False,
+                    "owner_id": p_owner,
+                    "reason": f"Fail-closed: split-brain detected at epoch {local_epoch} (local owner '{my_id}', peer thinks '{p_owner}').",
+                }
+
+    # Check local crash recovery state
+    if str(ownership.get("mc_state")) == "running" and not local_runtime.get("running"):
+        return {
+            "can_start": True,
+            "needs_handover": False,
+            "unclean_previous_exit": True,
+            "owner_id": my_id,
+            "reason": "Previous local Minecraft session ended unexpectedly; local ownership verified.",
+        }
+
+    return {
+        "can_start": True,
+        "needs_handover": False,
+        "unclean_previous_exit": False,
+        "owner_id": my_id,
+        "reason": "Local exclusive ownership verified.",
+    }

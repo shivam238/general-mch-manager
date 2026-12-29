@@ -1,0 +1,1250 @@
+#!/usr/bin/env python3
+"""Unified cross-platform CLI & Windows server manager for MC Host Manager."""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+from utils import backup_manager
+from utils.cloud_sync import (
+    acquire_cloud_lock,
+    cleanup_cloud_storage,
+    cloud_configured,
+    fetch_cloud_state,
+    mark_cloud_stopped,
+    pull_server_from_cloud,
+    push_server_to_cloud,
+    register_cloud_peer,
+    remove_cloud_peer,
+)
+from utils.cluster_state import (
+    append_history,
+    cluster_mutex,
+    evaluate_local_start_safety,
+    generate_cluster_secret,
+    is_console_allowed,
+    load_cluster_config,
+    load_ownership,
+    merge_remote_peers,
+    query_peer_status,
+    save_cluster_config,
+    save_ownership,
+)
+from utils.handover import perform_handover_to_me, recover_ownership
+from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, wait_for_minecraft_stopped
+from utils.providers_win import collect_tailscale_info, get_lan_ipv4
+
+
+def _agent_base_url(cfg: dict[str, Any]) -> str:
+    return f"http://127.0.0.1:{int(cfg.get('agent_port') or 7842)}"
+
+
+def _agent_alive(cfg: dict[str, Any]) -> bool:
+    if requests is None:
+        return is_port_listening_tcp(int(cfg.get("agent_port") or 7842))
+    try:
+        r = requests.get(f"{_agent_base_url(cfg)}/v1/cluster/ping", timeout=1.5)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
+    if _agent_alive(cfg):
+        return True, "Agent running"
+    repo_root = Path(__file__).resolve().parent
+    agent_script = repo_root / "mc_agent.py"
+    if not agent_script.is_file():
+        return False, f"mc_agent.py not found at {agent_script}"
+
+    log_dir = Path(cfg["backups_dir"]).parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "mc-agent.log"
+    fh = open(log_path, "a", encoding="utf-8")
+
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+
+    py_exe = sys.executable
+    if os.name == "nt" and py_exe.lower().endswith("python.exe"):
+        pw = Path(py_exe).with_name("pythonw.exe")
+        if pw.is_file():
+            py_exe = str(pw)
+
+    subprocess.Popen(
+        [py_exe, str(agent_script)],
+        cwd=str(repo_root),
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        creationflags=creationflags,
+        start_new_session=(os.name != "nt"),
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if _agent_alive(cfg):
+            return True, "Agent started"
+        time.sleep(0.25)
+    return False, f"Failed to start local agent (check {log_path})"
+
+
+def _local_get(cfg: dict[str, Any], path: str, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+    if requests is None:
+        raise RuntimeError("Python 'requests' library is required")
+    r = requests.get(f"{_agent_base_url(cfg)}{path}", timeout=timeout)
+    return r.status_code, r.json()
+
+
+def _local_post(cfg: dict[str, Any], path: str, body: dict[str, Any] | None = None, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
+    if requests is None:
+        raise RuntimeError("Python 'requests' library is required")
+    r = requests.post(f"{_agent_base_url(cfg)}{path}", json=(body or {}), timeout=timeout)
+    return r.status_code, r.json()
+
+
+# ---------------------------------------------------------------------------
+# Cluster Hooks (used by both Fedora Bash mcserver & Windows CLI)
+# ---------------------------------------------------------------------------
+
+def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
+    if not cfg.get("enabled"):
+        return 0
+    ensure_local_agent(cfg)
+    own = load_ownership(cfg)
+    rt = inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+
+    if cloud_configured(cfg):
+        ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+        if not ok_cs:
+            print(f"[FAIL] Fail-closed: cannot verify Cloudflare Durable Object lock ({msg_cs})", file=sys.stderr)
+            return 1
+
+        my_id = cfg["node_id"]
+        c_epoch = int(cstate.get("epoch") or 0)
+        c_owner = str(cstate.get("owner_id") or "")
+        c_owner_name = str(cstate.get("owner_name") or c_owner)
+        c_mc_state = str(cstate.get("mc_state") or "stopped")
+        c_sync_state = str(cstate.get("sync_state") or "uninitialized")
+        c_manifest = str(cstate.get("manifest_sha256") or "")
+
+        if c_epoch > 0 and c_owner and c_owner != my_id:
+            if c_mc_state == "running":
+                if no_handover:
+                    print(f"[FAIL] Minecraft is running on {c_owner_name} ({c_owner}).", file=sys.stderr)
+                    return 1
+                print(f"[INFO] Minecraft is currently running on {c_owner_name} ({c_owner}). Starting safe live handover...")
+                ok_h, msg_h, _ = perform_handover_to_me(
+                    cfg,
+                    expected_owner_id=c_owner,
+                    progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                )
+                if not ok_h:
+                    print(f"[FAIL] {msg_h}", file=sys.stderr)
+                    return 1
+                print(f"[ OK ] {msg_h}")
+            elif c_sync_state != "synced" or not c_manifest:
+                # Previous owner stopped without finishing cloud upload; try P2P handover if reachable
+                ok_p, _, _ = query_peer_status(cfg, c_owner, timeout=4.0)
+                if ok_p and not no_handover:
+                    print(f"[INFO] {c_owner_name} has unsynced local state and is online. Pulling via direct handover...")
+                    ok_h, msg_h, _ = perform_handover_to_me(
+                        cfg,
+                        expected_owner_id=c_owner,
+                        progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                    )
+                    if not ok_h:
+                        print(f"[FAIL] {msg_h}", file=sys.stderr)
+                        return 1
+                else:
+                    print(
+                        f"[FAIL] Fail-closed: previous host '{c_owner_name}' stopped without finishing cloud upload (sync_state={c_sync_state}) and is offline.\n"
+                        f"Ask {c_owner_name} to run 'mcserver sync-push' (or bring their PC online).",
+                        file=sys.stderr,
+                    )
+                    return 1
+            else:
+                # Other PC is stopped & cloud is synced -> pull directly from cloud even if other PC is OFF!
+                if own.get("last_manifest_sha256") != c_manifest or not (Path(cfg["server_dir"]).expanduser() / "world").is_dir():
+                    print(f"[INFO] Latest world is in cloud from {c_owner_name} (even if their PC is OFF). Syncing delta...")
+                    ok_pull, msg_pull = pull_server_from_cloud(
+                        cfg,
+                        manifest_sha256=c_manifest,
+                        progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                    )
+                    if not ok_pull:
+                        print(f"[FAIL] Cloud sync pull failed: {msg_pull}", file=sys.stderr)
+                        return 1
+                    print(f"[ OK ] {msg_pull}")
+        elif c_epoch > 0 and c_owner == my_id and c_sync_state == "synced" and c_manifest:
+            # If we somehow missed a cloud update, pull if local doesn't have a world
+            if not (Path(cfg["server_dir"]).expanduser() / "world").is_dir():
+                print("[INFO] Restoring world from cloud...")
+                ok_pull, msg_pull = pull_server_from_cloud(
+                    cfg,
+                    manifest_sha256=c_manifest,
+                    progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                )
+                if not ok_pull:
+                    print(f"[FAIL] Cloud sync pull failed: {msg_pull}", file=sys.stderr)
+                    return 1
+
+        # Also check reachable peers aren't running Minecraft unexpectedly
+        for pid in (cfg.get("peers") or {}).keys():
+            if pid == my_id:
+                continue
+            ok_p, _, pdata = query_peer_status(cfg, pid, timeout=2.5)
+            if ok_p and (pdata.get("runtime") or {}).get("running"):
+                print(f"[FAIL] Fail-closed: peer '{pid}' reports Minecraft is running!", file=sys.stderr)
+                return 1
+
+        ok_acq, msg_acq, new_cstate = acquire_cloud_lock(cfg)
+        if not ok_acq:
+            print(f"[FAIL] Cloud lock rejected start: {msg_acq}", file=sys.stderr)
+            return 1
+        with cluster_mutex(timeout_seconds=10.0):
+            own = load_ownership(cfg)
+            own["epoch"] = int(new_cstate.get("epoch") or own.get("epoch") or 1)
+            own["owner_id"] = my_id
+            own["owner_name"] = cfg["node_name"]
+            own["mc_state"] = "running"
+            own["transfer_state"] = "idle"
+            if c_manifest:
+                own["last_manifest_sha256"] = c_manifest
+            save_ownership(own)
+        return 0
+
+    safety = evaluate_local_start_safety(cfg, own, rt)
+    if safety["can_start"]:
+        if safety.get("unclean_previous_exit"):
+            print(f"[WARN] {safety['reason']}")
+            sess_lock = Path(cfg["server_dir"]).expanduser() / "world" / "session.lock"
+            if sess_lock.exists() and not rt["java_pids"] and not rt["tcp_port_open"]:
+                sess_lock.unlink(missing_ok=True)
+                print("[ OK ] Cleared stale world/session.lock after confirming no Java process is running.")
+        return 0
+
+    if safety.get("needs_handover") and not no_handover:
+        print(f"[INFO] {safety['reason']}")
+        print("[INFO] Initiating safe two-computer hosting handover...")
+
+        def _cb(pct: int, msg: str) -> None:
+            print(f"  [{pct:3d}%] {msg}", flush=True)
+
+        ok, msg, _ = perform_handover_to_me(cfg, progress_cb=_cb)
+        if not ok:
+            print(f"[FAIL] {msg}", file=sys.stderr)
+            return 1
+        print(f"[ OK ] {msg}")
+        return 0
+
+    print(f"[FAIL] {safety['reason']}", file=sys.stderr)
+    return 1
+
+
+def cmd_post_start(cfg: dict[str, Any], providers_csv: str = "", addresses_json: str = "") -> int:
+    if not cfg.get("enabled"):
+        return 0
+    with cluster_mutex(timeout_seconds=10.0):
+        own = load_ownership(cfg)
+        own["mc_state"] = "running"
+        rt = inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        own["mc_pid"] = rt["java_pids"][0] if rt["java_pids"] else None
+        own["active_providers"] = [p.strip() for p in providers_csv.split(",") if p.strip()]
+        if addresses_json:
+            try:
+                own["joining_addresses"] = json.loads(addresses_json)
+            except Exception:
+                pass
+        append_history(own, "server_started", f"providers={providers_csv or 'local'}")
+        save_ownership(own)
+    return 0
+
+
+def cmd_post_stop(cfg: dict[str, Any]) -> int:
+    if not cfg.get("enabled"):
+        return 0
+    with cluster_mutex(timeout_seconds=10.0):
+        own = load_ownership(cfg)
+        rt = inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        if rt["running"]:
+            print("[WARN] Minecraft/Java still detected; keeping mc_state=running", file=sys.stderr)
+            return 1
+        own["mc_state"] = "stopped"
+        own["mc_pid"] = None
+        own["active_providers"] = []
+        own["joining_addresses"] = {}
+        append_history(own, "server_stopped", "graceful")
+        save_ownership(own)
+
+    if cloud_configured(cfg):
+        mark_cloud_stopped(cfg)
+        print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
+        ok_push, msg_push, cstate = push_server_to_cloud(
+            cfg,
+            backup_file=str(own.get("last_backup_file") or ""),
+            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+        )
+        if not ok_push:
+            print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
+            print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
+            return 1
+        with cluster_mutex(timeout_seconds=10.0):
+            own2 = load_ownership(cfg)
+            own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
+            own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
+            save_ownership(own2)
+        print(f"[ OK ] {msg_push}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Pairing Commands
+# ---------------------------------------------------------------------------
+
+def _detect_local_endpoints(port: int) -> list[str]:
+    eps: list[str] = []
+    if os.environ.get("MC_PAIR_SKIP_AUTO_IP", "") == "1":
+        return eps
+    ts = collect_tailscale_info()
+    if ts.get("ipv4") and f"{ts['ipv4']}:{port}" not in eps:
+        eps.append(f"{ts['ipv4']}:{port}")
+    lan = get_lan_ipv4()
+    if lan and lan != "127.0.0.1" and f"{lan}:{port}" not in eps:
+        eps.append(f"{lan}:{port}")
+    return eps
+
+
+def cmd_pair_init(cfg: dict[str, Any], args) -> int:
+    import getpass
+    import socket
+    default_user = getpass.getuser() or socket.gethostname()
+    my_name = args.my_name or cfg.get("node_name") or default_user
+    my_id = args.my_id or cfg.get("node_id") or f"{my_name.lower()}-{'win11' if os.name == 'nt' else 'linux'}"
+    port = int(args.port or cfg.get("agent_port") or 7842)
+    secret = cfg.get("cluster_secret") or generate_cluster_secret()
+
+    append_mode = bool(getattr(args, "append", False) or getattr(args, "invite", False))
+    universal_invite = bool(getattr(args, "invite", False)) or (
+        not args.peer_id and not args.peer_name and not args.peer_ip
+    )
+
+    my_endpoints: list[str] = []
+    if args.my_ip:
+        my_endpoints.append(f"{args.my_ip}:{port}")
+    for ep in _detect_local_endpoints(port):
+        if ep not in my_endpoints:
+            my_endpoints.append(ep)
+
+    existing_peers = dict(cfg.get("peers") or {}) if (append_mode and isinstance(cfg.get("peers"), dict)) else {}
+
+    peer_id = ""
+    peer_name = ""
+    peer_endpoints: list[str] = []
+    if not universal_invite:
+        peer_name = args.peer_name or args.peer_id or "peer"
+        peer_id = args.peer_id or f"{peer_name.lower()}-peer"
+        if args.peer_ip:
+            peer_endpoints.append(f"{args.peer_ip}:{port}")
+        if peer_id != my_id:
+            prev_p = existing_peers.get(peer_id) if isinstance(existing_peers.get(peer_id), dict) else {}
+            merged_p_eps = list(peer_endpoints)
+            for old_ep in prev_p.get("endpoints") or []:
+                if old_ep not in merged_p_eps:
+                    merged_p_eps.append(old_ep)
+            existing_peers[peer_id] = {
+                "name": peer_name,
+                "endpoints": merged_p_eps,
+                "tailscale_ip": args.peer_ip or prev_p.get("tailscale_ip", ""),
+                "port": port,
+            }
+
+    cfg["enabled"] = True
+    cfg["node_id"] = my_id
+    cfg["node_name"] = my_name
+    cfg["agent_port"] = port
+    cfg["cluster_secret"] = secret
+    cfg["peers"] = existing_peers
+    if args.coordinator_url is not None:
+        cfg["coordinator_url"] = args.coordinator_url
+    save_cluster_config(cfg)
+
+    own = load_ownership(cfg)
+    if not append_mode:
+        own["owner_id"] = my_id
+        own["owner_name"] = my_name
+        own["transfer_state"] = "idle"
+        save_ownership(own)
+
+    ensure_local_agent(cfg)
+
+    if cloud_configured(cfg):
+        register_cloud_peer(cfg, node_id=my_id, node_name=my_name, endpoints=my_endpoints, port=port, os_name=cfg.get("os", ""))
+        for pid, pinfo in existing_peers.items():
+            if isinstance(pinfo, dict) and pinfo.get("endpoints"):
+                register_cloud_peer(
+                    cfg,
+                    node_id=pid,
+                    node_name=str(pinfo.get("name") or pid),
+                    endpoints=list(pinfo.get("endpoints") or []),
+                    port=int(pinfo.get("port") or port),
+                    os_name=str(pinfo.get("os") or ""),
+                )
+
+    all_peers = dict(existing_peers)
+    all_peers[my_id] = {
+        "node_id": my_id,
+        "name": my_name,
+        "endpoints": my_endpoints,
+        "port": port,
+        "os": cfg.get("os", ""),
+    }
+
+    token_payload = {
+        "v": 2,
+        "cluster_id": cfg["cluster_id"],
+        "cluster_secret": secret,
+        "coordinator_url": cfg.get("coordinator_url", ""),
+        "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
+        "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
+        "default_allow_console": bool(cfg.get("invite_allow_console", False)),
+        "initial_owner_id": own.get("owner_id") or my_id,
+        "initial_owner_name": own.get("owner_name") or my_name,
+        "epoch": int(own.get("epoch") or 1),
+        "peer": {
+            "node_id": my_id,
+            "name": my_name,
+            "endpoints": my_endpoints,
+            "port": port,
+        },
+        "all_peers": all_peers,
+        "target": {} if universal_invite else {
+            "node_id": peer_id,
+            "name": peer_name,
+            "endpoints": peer_endpoints,
+            "port": port,
+        },
+    }
+    b64 = base64.urlsafe_b64encode(json.dumps(token_payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    token = f"MCHOST-PAIR-v1:{b64}"
+
+    print("\n========== MULTI-HOST PAIRING READY ==========")
+    print(f"This Host:   {my_name} ({my_id})")
+    if universal_invite:
+        print(f"Invite Type: Universal multi-host invite ({len(all_peers)} known host(s))")
+    else:
+        print(f"Added Peer:  {peer_name} ({peer_id}) | Total peers: {len(existing_peers)}")
+    print(f"Endpoints:   {', '.join(my_endpoints) or 'None detected'}")
+    print(f"Owner:       {own.get('owner_name') or my_name} (epoch {own['epoch']})")
+    print("\nRun this command on the friend's computer:\n")
+    print(f'  mcserver pair-join "{token}"')
+    print()
+    return 0
+
+
+def cmd_pair_join(cfg: dict[str, Any], args) -> int:
+    raw = str(args.token or "").strip()
+    if raw.startswith("MCHOST-PAIR-v1:"):
+        raw = raw[len("MCHOST-PAIR-v1:"):]
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+    except Exception as e:
+        print(f"[FAIL] Invalid pairing token: {e}", file=sys.stderr)
+        return 1
+
+    target = payload.get("target") or {}
+    peer = payload.get("peer") or {}
+    port = int(args.port or target.get("port") or cfg.get("agent_port") or 7842)
+    my_id = str(args.my_id or target.get("node_id") or cfg["node_id"]).strip()
+    my_name = str(args.my_name or target.get("name") or cfg["node_name"]).strip()
+
+    cfg["enabled"] = True
+    cfg["cluster_id"] = payload.get("cluster_id") or cfg["cluster_id"]
+    cfg["cluster_secret"] = payload["cluster_secret"]
+    cfg["coordinator_url"] = payload.get("coordinator_url") or ""
+    cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
+    cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+    cfg["node_id"] = my_id
+    cfg["node_name"] = my_name
+    cfg["agent_port"] = port
+    if args.smp_root:
+        root = Path(args.smp_root).expanduser()
+        cfg["smp_root"] = str(root)
+        cfg["server_dir"] = str(root / "server")
+        cfg["backups_dir"] = str(root / "backups")
+    if "default_allow_console" in payload:
+        cfg["allow_console"] = bool(payload["default_allow_console"])
+
+    # Merge existing local peers + primary inviter + all_peers from multi-host token
+    cfg["peers"] = dict(cfg.get("peers") or {})
+    if peer.get("node_id") and peer["node_id"] != my_id:
+        merge_remote_peers(cfg, {peer["node_id"]: peer}, persist=False)
+    if isinstance(payload.get("all_peers"), dict):
+        merge_remote_peers(cfg, payload["all_peers"], persist=False)
+    cfg["peers"].pop(my_id, None)
+    save_cluster_config(cfg)
+
+    own = load_ownership(cfg)
+    own["cluster_id"] = cfg["cluster_id"]
+    own["epoch"] = int(payload.get("epoch") or 1)
+    own["owner_id"] = payload["initial_owner_id"]
+    own["owner_name"] = payload.get("initial_owner_name") or payload["initial_owner_id"]
+    own["mc_state"] = "stopped"
+    own["transfer_state"] = "idle"
+    save_ownership(own)
+
+    ensure_local_agent(cfg)
+
+    my_endpoints = _detect_local_endpoints(port)
+    if cloud_configured(cfg):
+        ok_reg, _, cstate = register_cloud_peer(
+            cfg,
+            node_id=my_id,
+            node_name=my_name,
+            endpoints=my_endpoints,
+            port=port,
+            os_name=cfg.get("os", ""),
+        )
+        if ok_reg and cstate:
+            own = load_ownership(cfg)
+            own["epoch"] = int(cstate.get("epoch") or own["epoch"])
+            if cstate.get("owner_id"):
+                own["owner_id"] = cstate["owner_id"]
+                own["owner_name"] = cstate.get("owner_name") or cstate["owner_id"]
+            save_ownership(own)
+            cfg = load_cluster_config()
+
+    print("\n========== MULTI-HOST PAIRING COMPLETE ==========")
+    print(f"This Host:   {my_name} ({my_id})")
+    print(f"Known Peers: {', '.join(sorted((cfg.get('peers') or {}).keys())) or 'None'}")
+    print(f"Owner:       {own['owner_name']} ({own['owner_id']}, epoch {own['epoch']})")
+    for pid in sorted((cfg.get("peers") or {}).keys()):
+        ok_p, msg_p, _ = query_peer_status(cfg, pid, timeout=4.0)
+        print(f"Peer Check ({pid}): {'ONLINE (' + msg_p + ')' if ok_p else 'OFFLINE/UNREACHABLE (' + msg_p + ')'}")
+    print("\nNext: run 'mcserver on crossplay' (or 'mcserver on local') whenever you want to host.")
+    return 0
+
+
+def cmd_peers(cfg: dict[str, Any]) -> int:
+    if cloud_configured(cfg):
+        fetch_cloud_state(cfg)
+        cfg = load_cluster_config()
+    print("========== CLUSTER HOSTS ==========")
+    print(f"  [SELF] {cfg['node_id']} ({cfg['node_name']}, {cfg['os']})")
+    peers = cfg.get("peers") or {}
+    if not peers:
+        print("  (no peers configured yet)")
+        return 0
+    for pid, pinfo in sorted(peers.items()):
+        eps = ", ".join(pinfo.get("endpoints") or []) or "none"
+        print(f"  [PEER] {pid} ({pinfo.get('name') or pid}) -> {eps}")
+    return 0
+
+
+def cmd_peer_add(cfg: dict[str, Any], args) -> int:
+    pid = str(args.id).strip()
+    if not pid or pid == cfg["node_id"]:
+        print("[FAIL] Provide a valid peer --id different from this node_id.", file=sys.stderr)
+        return 1
+    port = int(args.port or cfg.get("agent_port") or 7842)
+    name = str(args.name or pid).strip()
+    eps: list[str] = []
+    for raw_ip in (args.ip or []):
+        ep = str(raw_ip).strip()
+        if ep:
+            eps.append(ep if ":" in ep else f"{ep}:{port}")
+    merge_remote_peers(cfg, {pid: {"name": name, "endpoints": eps, "port": port}}, persist=True)
+    if cloud_configured(cfg):
+        register_cloud_peer(cfg, node_id=pid, node_name=name, endpoints=eps, port=port)
+    print(f"[ OK ] Added/updated peer '{pid}' ({name}): {', '.join(eps) or 'no endpoints'}")
+    return 0
+
+
+def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
+    pid = str(node_id or "").strip()
+    if not pid:
+        print("[FAIL] Usage: mcserver peer-remove <node_id>", file=sys.stderr)
+        return 1
+    peers = dict(cfg.get("peers") or {})
+    existed = pid in peers
+    peers.pop(pid, None)
+    cfg["peers"] = peers
+    save_cluster_config(cfg)
+    if cloud_configured(cfg):
+        remove_cloud_peer(cfg, pid)
+    print(f"[ OK ] Removed peer '{pid}' (local={'removed' if existed else 'not present'}).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Native Windows Server Lifecycle Commands
+# ---------------------------------------------------------------------------
+
+def _normalize_providers(args_list: list[str]) -> list[str]:
+    if not args_list:
+        return []
+    out: list[str] = []
+    for raw in args_list:
+        tok = raw.strip().lower()
+        if tok in ("playit", "playit.gg"):
+            if "playit" not in out:
+                out.append("playit")
+        elif tok == "tailscale":
+            if "tailscale" not in out:
+                out.append("tailscale")
+        elif tok in ("azure", "relay"):
+            if "azure" not in out:
+                out.append("azure")
+        elif tok == "full":
+            for p in ("playit", "tailscale", "azure"):
+                if p not in out:
+                    out.append(p)
+        else:
+            raise ValueError(f"Unknown provider '{raw}'. Valid: playit, tailscale, azure, full")
+    return out
+
+
+def _prompt_providers() -> list[str]:
+    print("\nSelect crossplay providers:")
+    print("  [1] Playit.gg + Tailscale (Recommended default)")
+    print("  [2] Playit.gg only")
+    print("  [3] Tailscale only (Private friends + UDP Voice Chat)")
+    print("  [4] Azure / SSH Relay (requires local relay_ssh config)")
+    print("  [5] Full (playit, tailscale, azure)")
+    print("  Or type names comma-separated (e.g. playit,tailscale)")
+    raw = input("Providers [1 / playit,tailscale]: ").strip() or "1"
+    mapping = {
+        "1": ["playit", "tailscale"],
+        "2": ["playit"],
+        "3": ["tailscale"],
+        "4": ["azure"],
+        "5": ["playit", "tailscale", "azure"],
+    }
+    if raw in mapping:
+        return list(mapping[raw])
+    toks = [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]
+    return _normalize_providers(toks)
+
+
+def _prompt_mode_and_providers() -> tuple[str, list[str]]:
+    print("\nSelect hosting mode:")
+    print("  [1] Local (LAN / localhost)")
+    print("  [2] Crossplay (Public / Tailscale / Playit)")
+    choice = input("Choose [1/2] (default 1): ").strip() or "1"
+    if choice == "1":
+        return "local", []
+    return "crossplay", _prompt_providers()
+
+
+def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[str, Any]) -> None:
+    mc_port = int(cfg.get("mc_port") or 25565)
+    vc_port = int(cfg.get("voicechat_port") or 24454)
+    lan = get_lan_ipv4()
+    addrs = (prov_res or {}).get("addresses") or {}
+    print("\n========== JOINING ADDRESSES ==========")
+    print(f"  Local (This PC):   localhost:{mc_port}")
+    if lan and lan != "127.0.0.1":
+        print(f"  Local LAN:         {lan}:{mc_port}")
+    if "playit" in providers:
+        print(f"  Playit.gg:         {addrs.get('playit') or 'Check Playit tunnel output'}")
+    if "tailscale" in providers:
+        ts = collect_tailscale_info()
+        if ts.get("ipv4"):
+            print(f"  Tailscale:         {ts['ipv4']}:{mc_port}")
+            print(f"  Voice Chat (TS):   {ts['ipv4']}:{vc_port} (UDP)")
+    if "azure" in providers and addrs.get("azure"):
+        print(f"  Relay/Azure:       {addrs['azure']}")
+    print()
+
+
+def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
+    if not args:
+        if not sys.stdin.isatty():
+            print("Usage: mcserver on [local|public|crossplay <providers...>]", file=sys.stderr)
+            return 2
+        mode, providers = _prompt_mode_and_providers()
+    else:
+        first = args[0].lower()
+        rest = args[1:]
+        if first == "local":
+            if rest:
+                print("Usage: mcserver on local", file=sys.stderr)
+                return 2
+            mode, providers = "local", []
+        elif first == "public":
+            mode, providers = "crossplay", ["playit", "tailscale"]
+        elif first == "crossplay":
+            if not rest:
+                if not sys.stdin.isatty():
+                    providers = ["playit", "tailscale"]
+                else:
+                    providers = _prompt_providers()
+            else:
+                providers = _normalize_providers(rest)
+            mode = "crossplay"
+        else:
+            print(f"Unknown mode '{args[0]}'. Use local, crossplay, or public.", file=sys.stderr)
+            return 2
+
+    ok_ag, msg_ag = ensure_local_agent(cfg)
+    if not ok_ag:
+        print(f"[FAIL] {msg_ag}", file=sys.stderr)
+        return 1
+
+    # Enforce single-active-host safety + automatic safe handover if needed
+    rc_pre = cmd_pre_start(cfg)
+    if rc_pre != 0:
+        return rc_pre
+
+    print(f"\n========== MCSERVER STARTUP ({cfg['node_name']}) ==========")
+    print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
+    print("Starting Minecraft server...")
+    code, resp = _local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
+    if code != 200 or not resp.get("ok"):
+        print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+        return 1
+
+    prov_res = resp.get("providers") or {}
+    for pname, pres in (prov_res.get("results") or {}).items():
+        tag = "[ OK ]" if pres.get("ok") else "[WARN]"
+        print(f"  {tag} {pname}: {pres.get('msg')}")
+
+    print(f"[ OK ] Minecraft running (PID {resp.get('pid')})")
+    _print_addresses(cfg, providers, prov_res)
+    return 0
+
+
+def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int:
+    ok_ag, msg_ag = ensure_local_agent(cfg)
+    if not ok_ag:
+        print(f"[FAIL] {msg_ag}", file=sys.stderr)
+        return 1
+
+    code_st, st = _local_get(cfg, "/v1/local/status")
+    was_running = bool(code_st == 200 and (st.get("managed_running") or (st.get("runtime") or {}).get("running")))
+    uptime_s = int(st.get("uptime_s") or 0) if code_st == 200 else 0
+
+    print("\n========== SHUTDOWN ==========")
+    if was_running:
+        print("Sending graceful save-all + stop to Minecraft...")
+    code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+    if code != 200 or not resp.get("ok"):
+        print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+        return 1
+    print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+
+    backup_name = ""
+    if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and sys.stdin.isatty():
+        default_yes = uptime_s >= 3600
+        default_ch = "Y" if default_yes else "N"
+        ans = input(f"Create verified local backup? [Y/N] (default {default_ch}): ").strip().upper() or default_ch
+        if ans == "Y":
+            print("Creating verified backup...")
+            b_code, b_resp = _local_post(cfg, "/v1/local/backup", {}, timeout=600.0)
+            if b_code == 200 and b_resp.get("ok"):
+                backup_name = str(b_resp.get("name") or "")
+                print(f"[ OK ] Verified backup created: {backup_name}")
+            else:
+                print(f"[WARN] Backup failed: {b_resp.get('msg')}")
+
+    if was_running:
+        rc_post = cmd_post_stop(cfg)
+        if rc_post != 0:
+            return rc_post
+    return 0
+
+
+def cmd_win_backup(cfg: dict[str, Any]) -> int:
+    rt = inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+    if rt["running"]:
+        print("[FAIL] Minecraft is currently running. Run 'mcserver off' first for a consistent backup.", file=sys.stderr)
+        return 1
+    print("\n========== MANUAL BACKUP ==========")
+    arc = backup_manager.create_verified_tar_backup(
+        cfg["server_dir"],
+        cfg["backups_dir"],
+        keep=int(cfg.get("backup_retention", 10)),
+        progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}"),
+    )
+    print(f"[ OK ] Backup verified: {arc}")
+    return 0
+
+
+def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
+    rt = inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "server.jar"),
+        tmux_session=cfg.get("tmux_session", ""),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+    if rt["running"]:
+        print("[FAIL] Stop Minecraft first ('mcserver off') before restoring a backup.", file=sys.stderr)
+        return 1
+
+    archives = backup_manager.list_tar_backups(cfg["backups_dir"])
+    if not archives:
+        print(f"[FAIL] No verified backups found in {cfg['backups_dir']}", file=sys.stderr)
+        return 1
+
+    target: Path | None = None
+    if rest:
+        sel = rest[0].strip()
+        if sel.isdigit() and 1 <= int(sel) <= len(archives):
+            target = Path(archives[int(sel) - 1]["path"])
+        else:
+            cand = Path(sel).expanduser()
+            target = cand if cand.is_file() else (Path(cfg["backups_dir"]).expanduser() / sel)
+    else:
+        if not sys.stdin.isatty():
+            print("Usage: mcserver restore <backup.tar.gz | index>", file=sys.stderr)
+            return 2
+        print("\n========== AVAILABLE BACKUPS ==========")
+        for idx, arc in enumerate(archives[:15], 1):
+            badge = "verified" if arc.get("verified") else "unverified"
+            print(f"  [{idx:2d}] {arc['name']} ({arc['size_mb']} MB, {badge})")
+        pick = input("Choose backup number to restore (or Enter to cancel): ").strip()
+        if not pick:
+            print("Restore cancelled.")
+            return 0
+        if not pick.isdigit() or not (1 <= int(pick) <= len(archives)):
+            print("[FAIL] Invalid backup selection.", file=sys.stderr)
+            return 1
+        target = Path(archives[int(pick) - 1]["path"])
+
+    if not target or not target.is_file():
+        print(f"[FAIL] Backup file not found: {target}", file=sys.stderr)
+        return 1
+
+    print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
+    try:
+        ok_res, res_msg = backup_manager.restore_tar_backup(
+            target,
+            cfg["server_dir"],
+            progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}", flush=True),
+        )
+    except Exception as e:
+        print(f"[FAIL] Restore aborted safely (previous files preserved): {e}", file=sys.stderr)
+        return 1
+    if not ok_res:
+        print(f"[FAIL] Restore aborted safely: {res_msg}", file=sys.stderr)
+        return 1
+    print(f"[ OK ] Restored backup '{target.name}'.")
+    return 0
+
+
+def cmd_win_console(cfg: dict[str, Any]) -> int:
+    if not is_console_allowed(cfg):
+        print("[FAIL] Console access is disabled on this host.", file=sys.stderr)
+        return 1
+    if not _agent_alive(cfg):
+        print("[FAIL] Minecraft server agent is not running.", file=sys.stderr)
+        return 1
+    code, st = _local_get(cfg, "/v1/local/console/logs?n=80")
+    if code != 200 or not st.get("running"):
+        print("[FAIL] Minecraft server is not running.", file=sys.stderr)
+        return 1
+
+    print("========== MINECRAFT CONSOLE (type commands; Ctrl+C or '.detach' to exit console) ==========")
+    seen = list(st.get("logs") or [])
+    for line in seen:
+        print(line)
+
+    stop_evt = threading.Event()
+
+    def _poll() -> None:
+        nonlocal seen
+        while not stop_evt.is_set():
+            try:
+                c, d = _local_get(cfg, "/v1/local/console/logs?n=150", timeout=2.5)
+                if c != 200 or not d.get("running"):
+                    print("\n[INFO] Minecraft server stopped.")
+                    stop_evt.set()
+                    break
+                cur = list(d.get("logs") or [])
+                # Find overlap suffix
+                overlap = 0
+                for k in range(min(len(seen), len(cur)), 0, -1):
+                    if seen[-k:] == cur[:k]:
+                        overlap = k
+                        break
+                new_lines = cur[overlap:]
+                for ln in new_lines:
+                    print(ln, flush=True)
+                seen = cur
+            except Exception:
+                pass
+            stop_evt.wait(0.35)
+
+    t = threading.Thread(target=_poll, daemon=True)
+    t.start()
+    try:
+        while not stop_evt.is_set():
+            line = sys.stdin.readline()
+            if not line:
+                break
+            cmd = line.strip()
+            if cmd == ".detach":
+                break
+            if cmd:
+                _local_post(cfg, "/v1/local/console/send", {"cmd": cmd}, timeout=5.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_evt.set()
+    print("\nDetached from console (server continues running).")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Status (Unified Cluster + Local Status)
+# ---------------------------------------------------------------------------
+
+def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
+    own = load_ownership(cfg)
+    rt = inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+        vc_port=int(cfg.get("voicechat_port", 24454)),
+    )
+
+    if brief:
+        if not cfg.get("enabled"):
+            return 0
+        print()
+        print("MULTI-HOST CLUSTER")
+        print(f"  This Node:           {cfg['node_name']} ({cfg['node_id']})")
+        print(f"  Active Owner:        {own.get('owner_name')} ({own.get('owner_id')}, epoch {own.get('epoch')})")
+        print(f"  Transfer State:      {own.get('transfer_state')}")
+        if cloud_configured(cfg):
+            ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+            if ok_cs:
+                print(f"  Cloud Lock (CF DO):  owner={cstate.get('owner_id') or '-'}, mc={cstate.get('mc_state')}, sync={cstate.get('sync_state')}, epoch={cstate.get('epoch')}")
+            else:
+                print(f"  Cloud Lock (CF DO):  UNREACHABLE ({msg_cs})")
+        for pid in (cfg.get("peers") or {}).keys():
+            ok_p, msg_p, pdata = query_peer_status(cfg, pid, timeout=6.0)
+            if ok_p:
+                pr = pdata.get("runtime") or {}
+                po = pdata.get("ownership") or {}
+                print(f"  Peer ({pid}):   ONLINE (mc_running={pr.get('running')}, owner={po.get('owner_id')}, epoch={po.get('epoch')})")
+            else:
+                print(f"  Peer ({pid}):   UNREACHABLE ({msg_p})")
+        return 0
+
+    print("========== MCSERVER STATUS ==========")
+    print(f"Host:                  {cfg['node_name']} ({cfg['node_id']}, {cfg['os']})")
+    print(f"Server Directory:      {cfg['server_dir']}")
+    print(f"Minecraft Server:      {'Running' if rt['running'] else 'Stopped'}")
+    print(f"Cluster Mode:          {'Enabled' if cfg.get('enabled') else 'Standalone'}")
+    print(f"Active Owner:          {own.get('owner_name')} ({own.get('owner_id')}, epoch {own.get('epoch')})")
+    print(f"Transfer State:        {own.get('transfer_state')}")
+    print(f"Last Backup:           {own.get('last_backup_file') or 'None recorded'}")
+    print()
+    print("PORTS")
+    print(f"  Java TCP {cfg['mc_port']}:      {'listening' if rt['tcp_port_open'] else 'not listening'}")
+    print(f"  VoiceChat UDP {cfg['voicechat_port']}: {'listening' if rt['udp_voicechat_open'] else 'not listening'}")
+
+    if platform.system() == "Windows" or cfg.get("portable_cli"):
+        ts = collect_tailscale_info()
+        print()
+        print(f"PROVIDERS ({platform.system()})")
+        print(f"  Tailscale:           {'Connected (' + ts['ipv4'] + ')' if ts['connected'] else ts['backend_state']}")
+        print(f"  Playit.gg:           {(cfg.get('providers') or {}).get('playit_address') or 'Local agent'}")
+
+    if cfg.get("enabled"):
+        if cloud_configured(cfg):
+            ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+            print()
+            print("CLOUD COORDINATOR (Always-On)")
+            if ok_cs:
+                print(f"  Cloud Owner:         {cstate.get('owner_name') or cstate.get('owner_id') or '-'} (epoch {cstate.get('epoch')})")
+                print(f"  Cloud MC State:      {cstate.get('mc_state')} | Sync State: {cstate.get('sync_state')}")
+            else:
+                print(f"  Cloud Status:        UNREACHABLE ({msg_cs})")
+        print()
+        print("PEERS")
+        for pid in (cfg.get("peers") or {}).keys():
+            ok_p, msg_p, pdata = query_peer_status(cfg, pid, timeout=6.0)
+            if ok_p:
+                pr = pdata.get("runtime") or {}
+                po = pdata.get("ownership") or {}
+                print(f"  {pid}: ONLINE | MC={'running' if pr.get('running') else 'stopped'} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
+                addrs = po.get("joining_addresses") or {}
+                if addrs:
+                    print(f"    Active addresses: {addrs}")
+            else:
+                print(f"  {pid}: UNREACHABLE ({msg_p})")
+    return 0
+
+
+def print_win_help(cfg: dict[str, Any] | None = None) -> None:
+    console_line = "  mcserver console                            Attach to live Minecraft server console\n" if (cfg is None or is_console_allowed(cfg)) else ""
+    os_label = "Windows" if platform.system() == "Windows" else "Linux"
+    print(
+        f"""MCServer CLI ({os_label}) — General Multi-Host Minecraft Manager
+
+Usage:
+  mcserver setup | wizard                     Run interactive friendly setup wizard
+  mcserver on | start                         Interactive mode/provider menu
+  mcserver on local                           Start locally (LAN / localhost)
+  mcserver on crossplay [playit|tailscale|relay|full]
+  mcserver on public                          Start with Playit.gg + Tailscale
+  mcserver off | shutdown | stop              Gracefully stop Minecraft, backup prompt & sync
+  mcserver restart                            Restart Minecraft preserving current providers
+  mcserver full restart                       Full stop + restart of Minecraft & providers
+  mcserver status                             Show local server, cluster ownership, peers & ports
+  mcserver backup                             Create verified .tar.gz + .sha256 backup
+  mcserver restore [archive|index]            Restore verified local backup safely
+{console_line}  mcserver handover                           Transfer ownership & sync latest server state to this PC
+  mcserver sync-push                          Upload stopped local server delta to Cloud & mark synced
+  mcserver cloud-cleanup [--keep 5] [--dry-run]  Prune old Azure blobs beyond latest N snapshots
+  mcserver pair-init [--invite|--append]      Generate invite token for friends
+  mcserver pair-join "<token>"                Join a cluster with an invite token
+  mcserver peers                              List all hosts in this multi-host cluster
+  mcserver peer-add --id <id> --ip <ip>       Manually add/update a peer host
+  mcserver peer-remove <node_id>              Remove a peer host from cluster
+  mcserver recover --confirm-peer-offline     Break-glass recovery if previous owner is offline
+  mcserver agent [start|status]               Manage background peer/runner agent
+  mcserver help                               Show this help
+"""
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    cfg = load_cluster_config()
+
+    if not args or args[0] in ("help", "-h", "--help"):
+        print_win_help(cfg)
+        return 0
+
+    cmd = args[0].lower()
+    rest = args[1:]
+
+    if cmd in ("setup", "wizard"):
+        from setup_wizard import run_setup_wizard
+        p = argparse.ArgumentParser()
+        p.add_argument("--role", default="")
+        p.add_argument("--cluster", default="")
+        p.add_argument("--my-name", default="")
+        p.add_argument("--my-id", default="")
+        p.add_argument("--server-path", default="")
+        p.add_argument("--jar", default="")
+        p.add_argument("--min-ram", default="")
+        p.add_argument("--max-ram", default="")
+        p.add_argument("--mc-port", type=int, default=None)
+        p.add_argument("--voicechat-port", type=int, default=None)
+        p.add_argument("--cloud-url", default="")
+        p.add_argument("--cloud-sas", default="")
+        p.add_argument("--token", default="")
+        p.add_argument("--allow-friends-console", action="store_true")
+        p.add_argument("--non-interactive", action="store_true")
+        ns = p.parse_args(rest)
+        return run_setup_wizard(
+            role=ns.role,
+            cluster_name=ns.cluster,
+            node_name=ns.my_name,
+            node_id=ns.my_id,
+            server_path=ns.server_path,
+            server_jar=ns.jar,
+            min_ram=ns.min_ram,
+            max_ram=ns.max_ram,
+            mc_port=ns.mc_port,
+            voicechat_port=ns.voicechat_port,
+            cloud_url=ns.cloud_url,
+            cloud_sas=ns.cloud_sas,
+            invite_token=ns.token,
+            allow_console_friends=(True if ns.allow_friends_console else None),
+            non_interactive=ns.non_interactive,
+            ensure_agent_cb=ensure_local_agent,
+        )
+    if cmd == "pre-start":
+        return cmd_pre_start(cfg, no_handover=("--no-handover" in rest))
+    if cmd == "post-start":
+        p = argparse.ArgumentParser()
+        p.add_argument("--providers", default="")
+        p.add_argument("--addresses", default="")
+        ns = p.parse_args(rest)
+        return cmd_post_start(cfg, ns.providers, ns.addresses)
+    if cmd == "post-stop":
+        return cmd_post_stop(cfg)
+    if cmd == "status-brief":
+        return cmd_status(cfg, brief=True)
+    if cmd == "pair-init":
+        p = argparse.ArgumentParser()
+        p.add_argument("--my-id", default="")
+        p.add_argument("--my-name", default="")
+        p.add_argument("--my-ip", default="")
+        p.add_argument("--peer-id", default="")
+        p.add_argument("--peer-name", default="")
+        p.add_argument("--peer-ip", default="")
+        p.add_argument("--port", type=int, default=7842)
+        p.add_argument("--coordinator-url", default=None)
+        p.add_argument("--append", "--add", dest="append", action="store_true")
+        p.add_argument("--invite", action="store_true")
+        return cmd_pair_init(cfg, p.parse_args(rest))
+    if cmd == "peers":
+        return cmd_peers(cfg)
+    if cmd == "peer-add":
+        p = argparse.ArgumentParser()
+        p.add_argument("--id", required=True)
+        p.add_argument("--name", default="")
+        p.add_argument("--ip", action="append", default=[])
+        p.add_argument("--port", type=int, default=7842)
+        return cmd_peer_add(cfg, p.parse_args(rest))
+    if cmd == "peer-remove":
+        return cmd_peer_remove(cfg, rest[0] if rest else "")
+    if cmd == "pair-join":
+        p = argparse.ArgumentParser()
+        p.add_argument("token")
+        p.add_argument("--my-id", default="")
+        p.add_argument("--my-name", default="")
+        p.add_argument("--smp-root", default="")
+        p.add_argument("--port", type=int, default=0)
+        return cmd_pair_join(cfg, p.parse_args(rest))
+    if cmd in ("sync-push", "cloud-seed"):
+        rt = inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        if rt["running"]:
+            print("[FAIL] Stop Minecraft first before pushing to Cloud.", file=sys.stderr)
+            return 1
+        if not cloud_configured(cfg):
+            print("[FAIL] Cloud coordinator/storage is not configured.", file=sys.stderr)
+            return 1
+        ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+        if not ok_cs:
+            print(f"[FAIL] Cloud coordinator unreachable: {msg_cs}", file=sys.stderr)
+            return 1
+        c_owner = str(cstate.get("owner_id") or "")
+        if c_owner and c_owner != cfg["node_id"] and cstate.get("mc_state") == "running":
+            print(f"[FAIL] Refused: {c_owner} is currently running Minecraft.", file=sys.stderr)
+            return 1
+        if c_owner and c_owner != cfg["node_id"] and cstate.get("sync_state") == "synced" and "--force-seed" not in rest:
+            print(f"[FAIL] Cloud already holds synced state from '{c_owner}'. Use 'mcserver on' to pull, or '--force-seed' if you are intentionally seeding.", file=sys.stderr)
+            return 1
+        ok_p, msg_p, cstate2 = push_server_to_cloud(
+            cfg,
+            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+        )
+        if not ok_p:
+            print(f"[FAIL] {msg_p}", file=sys.stderr)
+            return 1
+        with cluster_mutex(timeout_seconds=10.0):
+            own = load_ownership(cfg)
+            own["epoch"] = int(cstate2.get("epoch") or own.get("epoch") or 1)
+            own["owner_id"] = cfg["node_id"]
+            own["owner_name"] = cfg["node_name"]
+            own["mc_state"] = "stopped"
+            own["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or "")
+            save_ownership(own)
+        print(f"[ OK ] {msg_p}")
+        return 0
+    if cmd == "cloud-cleanup":
+        p = argparse.ArgumentParser()
+        p.add_argument("--keep", type=int, default=5)
+        p.add_argument("--dry-run", action="store_true")
+        ns = p.parse_args(rest)
+        ok_c, msg_c, _ = cleanup_cloud_storage(
+            cfg,
+            keep_manifests=ns.keep,
+            dry_run=ns.dry_run,
+            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+        )
+        print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}", file=(sys.stdout if ok_c else sys.stderr))
+        return 0 if ok_c else 1
+    if cmd == "handover":
+        ensure_local_agent(cfg)
+        ok, msg, _ = perform_handover_to_me(cfg, progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True))
+        print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
+        return 0 if ok else 1
+    if cmd == "recover":
+        ok, msg, _ = recover_ownership(cfg, confirm_peer_offline=("--confirm-peer-offline" in rest))
+        print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
+        return 0 if ok else 1
+    if cmd == "agent":
+        sub = rest[0].lower() if rest else "status"
+        if sub == "start":
+            ok, msg = ensure_local_agent(cfg)
+            print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
+            return 0 if ok else 1
+        alive = _agent_alive(cfg)
+        print(f"MC Host Agent: {'running' if alive else 'stopped'} (port {cfg.get('agent_port', 7842)})")
+        return 0 if alive else 1
+
+    # Full native server lifecycle commands (used on Windows, or directly via mc_cli.py)
+    if cmd in ("on", "start"):
+        return cmd_win_on(cfg, rest)
+    if cmd in ("off", "shutdown", "stop"):
+        return cmd_win_off(cfg)
+    if cmd == "restart":
+        code_st, st = _local_get(cfg, "/v1/local/status") if _agent_alive(cfg) else (500, {})
+        provs = ((st.get("ownership") or {}).get("active_providers")) or []
+        rc = cmd_win_off(cfg, skip_backup_prompt=True)
+        if rc != 0:
+            return rc
+        return cmd_win_on(cfg, ["crossplay"] + provs if provs else ["local"])
+    if cmd == "full" and rest and rest[0].lower() == "restart":
+        code_st, st = _local_get(cfg, "/v1/local/status") if _agent_alive(cfg) else (500, {})
+        provs = ((st.get("ownership") or {}).get("active_providers")) or []
+        rc = cmd_win_off(cfg, skip_backup_prompt=True)
+        if rc != 0:
+            return rc
+        return cmd_win_on(cfg, ["crossplay"] + provs if provs else ["local"])
+    if cmd == "status":
+        return cmd_status(cfg, brief=False)
+    if cmd == "backup":
+        return cmd_win_backup(cfg)
+    if cmd == "restore":
+        return cmd_win_restore(cfg, rest)
+    if cmd == "console":
+        return cmd_win_console(cfg)
+
+    print(f"Unknown command: {' '.join(args)}", file=sys.stderr)
+    print_win_help(cfg)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,651 @@
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+from utils import backup_manager
+from utils.cluster_state import (
+    append_history,
+    cas_update_coordinator_state,
+    cluster_mutex,
+    evaluate_local_start_safety,
+    fetch_coordinator_state,
+    load_cluster_config,
+    load_ownership,
+    peer_endpoints,
+    query_peer_status,
+    save_ownership,
+    sign_cluster_headers,
+    utc_now_iso,
+)
+from utils.process_guard import inspect_minecraft_runtime, wait_for_minecraft_stopped
+from utils.sync_manifest import (
+    apply_staged_sync,
+    build_manifest,
+    compute_sync_plan,
+    stage_has_verified_file,
+    staging_dir_for,
+    verify_manifest_digest,
+    write_staged_file_from_stream,
+)
+
+
+def _fedora_mcserver_bin() -> str | None:
+    cand = Path.home() / ".local" / "bin" / "mcserver"
+    if cand.is_file():
+        return str(cand)
+    return shutil.which("mcserver")
+
+
+def _stop_local_minecraft_for_handover(
+    cfg: dict[str, Any],
+    *,
+    mc_controller=None,
+    log_cb: Callable[[str], None] | None = None,
+) -> tuple[bool, str]:
+    """Gracefully stop local Minecraft and providers, then verify Java exit."""
+    def log(m: str) -> None:
+        if log_cb:
+            log_cb(m)
+
+    server_dir = Path(cfg["server_dir"]).expanduser()
+    server_jar = cfg.get("server_jar", "fabric-server-launch.jar")
+    tmux_session = cfg.get("tmux_session", "mc-cardboard")
+    mc_port = int(cfg.get("mc_port", 25565))
+
+    rt = inspect_minecraft_runtime(
+        server_dir,
+        server_jar=server_jar,
+        tmux_session=tmux_session,
+        mc_port=mc_port,
+    )
+
+    if rt["running"]:
+        if platform.system() != "Windows":
+            mc_bin = _fedora_mcserver_bin()
+            if mc_bin:
+                log("Stopping Fedora Cardboard server via mcserver off (non-interactive handover)...")
+                env = os.environ.copy()
+                env["MCSERVER_HANDOVER_STOP"] = "1"
+                env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
+                env["MCSERVER_PLAIN_UI"] = "1"
+                env["MCSERVER_NO_CLUSTER_HOOK"] = "1"
+                r = subprocess.run([mc_bin, "off"], env=env, capture_output=True, text=True, timeout=240, check=False)
+                if r.returncode != 0:
+                    return False, f"Fedora mcserver off failed (rc={r.returncode}): {r.stdout}\n{r.stderr}".strip()
+            else:
+                if rt["tmux_session"]:
+                    subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "save-all", "Enter"], check=False)
+                    time.sleep(2)
+                    subprocess.run(["tmux", "send-keys", "-t", tmux_session, "Enter", "stop", "Enter"], check=False)
+        else:
+            if mc_controller is not None and mc_controller.is_running():
+                log("Sending save-all + stop to Windows Minecraft process...")
+                if not mc_controller.stop(timeout_seconds=180.0, force_kill_on_timeout=False):
+                    return False, "Windows Minecraft process did not exit within timeout."
+            else:
+                # Try local agent stop endpoint if server is running in another runner process
+                agent_port = int(cfg.get("agent_port") or 7842)
+                if requests is not None:
+                    try:
+                        requests.post(f"http://127.0.0.1:{agent_port}/v1/local/stop", json={"skip_backup": True}, timeout=190)
+                    except Exception:
+                        pass
+
+    log("Waiting for confirmed Java process exit and port release...")
+    stopped_ok, final_rt = wait_for_minecraft_stopped(
+        server_dir,
+        server_jar=server_jar,
+        tmux_session=tmux_session,
+        mc_port=mc_port,
+        timeout_seconds=180.0,
+    )
+    if not stopped_ok:
+        return False, f"Minecraft Java/port did not stop cleanly: {final_rt}"
+
+    # Remove stale session.lock only if Java is confirmed dead
+    sess_lock = server_dir / "world" / "session.lock"
+    if sess_lock.exists() and not final_rt["java_pids"] and not final_rt["tcp_port_open"]:
+        try:
+            sess_lock.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return True, "Minecraft stopped and Java exit confirmed."
+
+
+def handle_handover_prepare(
+    cfg: dict[str, Any],
+    req_body: dict[str, Any],
+    *,
+    mc_controller=None,
+) -> tuple[int, dict[str, Any]]:
+    """Server-side handler on CURRENT OWNER: stop MC, create verified backup, build manifest."""
+    requester_id = str(req_body.get("requester_id") or "").strip()
+    requester_name = str(req_body.get("requester_name") or requester_id).strip()
+    expected_epoch = req_body.get("expected_epoch")
+    requested_tid = str(req_body.get("transfer_id") or "").strip()
+
+    if not requester_id or requester_id == cfg["node_id"]:
+        return 400, {"ok": False, "msg": "Invalid requester_id"}
+
+    with cluster_mutex(timeout_seconds=15.0):
+        own = load_ownership(cfg)
+        my_id = cfg["node_id"]
+        cur_epoch = int(own.get("epoch") or 1)
+
+        if own.get("owner_id") != my_id:
+            return 409, {
+                "ok": False,
+                "msg": f"This host ({my_id}) is NOT the current owner (owner={own.get('owner_id')}, epoch={cur_epoch}).",
+                "ownership": own,
+            }
+
+        if expected_epoch is not None and int(expected_epoch) != cur_epoch:
+            return 409, {
+                "ok": False,
+                "msg": f"Epoch mismatch (expected {expected_epoch}, actual {cur_epoch}).",
+                "ownership": own,
+            }
+
+        # Idempotent retry if same transfer_id is already prepared in transferring state
+        if (
+            own.get("transfer_state") == "transferring"
+            and own.get("pending_new_owner") == requester_id
+            and requested_tid
+            and own.get("transfer_id") == requested_tid
+        ):
+            manifest_path = Path(cfg["backups_dir"]).parent / ".mc-last-manifest.json"
+            if manifest_path.is_file():
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if verify_manifest_digest(manifest):
+                        return 200, {
+                            "ok": True,
+                            "transfer_id": requested_tid,
+                            "epoch": cur_epoch,
+                            "backup_file": own.get("last_backup_file", ""),
+                            "manifest": manifest,
+                            "idempotent": True,
+                        }
+                except Exception:
+                    pass
+
+        if own.get("transfer_state") not in ("idle", "preparing", "transferring"):
+            return 409, {"ok": False, "msg": f"Busy transfer state: {own.get('transfer_state')}", "ownership": own}
+
+        transfer_id = requested_tid or f"xfer-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+        own["transfer_state"] = "preparing"
+        own["transfer_id"] = transfer_id
+        own["pending_new_owner"] = requester_id
+        append_history(own, "handover_prepare_start", f"to={requester_id} tid={transfer_id}")
+        save_ownership(own)
+
+        ok_stop, stop_msg = _stop_local_minecraft_for_handover(cfg, mc_controller=mc_controller)
+        if not ok_stop:
+            own["transfer_state"] = "idle"
+            own["pending_new_owner"] = ""
+            own["transfer_id"] = ""
+            append_history(own, "handover_prepare_failed_stop", stop_msg)
+            save_ownership(own)
+            return 500, {"ok": False, "msg": stop_msg}
+
+        own["mc_state"] = "stopped"
+        own["mc_pid"] = None
+        save_ownership(own)
+
+        # Create verified backup before transferring hosting
+        try:
+            backup_archive = backup_manager.create_verified_tar_backup(
+                cfg["server_dir"],
+                cfg["backups_dir"],
+                keep=int(cfg.get("backup_retention", 10)),
+            )
+        except Exception as e:
+            own["transfer_state"] = "idle"
+            own["pending_new_owner"] = ""
+            own["transfer_id"] = ""
+            append_history(own, "handover_prepare_failed_backup", str(e))
+            save_ownership(own)
+            return 500, {"ok": False, "msg": f"Verified backup creation failed: {e}"}
+
+        # Build deterministic SHA-256 sync manifest
+        try:
+            manifest = build_manifest(cfg["server_dir"])
+        except Exception as e:
+            own["transfer_state"] = "idle"
+            own["pending_new_owner"] = ""
+            own["transfer_id"] = ""
+            append_history(own, "handover_prepare_failed_manifest", str(e))
+            save_ownership(own)
+            return 500, {"ok": False, "msg": f"Manifest build failed: {e}"}
+
+        manifest_cache = Path(cfg["backups_dir"]).parent / ".mc-last-manifest.json"
+        manifest_cache.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+
+        own["transfer_state"] = "transferring"
+        own["last_backup_file"] = backup_archive.name
+        own["last_manifest_sha256"] = manifest["manifest_sha256"]
+        append_history(own, "handover_prepared", f"to={requester_id} backup={backup_archive.name}")
+        save_ownership(own)
+
+        return 200, {
+            "ok": True,
+            "transfer_id": transfer_id,
+            "epoch": cur_epoch,
+            "owner_id": my_id,
+            "owner_name": cfg["node_name"],
+            "backup_file": backup_archive.name,
+            "manifest": manifest,
+        }
+
+
+def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Server-side handler on PREVIOUS OWNER: atomically commit ownership transfer E -> E + 1."""
+    new_owner_id = str(req_body.get("new_owner_id") or "").strip()
+    new_owner_name = str(req_body.get("new_owner_name") or new_owner_id).strip()
+    transfer_id = str(req_body.get("transfer_id") or "").strip()
+    expected_epoch = int(req_body.get("expected_epoch") or 0)
+    manifest_sha = str(req_body.get("manifest_sha256") or "").strip()
+
+    with cluster_mutex(timeout_seconds=15.0):
+        own = load_ownership(cfg)
+        cur_epoch = int(own.get("epoch") or 1)
+
+        # Idempotent commit replay check
+        if (
+            own.get("owner_id") == new_owner_id
+            and cur_epoch == expected_epoch + 1
+            and own.get("transfer_id") == transfer_id
+            and own.get("transfer_state") == "idle"
+        ):
+            return 200, {"ok": True, "ownership": own, "idempotent": True}
+
+        if own.get("owner_id") != cfg["node_id"]:
+            return 409, {"ok": False, "msg": "Host is no longer owner", "ownership": own}
+        if cur_epoch != expected_epoch:
+            return 409, {"ok": False, "msg": f"Epoch conflict ({cur_epoch} != {expected_epoch})", "ownership": own}
+        if own.get("transfer_id") != transfer_id or own.get("pending_new_owner") != new_owner_id:
+            return 409, {"ok": False, "msg": "Transfer ID or pending owner mismatch", "ownership": own}
+        if manifest_sha and own.get("last_manifest_sha256") != manifest_sha:
+            return 409, {"ok": False, "msg": "Manifest SHA-256 mismatch", "ownership": own}
+
+        # Double-check Java is still completely stopped before releasing ownership
+        rt = inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        if rt["running"]:
+            return 409, {"ok": False, "msg": "Local Minecraft unexpectedly running; refusing commit!"}
+
+        # Optional external coordinator CAS update
+        coord_ok, coord_msg, _, etag = fetch_coordinator_state(cfg)
+        if not coord_ok:
+            return 503, {"ok": False, "msg": coord_msg}
+        new_epoch = cur_epoch + 1
+        next_own = dict(own)
+        next_own["epoch"] = new_epoch
+        next_own["owner_id"] = new_owner_id
+        next_own["owner_name"] = new_owner_name
+        next_own["mc_state"] = "stopped"
+        next_own["mc_pid"] = None
+        next_own["transfer_state"] = "idle"
+        next_own["pending_new_owner"] = ""
+        next_own["active_providers"] = []
+        next_own["joining_addresses"] = {}
+        append_history(next_own, "handover_committed", f"new_owner={new_owner_id} epoch={new_epoch} tid={transfer_id}")
+
+        if cfg.get("coordinator_url"):
+            cas_ok, cas_msg = cas_update_coordinator_state(
+                cfg,
+                {
+                    "cluster_id": cfg["cluster_id"],
+                    "epoch": new_epoch,
+                    "owner_id": new_owner_id,
+                    "owner_name": new_owner_name,
+                    "manifest_sha256": manifest_sha,
+                    "updated_at_utc": utc_now_iso(),
+                },
+                etag,
+            )
+            if not cas_ok:
+                return 409, {"ok": False, "msg": cas_msg}
+
+        saved = save_ownership(next_own)
+        return 200, {"ok": True, "ownership": saved}
+
+
+def handle_handover_abort(cfg: dict[str, Any], req_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    transfer_id = str(req_body.get("transfer_id") or "").strip()
+    with cluster_mutex(timeout_seconds=10.0):
+        own = load_ownership(cfg)
+        if own.get("owner_id") == cfg["node_id"] and (not transfer_id or own.get("transfer_id") == transfer_id):
+            own["transfer_state"] = "idle"
+            own["pending_new_owner"] = ""
+            own["transfer_id"] = ""
+            append_history(own, "handover_aborted", f"tid={transfer_id}")
+            save_ownership(own)
+        return 200, {"ok": True, "ownership": own}
+
+
+def _signed_post(
+    cfg: dict[str, Any],
+    endpoint: str,
+    path: str,
+    payload: dict[str, Any],
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, Any]]:
+    if requests is None:
+        raise RuntimeError("Python 'requests' package is required")
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    headers = sign_cluster_headers(cfg["cluster_secret"], "POST", path, body, sender_id=cfg["node_id"])
+    headers["Content-Type"] = "application/json"
+    r = requests.post(f"http://{endpoint}{path}", data=body, headers=headers, timeout=timeout)
+    try:
+        data = r.json()
+    except Exception:
+        data = {"ok": False, "msg": r.text[:300]}
+    return r.status_code, data
+
+
+def _download_file_verified(
+    cfg: dict[str, Any],
+    endpoint: str,
+    stage_root: Path,
+    rel_posix: str,
+    expected_size: int,
+    expected_sha: str,
+    timeout: float = 300.0,
+) -> None:
+    if requests is None:
+        raise RuntimeError("Python 'requests' package is required")
+    if stage_has_verified_file(stage_root, rel_posix, expected_size, expected_sha):
+        return
+    path = "/v1/cluster/sync/file"
+    body = json.dumps({"path": rel_posix}, separators=(",", ":")).encode("utf-8")
+    headers = sign_cluster_headers(cfg["cluster_secret"], "POST", path, body, sender_id=cfg["node_id"])
+    headers["Content-Type"] = "application/json"
+    with requests.post(f"http://{endpoint}{path}", data=body, headers=headers, stream=True, timeout=timeout) as r:
+        if r.status_code != 200:
+            raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code}): {r.text[:200]}")
+        write_staged_file_from_stream(
+            stage_root,
+            rel_posix,
+            expected_size,
+            expected_sha,
+            r.iter_content(chunk_size=1024 * 256),
+        )
+
+
+def perform_handover_to_me(
+    cfg: dict[str, Any],
+    *,
+    expected_owner_id: str = "",
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Execute full safe manual handover from current owner to THIS machine.
+
+    Does not start Minecraft locally (caller starts MC & public providers after commit).
+    """
+    def progress(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    if not cfg.get("enabled"):
+        return False, "Two-host cluster mode is not enabled/paired yet.", {}
+    if not cfg.get("cluster_secret"):
+        return False, "Cluster secret missing.", {}
+
+    with cluster_mutex(timeout_seconds=20.0):
+        own = load_ownership(cfg)
+        my_id = cfg["node_id"]
+        local_rt = inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        if local_rt["running"]:
+            return False, "Local Minecraft is already running on this PC.", own
+
+        owner_id = str(expected_owner_id or own.get("owner_id") or "")
+        if owner_id == my_id:
+            safety = evaluate_local_start_safety(cfg, own, local_rt)
+            if safety["can_start"]:
+                return True, "This machine is already the verified exclusive host.", own
+            return False, safety["reason"], own
+
+        # Step 1-2: Reach current owner (never assume inactive when unreachable!)
+        progress(5, f"Checking current host '{owner_id}'...")
+        ok_p, msg_p, pdata = query_peer_status(cfg, owner_id, timeout=8.0)
+        if not ok_p:
+            return (
+                False,
+                f"FAIL-CLOSED: Current host '{owner_id}' is unreachable ({msg_p}).\n"
+                "Cannot confirm Minecraft is stopped or synchronize latest world data.\n"
+                "If the other PC is off/disconnected, bring it online first, OR if it suffered a fatal crash and is confirmed OFF, run: mcserver recover --confirm-peer-offline",
+                own,
+            )
+
+        endpoint = str(pdata.get("_endpoint") or "")
+        p_own = pdata.get("ownership") or {}
+        p_epoch = int(p_own.get("epoch") or 1)
+        p_owner = str(p_own.get("owner_id") or owner_id)
+        if p_owner != owner_id:
+            # Update local view if peer had newer epoch pointing elsewhere
+            if p_epoch > int(own.get("epoch") or 1):
+                own["epoch"] = p_epoch
+                own["owner_id"] = p_owner
+                own["owner_name"] = p_own.get("owner_name") or p_owner
+                save_ownership(own)
+            return False, f"Peer reports owner is '{p_owner}' (epoch {p_epoch}). Retry handover targeting '{p_owner}'.", own
+
+        # Reuse transfer_id if resuming an interrupted transfer for this epoch
+        reuse_tid = ""
+        if (
+            p_own.get("transfer_state") == "transferring"
+            and p_own.get("pending_new_owner") == my_id
+            and p_own.get("transfer_id")
+        ):
+            reuse_tid = str(p_own["transfer_id"])
+
+        # Step 3-5: Prepare on current owner (stop MC, confirm Java exit, backup, manifest)
+        progress(15, f"Stopping Minecraft on '{owner_id}', backing up, and hashing server files...")
+        status_code, prep = _signed_post(
+            cfg,
+            endpoint,
+            "/v1/cluster/handover/prepare",
+            {
+                "requester_id": my_id,
+                "requester_name": cfg["node_name"],
+                "expected_epoch": p_epoch,
+                "transfer_id": reuse_tid,
+            },
+            timeout=300.0,
+        )
+        if status_code != 200 or not prep.get("ok"):
+            return False, f"Handover prepare failed on '{owner_id}': {prep.get('msg')}", own
+
+        transfer_id = str(prep["transfer_id"])
+        manifest = prep["manifest"]
+        if not verify_manifest_digest(manifest):
+            return False, "Received corrupted sync manifest from owner; aborting handover.", own
+
+        # Step 6: Compute incremental delta & download missing/changed files into staging
+        progress(35, "Computing incremental file delta...")
+        plan = compute_sync_plan(manifest, cfg["server_dir"])
+        stage_root = staging_dir_for(cfg["server_dir"], transfer_id)
+        stage_root.mkdir(parents=True, exist_ok=True)
+
+        to_dl = plan["to_download"]
+        total_dl_bytes = max(1, int(plan["download_bytes"]))
+        done_bytes = 0
+        progress(
+            40,
+            f"Syncing {len(to_dl)} changed file(s) ({round(plan['download_bytes'] / (1024 * 1024), 2)} MB), "
+            f"{len(plan['unchanged'])} unchanged...",
+        )
+
+        try:
+            for idx, item in enumerate(to_dl, 1):
+                _download_file_verified(
+                    cfg,
+                    endpoint,
+                    stage_root,
+                    item["path"],
+                    int(item["size"]),
+                    str(item["sha256"]),
+                )
+                done_bytes += int(item["size"])
+                pct = 40 + int((done_bytes / total_dl_bytes) * 40)
+                if idx % 10 == 0 or idx == len(to_dl):
+                    progress(pct, f"Downloaded & verified {idx}/{len(to_dl)} file(s)...")
+        except Exception as e:
+            # Do NOT discard staging so next retry can resume already-verified files!
+            return (
+                False,
+                f"Synchronization interrupted ({e}). Local server files were NOT modified and '{owner_id}' still holds ownership. Retry 'mcserver on' to resume.",
+                own,
+            )
+
+        # Create local safety backup on THIS machine before overwriting existing local world (if present)
+        local_world = Path(cfg["server_dir"]).expanduser() / "world"
+        if local_world.is_dir() and to_dl:
+            progress(82, "Creating local pre-sync safety backup...")
+            try:
+                backup_manager.create_verified_tar_backup(
+                    cfg["server_dir"],
+                    cfg["backups_dir"],
+                    keep=int(cfg.get("backup_retention", 10)),
+                )
+            except Exception as e:
+                return False, f"Local pre-sync safety backup failed (aborted before touching local files): {e}", own
+
+        # Step 7: Atomically apply & verify destination integrity
+        progress(86, "Applying staged files and verifying destination hashes...")
+        ok_apply, apply_msg = apply_staged_sync(cfg["server_dir"], transfer_id, manifest, plan)
+        if not ok_apply:
+            return False, apply_msg, own
+
+        # Step 8: Atomically commit exclusive ownership transfer E -> E + 1
+        progress(94, "Transferring exclusive host ownership...")
+        commit_code, commit_resp = _signed_post(
+            cfg,
+            endpoint,
+            "/v1/cluster/handover/commit",
+            {
+                "new_owner_id": my_id,
+                "new_owner_name": cfg["node_name"],
+                "transfer_id": transfer_id,
+                "expected_epoch": p_epoch,
+                "manifest_sha256": manifest["manifest_sha256"],
+            },
+            timeout=30.0,
+        )
+        if commit_code != 200 or not commit_resp.get("ok"):
+            return (
+                False,
+                f"Ownership commit failed on '{owner_id}' ({commit_resp.get('msg')}). "
+                "Local files are synchronized; retry 'mcserver on' to complete ownership commit.",
+                own,
+            )
+
+        new_own = dict(commit_resp["ownership"])
+        save_ownership(new_own)
+
+        from utils.cloud_sync import cloud_configured, commit_cloud_p2p_transfer
+        if cloud_configured(cfg):
+            ok_c, msg_c, c_state = commit_cloud_p2p_transfer(
+                cfg,
+                new_owner_id=my_id,
+                new_owner_name=cfg["node_name"],
+                expected_epoch=None,
+                manifest_sha256=manifest["manifest_sha256"],
+            )
+            if ok_c and c_state:
+                new_own["epoch"] = int(c_state.get("epoch") or new_own["epoch"])
+                new_own["last_manifest_sha256"] = manifest["manifest_sha256"]
+                save_ownership(new_own)
+            elif not ok_c:
+                return False, f"Local handover succeeded, but Cloudflare DO sync update failed: {msg_c}", new_own
+
+        progress(100, f"Handover complete: {apply_msg}")
+        return True, apply_msg, new_own
+
+
+def recover_ownership(
+    cfg: dict[str, Any],
+    *,
+    confirm_peer_offline: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Explicit break-glass ownership recovery when the previous owner suffered hardware loss."""
+    with cluster_mutex(timeout_seconds=10.0):
+        own = load_ownership(cfg)
+        my_id = cfg["node_id"]
+        owner_id = str(own.get("owner_id") or "")
+
+        if owner_id == my_id:
+            if own.get("transfer_state") != "idle":
+                own["transfer_state"] = "idle"
+                own["pending_new_owner"] = ""
+                own["transfer_id"] = ""
+                append_history(own, "recover_local_transfer_reset", "cleared stuck transfer_state")
+                save_ownership(own)
+            return True, "Local ownership state cleaned.", own
+
+        # Always check if the peer is actually reachable first!
+        ok_p, _, pdata = query_peer_status(cfg, owner_id, timeout=3.0)
+        if ok_p:
+            p_run = pdata.get("runtime") or {}
+            if p_run.get("running"):
+                return (
+                    False,
+                    f"REFUSED: Peer '{owner_id}' is ONLINE and running Minecraft! Use normal handover ('mcserver on') instead.",
+                    own,
+                )
+            return (
+                False,
+                f"REFUSED: Peer '{owner_id}' is ONLINE. Use normal handover ('mcserver on') so world data is safely synced.",
+                own,
+            )
+
+        if not confirm_peer_offline:
+            return (
+                False,
+                f"Peer '{owner_id}' is unreachable. To prevent split-brain, break-glass recovery requires '--confirm-peer-offline' after physically verifying '{owner_id}' is powered off.",
+                own,
+            )
+
+        new_epoch = int(own.get("epoch") or 1) + 1
+        own["epoch"] = new_epoch
+        own["owner_id"] = my_id
+        own["owner_name"] = cfg["node_name"]
+        own["mc_state"] = "stopped"
+        own["mc_pid"] = None
+        own["transfer_state"] = "idle"
+        own["transfer_id"] = ""
+        own["pending_new_owner"] = ""
+        append_history(own, "break_glass_recovery", f"claimed from unreachable {owner_id} at epoch {new_epoch}")
+        save_ownership(own)
+        from utils.cloud_sync import cloud_configured, recover_cloud_lock
+        if cloud_configured(cfg):
+            recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
+        return (
+            True,
+            f"Recovered ownership to '{my_id}' at epoch {new_epoch}. Note: any unsynced progress on '{owner_id}' since last handover is NOT present locally.",
+            own,
+        )

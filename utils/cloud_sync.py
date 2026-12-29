@@ -1,0 +1,841 @@
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import datetime
+import email.utils
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse, urlunparse
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+from utils.cluster_state import merge_remote_peers, sign_cluster_headers
+from utils.sync_manifest import (
+    apply_staged_sync,
+    build_manifest,
+    compute_sync_plan,
+    sha256_file,
+    stage_has_verified_file,
+    staging_dir_for,
+    validate_rel_posix,
+    verify_manifest_digest,
+    write_staged_file_from_stream,
+)
+
+AZURE_API_VERSION = "2023-11-03"
+BLOCK_THRESHOLD_BYTES = 16 * 1024 * 1024
+BLOCK_CHUNK_BYTES = 8 * 1024 * 1024
+_THREAD_LOCAL = threading.local()
+
+
+def _http_session():
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None and requests is not None:
+        from requests.adapters import HTTPAdapter
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
+def cloud_configured(cfg: dict[str, Any]) -> bool:
+    return bool(
+        str(cfg.get("cloud_coordinator_url") or "").strip()
+        and str(cfg.get("cloud_blob_sas_url") or "").strip()
+        and str(cfg.get("cluster_secret") or "").strip()
+    )
+
+
+def _blob_url(sas_container_url: str, blob_name: str, extra_query: str = "") -> str:
+    parsed = urlparse(str(sas_container_url).strip())
+    base_path = parsed.path.rstrip("/") + "/" + blob_name.lstrip("/")
+    q = parsed.query
+    if extra_query:
+        q = f"{q}&{extra_query}" if q else extra_query
+    return urlunparse((parsed.scheme, parsed.netloc, base_path, "", q, ""))
+
+
+def _do_request(
+    cfg: dict[str, Any],
+    method: str,
+    action: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+) -> tuple[bool, int, dict[str, Any]]:
+    if requests is None:
+        return False, 0, {"ok": False, "msg": "requests package missing"}
+    coord = str(cfg.get("cloud_coordinator_url") or "").strip().rstrip("/")
+    secret = str(cfg.get("cluster_secret") or "")
+    cid = str(cfg.get("cluster_id") or "my-smp")
+    if not coord or not secret:
+        return False, 0, {"ok": False, "msg": "Cloud coordinator URL or secret missing"}
+
+    path = f"/v1/cluster/{cid}/{action}"
+    body = b"" if method.upper() == "GET" else json.dumps(payload or {}, separators=(",", ":")).encode("utf-8")
+    headers = sign_cluster_headers(secret, method.upper(), path, body, sender_id=cfg.get("node_id", ""))
+    if method.upper() != "GET":
+        headers["Content-Type"] = "application/json"
+
+    try:
+        r = requests.request(method.upper(), f"{coord}{path}", data=(body if body else None), headers=headers, timeout=timeout)
+        try:
+            data = r.json()
+        except Exception:
+            data = {"ok": False, "msg": r.text[:300]}
+        return (200 <= r.status_code < 300 and bool(data.get("ok"))), r.status_code, data
+    except Exception as e:
+        return False, 0, {"ok": False, "msg": f"Cloud coordinator unreachable: {e}"}
+
+
+def _local_node_meta(cfg: dict[str, Any]) -> dict[str, Any]:
+    port = int(cfg.get("agent_port") or 7842)
+    eps: list[str] = []
+    try:
+        from utils.providers_win import collect_tailscale_info, get_lan_ipv4
+        ts = collect_tailscale_info()
+        if ts.get("ipv4"):
+            eps.append(f"{ts['ipv4']}:{port}")
+        lan = get_lan_ipv4()
+        if lan and lan != "127.0.0.1":
+            ep = f"{lan}:{port}"
+            if ep not in eps:
+                eps.append(ep)
+    except Exception:
+        pass
+    return {
+        "endpoints": eps,
+        "port": port,
+        "os": str(cfg.get("os") or ""),
+    }
+
+
+def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> None:
+    if isinstance(state, dict) and isinstance(state.get("peers"), dict):
+        merge_remote_peers(cfg, state["peers"], persist=True)
+
+
+def fetch_cloud_state(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    ok, code, data = _do_request(cfg, "GET", "state", timeout=8.0)
+    if not ok:
+        return False, str(data.get("msg") or f"HTTP {code}"), {}
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return True, "OK", st
+
+
+def acquire_cloud_lock(
+    cfg: dict[str, Any],
+    *,
+    expected_epoch: int | None = None,
+    active_providers: list[str] | None = None,
+    joining_addresses: dict[str, str] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    meta = _local_node_meta(cfg)
+    payload: dict[str, Any] = {
+        "requester_id": cfg["node_id"],
+        "requester_name": cfg["node_name"],
+        "active_providers": active_providers or [],
+        "joining_addresses": joining_addresses or {},
+        "endpoints": meta["endpoints"],
+        "port": meta["port"],
+        "os": meta["os"],
+    }
+    if expected_epoch is not None:
+        payload["expected_epoch"] = int(expected_epoch)
+    ok, code, data = _do_request(cfg, "POST", "acquire", payload=payload, timeout=10.0)
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    if not ok:
+        return False, str(data.get("msg") or f"Acquire failed (HTTP {code})"), st
+    return True, "Acquired cloud lock", st
+
+
+def mark_cloud_stopped(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "mark-stopped",
+        payload={"node_id": cfg["node_id"]},
+        timeout=8.0,
+    )
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def mark_cloud_synced(
+    cfg: dict[str, Any],
+    *,
+    manifest_sha256: str,
+    backup_file: str = "",
+) -> tuple[bool, str, dict[str, Any]]:
+    meta = _local_node_meta(cfg)
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "mark-synced",
+        payload={
+            "node_id": cfg["node_id"],
+            "node_name": cfg["node_name"],
+            "manifest_sha256": manifest_sha256,
+            "backup_file": backup_file,
+            "endpoints": meta["endpoints"],
+            "port": meta["port"],
+            "os": meta["os"],
+        },
+        timeout=10.0,
+    )
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def commit_cloud_p2p_transfer(
+    cfg: dict[str, Any],
+    *,
+    new_owner_id: str,
+    new_owner_name: str,
+    expected_epoch: int | None,
+    manifest_sha256: str = "",
+) -> tuple[bool, str, dict[str, Any]]:
+    meta = _local_node_meta(cfg)
+    payload: dict[str, Any] = {
+        "new_owner_id": new_owner_id,
+        "new_owner_name": new_owner_name,
+        "manifest_sha256": manifest_sha256,
+        "endpoints": meta["endpoints"],
+        "port": meta["port"],
+        "os": meta["os"],
+    }
+    if expected_epoch is not None:
+        payload["expected_epoch"] = int(expected_epoch)
+    ok, code, data = _do_request(cfg, "POST", "commit-transfer", payload=payload, timeout=10.0)
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def register_cloud_peer(
+    cfg: dict[str, Any],
+    *,
+    node_id: str = "",
+    node_name: str = "",
+    endpoints: list[str] | None = None,
+    port: int | None = None,
+    os_name: str = "",
+) -> tuple[bool, str, dict[str, Any]]:
+    meta = _local_node_meta(cfg)
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "register-peer",
+        payload={
+            "node_id": node_id or cfg["node_id"],
+            "node_name": node_name or cfg["node_name"],
+            "endpoints": meta["endpoints"] if endpoints is None else list(endpoints),
+            "port": int(port or meta["port"]),
+            "os": os_name or meta["os"],
+        },
+        timeout=8.0,
+    )
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def remove_cloud_peer(cfg: dict[str, Any], node_id: str) -> tuple[bool, str, dict[str, Any]]:
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "remove-peer",
+        payload={"node_id": str(node_id).strip()},
+        timeout=8.0,
+    )
+    st = dict(data.get("state") or {})
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def recover_cloud_lock(cfg: dict[str, Any], *, manifest_sha256: str = "") -> tuple[bool, str, dict[str, Any]]:
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "recover",
+        payload={
+            "requester_id": cfg["node_id"],
+            "requester_name": cfg["node_name"],
+            "confirm_peer_offline": True,
+            "manifest_sha256": manifest_sha256,
+        },
+        timeout=10.0,
+    )
+    return ok, str(data.get("msg") or f"HTTP {code}"), dict(data.get("state") or {})
+
+
+def _blob_exists_with_size(sas_url: str, blob_name: str, expected_size: int | None = None) -> bool:
+    sess = _http_session()
+    if sess is None:
+        return False
+    url = _blob_url(sas_url, blob_name)
+    r = sess.head(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=15.0)
+    if r.status_code == 200:
+        if expected_size is None:
+            return True
+        cl = r.headers.get("Content-Length")
+        if cl is not None and int(cl) == int(expected_size):
+            return True
+    return False
+
+
+def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+    sess = _http_session()
+    if sess is None:
+        raise RuntimeError("requests missing")
+    url = _blob_url(sas_url, blob_name)
+    r = sess.put(
+        url,
+        data=data,
+        headers={
+            "x-ms-version": AZURE_API_VERSION,
+            "x-ms-blob-type": "BlockBlob",
+            "Content-Type": content_type,
+        },
+        timeout=120.0,
+    )
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"Blob upload failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+
+
+def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int) -> None:
+    sess = _http_session()
+    if sess is None:
+        raise RuntimeError("requests missing")
+    if expected_size <= BLOCK_THRESHOLD_BYTES:
+        with open(fp, "rb") as fh:
+            data = fh.read()
+        _upload_blob_bytes(sas_url, blob_name, data)
+        return
+
+    # Chunked Put Block + Put Block List for large files (region/jar files)
+    block_ids: list[str] = []
+    idx = 0
+    with open(fp, "rb") as fh:
+        while True:
+            chunk = fh.read(BLOCK_CHUNK_BYTES)
+            if not chunk:
+                break
+            raw_id = f"{idx:08d}".encode("ascii")
+            b64_id = base64.b64encode(raw_id).decode("ascii")
+            block_ids.append(b64_id)
+            b_url = _blob_url(sas_url, blob_name, f"comp=block&blockid={requests.utils.quote(b64_id, safe='')}")
+            for attempt in range(3):
+                r = sess.put(
+                    b_url,
+                    data=chunk,
+                    headers={"x-ms-version": AZURE_API_VERSION},
+                    timeout=180.0,
+                )
+                if r.status_code in (200, 201):
+                    break
+                if attempt == 2:
+                    raise RuntimeError(f"Put Block failed for {blob_name} chunk {idx} (HTTP {r.status_code})")
+                time.sleep(1.0)
+            idx += 1
+
+    xml_parts = ["<?xml version='1.0' encoding='utf-8'?><BlockList>"]
+    for bid in block_ids:
+        xml_parts.append(f"<Latest>{bid}</Latest>")
+    xml_parts.append("</BlockList>")
+    list_url = _blob_url(sas_url, blob_name, "comp=blocklist")
+    r_fin = sess.put(
+        list_url,
+        data="".join(xml_parts).encode("utf-8"),
+        headers={"x-ms-version": AZURE_API_VERSION, "Content-Type": "application/xml"},
+        timeout=60.0,
+    )
+    if r_fin.status_code not in (200, 201):
+        raise RuntimeError(f"Put Block List failed for {blob_name} (HTTP {r_fin.status_code}): {r_fin.text[:200]}")
+
+
+def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, dict[str, Any]]:
+    """List container blobs under prefix with size and last_modified timestamp."""
+    if requests is None:
+        return {}
+    import xml.etree.ElementTree as ET
+    existing: dict[str, dict[str, Any]] = {}
+    marker = ""
+    while True:
+        q = f"restype=container&comp=list&prefix={requests.utils.quote(prefix, safe='')}"
+        if marker:
+            q += f"&marker={requests.utils.quote(marker, safe='')}"
+        parsed = urlparse(str(sas_url).strip())
+        url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", f"{parsed.query}&{q}" if parsed.query else q, ""))
+        r = requests.get(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=20.0)
+        if r.status_code != 200:
+            raise RuntimeError(f"Azure Blob list ({prefix}) failed (HTTP {r.status_code}): {r.text[:200]}")
+        root = ET.fromstring(r.content)
+        for blob in root.findall("./Blobs/Blob"):
+            name_el = blob.find("Name")
+            len_el = blob.find("./Properties/Content-Length")
+            lm_el = blob.find("./Properties/Last-Modified")
+            if name_el is not None and name_el.text:
+                bname = name_el.text.strip()
+                blen = int(len_el.text.strip()) if (len_el is not None and len_el.text) else -1
+                lm_str = lm_el.text.strip() if (lm_el is not None and lm_el.text) else ""
+                lm_ts = 0.0
+                if lm_str:
+                    try:
+                        lm_ts = email.utils.parsedate_to_datetime(lm_str).timestamp()
+                    except Exception:
+                        lm_ts = 0.0
+                existing[bname] = {"size": blen, "last_modified": lm_str, "last_modified_ts": lm_ts}
+        nm_el = root.find("NextMarker")
+        marker = nm_el.text.strip() if (nm_el is not None and nm_el.text) else ""
+        if not marker:
+            break
+    return existing
+
+
+def _list_existing_object_blobs(sas_url: str) -> dict[str, int]:
+    """List existing objects/<sha256> blobs and sizes in one/few fast paginated calls."""
+    try:
+        raw = _list_container_blobs(sas_url, prefix="objects/")
+        return {k: int(v.get("size", -1)) for k, v in raw.items()}
+    except Exception:
+        return {}
+
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _mint_temp_delete_sas(sas_url: str, ttl_minutes: int = 20) -> str:
+    """Use logged-in Azure CLI (`az`) on owner's host to mint a short-lived delete SAS in memory."""
+    az_bin = shutil.which("az")
+    if not az_bin:
+        return ""
+    parsed = urlparse(str(sas_url).strip())
+    host_parts = (parsed.hostname or "").split(".")
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if len(host_parts) < 2 or not path_parts:
+        return ""
+    account_name = host_parts[0]
+    container_name = path_parts[0]
+
+    r_key = subprocess.run(
+        [az_bin, "storage", "account", "keys", "list", "--account-name", account_name, "--query", "[0].value", "-o", "tsv"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    account_key = r_key.stdout.strip()
+    if r_key.returncode != 0 or not account_key:
+        return ""
+
+    expiry = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=ttl_minutes)).strftime("%Y-%m-%dT%H:%MZ")
+    r_sas = subprocess.run(
+        [
+            az_bin,
+            "storage",
+            "container",
+            "generate-sas",
+            "--account-name",
+            account_name,
+            "--account-key",
+            account_key,
+            "--name",
+            container_name,
+            "--permissions",
+            "dl",
+            "--expiry",
+            expiry,
+            "-o",
+            "tsv",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    sas_q = r_sas.stdout.strip().lstrip("?")
+    if r_sas.returncode != 0 or not sas_q:
+        return ""
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", sas_q, ""))
+
+
+def _delete_blob(sas_url: str, blob_name: str) -> None:
+    sess = _http_session()
+    if sess is None:
+        raise RuntimeError("requests missing")
+    url = _blob_url(sas_url, blob_name)
+    r = sess.delete(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+    if r.status_code not in (200, 202, 404):
+        raise RuntimeError(f"Blob delete failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+
+
+def cleanup_cloud_storage(
+    cfg: dict[str, Any],
+    *,
+    keep_manifests: int = 5,
+    dry_run: bool = False,
+    admin_sas_url: str = "",
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Safely prune stale manifests and unreferenced object blobs, keeping the active + N newest manifests."""
+    if not cloud_configured(cfg):
+        return False, "Cloud coordinator / storage not configured", {}
+    if requests is None:
+        return False, "requests missing", {}
+
+    def progress(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    keep_n = max(1, int(keep_manifests))
+    progress(5, "Checking Cloudflare Durable Object cluster lock...")
+    ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+    if not ok_cs:
+        return False, f"Cloud coordinator unreachable (fail-closed): {msg_cs}", {}
+    if str(cstate.get("mc_state") or "") != "stopped":
+        return False, f"Refused cleanup: Minecraft is currently '{cstate.get('mc_state')}' on {cstate.get('owner_id')}.", {}
+    if str(cstate.get("sync_state") or "") != "synced":
+        return False, f"Refused cleanup: Cloud sync_state is '{cstate.get('sync_state')}' (expected 'synced').", {}
+    active_sha = str(cstate.get("manifest_sha256") or "").lower().strip()
+    if not _HEX64_RE.match(active_sha):
+        return False, "Refused cleanup: Active cloud manifest SHA-256 is missing/invalid.", {}
+
+    read_sas = str(cfg["cloud_blob_sas_url"]).strip()
+    progress(15, "Listing cloud manifests...")
+    manifest_blobs = _list_container_blobs(read_sas, prefix="manifests/")
+
+    parsed_manifests: list[tuple[float, str, str]] = []
+    for bname, meta in manifest_blobs.items():
+        if not (bname.startswith("manifests/") and bname.endswith(".json")):
+            continue
+        sha = bname[len("manifests/") : -len(".json")].lower()
+        if not _HEX64_RE.match(sha):
+            continue
+        parsed_manifests.append((float(meta.get("last_modified_ts") or 0.0), sha, bname))
+
+    active_blob = f"manifests/{active_sha}.json"
+    if active_blob not in manifest_blobs:
+        return False, f"Fail-closed: active manifest {active_blob} missing from Azure Blob.", {}
+
+    # Sort newest first; always preserve active_blob plus newest keep_n overall
+    parsed_manifests.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_blobs: set[str] = {active_blob}
+    for _, _, bname in parsed_manifests:
+        if len(kept_blobs) >= keep_n:
+            break
+        kept_blobs.add(bname)
+
+    stale_manifests = [bname for _, _, bname in parsed_manifests if bname not in kept_blobs]
+
+    progress(30, f"Verifying {len(kept_blobs)} kept manifest(s) before pruning...")
+    referenced_shas: set[str] = set()
+    sess = _http_session()
+    for bname in sorted(kept_blobs):
+        expected_sha = bname[len("manifests/") : -len(".json")].lower()
+        m_url = _blob_url(read_sas, bname)
+        r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+        if r_m.status_code != 200:
+            return False, f"Fail-closed abort: failed reading kept manifest {bname} (HTTP {r_m.status_code}).", {}
+        try:
+            manifest = r_m.json()
+        except Exception as e:
+            return False, f"Fail-closed abort: invalid JSON in kept manifest {bname}: {e}", {}
+        if not verify_manifest_digest(manifest) or str(manifest.get("manifest_sha256") or "").lower() != expected_sha:
+            return False, f"Fail-closed abort: checksum mismatch in kept manifest {bname}.", {}
+        for meta in (manifest.get("files") or {}).values():
+            fsha = str(meta.get("sha256") or "").lower()
+            if _HEX64_RE.match(fsha):
+                referenced_shas.add(fsha)
+
+    if not referenced_shas:
+        return False, "Fail-closed abort: kept manifests resolved 0 referenced objects.", {}
+
+    progress(50, "Scanning Azure Blob objects for unreferenced stale data...")
+    obj_blobs = _list_container_blobs(read_sas, prefix="objects/")
+    orphaned_objects: list[tuple[str, int]] = []
+    kept_object_bytes = 0
+    freed_bytes = 0
+    for bname, meta in obj_blobs.items():
+        if not bname.startswith("objects/"):
+            continue
+        sha = bname[len("objects/") :].lower()
+        if not _HEX64_RE.match(sha):
+            continue
+        sz = max(0, int(meta.get("size") or 0))
+        if sha in referenced_shas:
+            kept_object_bytes += sz
+        else:
+            orphaned_objects.append((bname, sz))
+            freed_bytes += sz
+
+    for bname in stale_manifests:
+        freed_bytes += max(0, int((manifest_blobs.get(bname) or {}).get("size") or 0))
+
+    summary: dict[str, Any] = {
+        "dry_run": dry_run,
+        "kept_manifests": len(kept_blobs),
+        "deleted_manifests": len(stale_manifests),
+        "kept_objects": len(obj_blobs) - len(orphaned_objects),
+        "deleted_objects": len(orphaned_objects),
+        "kept_mb": round(kept_object_bytes / (1024 * 1024), 2),
+        "freed_bytes": freed_bytes,
+        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+    }
+
+    if dry_run:
+        progress(100, f"Dry-run: would delete {len(stale_manifests)} manifest(s) and {len(orphaned_objects)} object(s) ({summary['freed_mb']} MB)")
+        return True, (
+            f"Dry-run complete: would prune {len(stale_manifests)} old manifest(s) and "
+            f"{len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB), keeping {len(kept_blobs)} snapshot(s)."
+        ), summary
+
+    if not stale_manifests and not orphaned_objects:
+        progress(100, f"Cloud already clean ({len(kept_blobs)} manifest(s), {summary['kept_objects']} object(s), {summary['kept_mb']} MB).")
+        return True, f"Cloud already clean (0 orphaned objects; keeping {len(kept_blobs)} snapshot(s), {summary['kept_mb']} MB).", summary
+
+    delete_sas = str(admin_sas_url or "").strip() or _mint_temp_delete_sas(read_sas)
+    if not delete_sas:
+        return False, "Cannot delete cloud blobs: Azure CLI (`az`) storage permissions unavailable on this host. Run 'mcserver cloud-cleanup' on the storage owner's machine.", summary
+
+    # Delete stale manifests first so no client can resolve a partially deleted manifest
+    progress(65, f"Deleting {len(stale_manifests)} stale manifest(s)...")
+    for bname in stale_manifests:
+        _delete_blob(delete_sas, bname)
+
+    progress(75, f"Deleting {len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB)...")
+    if orphaned_objects:
+        done_del = 0
+        last_pct = -1
+        lock = threading.Lock()
+        total_del = len(orphaned_objects)
+
+        def _del_one(item: tuple[str, int]) -> None:
+            nonlocal done_del, last_pct
+            _delete_blob(delete_sas, item[0])
+            with lock:
+                done_del += 1
+                pct = 75 + int((done_del / total_del) * 23)
+                if pct != last_pct or done_del == total_del:
+                    last_pct = pct
+                    progress(pct, f"Deleted {done_del}/{total_del} orphaned object(s)...")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            futs = [pool.submit(_del_one, it) for it in orphaned_objects]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+    progress(100, f"Cloud cleanup complete: pruned {len(stale_manifests)} manifest(s), {len(orphaned_objects)} object(s) ({summary['freed_mb']} MB freed).")
+    return True, (
+        f"Cloud cleanup complete: pruned {len(stale_manifests)} old manifest(s) and "
+        f"{len(orphaned_objects)} orphaned object(s) ({summary['freed_mb']} MB freed; {len(kept_blobs)} snapshot(s) kept)."
+    ), summary
+
+
+def push_server_to_cloud(
+    cfg: dict[str, Any],
+    *,
+    backup_file: str = "",
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Hash local server_dir, upload missing objects/<sha256>, upload manifest, mark DO synced."""
+    if not cloud_configured(cfg):
+        return False, "Cloud coordinator / storage not configured", {}
+
+    def progress(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    sas_url = str(cfg["cloud_blob_sas_url"]).strip()
+    server_dir = Path(cfg["server_dir"]).expanduser().resolve()
+
+    progress(5, "Building SHA-256 manifest of server files...")
+    manifest = build_manifest(server_dir, progress_cb=lambda p, m: progress(5 + int(p * 0.2), m))
+    manifest_sha = manifest["manifest_sha256"]
+
+    # Deduplicate by sha256 so identical files upload only once
+    unique_blobs: dict[str, tuple[Path, int]] = {}
+    for rel_posix, meta in manifest["files"].items():
+        sha = str(meta["sha256"]).lower()
+        sz = int(meta["size"])
+        if sha not in unique_blobs:
+            unique_blobs[sha] = (server_dir / validate_rel_posix(rel_posix), sz)
+
+    progress(28, "Checking which files are already synced in cloud...")
+    existing = _list_existing_object_blobs(sas_url)
+
+    to_upload: list[tuple[str, Path, int]] = []
+    upload_bytes = 0
+    for sha, (fp, sz) in unique_blobs.items():
+        bname = f"objects/{sha}"
+        if existing.get(bname) == sz:
+            continue
+        to_upload.append((sha, fp, sz))
+        upload_bytes += sz
+
+    total_up = max(1, upload_bytes)
+    done_bytes = 0
+    done_count = 0
+    last_reported_pct = -1
+    lock = threading.Lock()
+    progress(
+        35,
+        f"Uploading {len(to_upload)} changed/new object(s) ({round(upload_bytes / (1024 * 1024), 2)} MB), "
+        f"{len(unique_blobs) - len(to_upload)} already in cloud...",
+    )
+
+    def _upload_one(item: tuple[str, Path, int]) -> None:
+        nonlocal done_bytes, done_count, last_reported_pct
+        sha, fp, sz = item
+        bname = f"objects/{sha}"
+        _upload_blob_file(sas_url, bname, fp, sz)
+        with lock:
+            done_bytes += sz
+            done_count += 1
+            pct = 35 + int((done_bytes / total_up) * 52)
+            if pct != last_reported_pct or done_count == len(to_upload):
+                last_reported_pct = pct
+                progress(
+                    pct,
+                    f"Uploaded {done_count}/{len(to_upload)} files "
+                    f"({round(done_bytes / (1024 * 1024), 1)}/{round(upload_bytes / (1024 * 1024), 1)} MB)...",
+                )
+
+    if to_upload:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            futs = [pool.submit(_upload_one, it) for it in to_upload]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+    progress(90, "Uploading verified manifest to cloud...")
+    manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+    _upload_blob_bytes(sas_url, f"manifests/{manifest_sha}.json", manifest_bytes, content_type="application/json")
+
+    progress(95, "Updating Cloudflare Durable Object lock state...")
+    ok_m, msg_m, state = mark_cloud_synced(cfg, manifest_sha256=manifest_sha, backup_file=backup_file)
+    if not ok_m:
+        return False, f"Cloud manifest uploaded, but DO mark-synced failed: {msg_m}", state
+
+    progress(100, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} skipped)")
+    return True, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} cached)", state
+
+
+def pull_server_from_cloud(
+    cfg: dict[str, Any],
+    *,
+    manifest_sha256: str,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> tuple[bool, str]:
+    """Download manifest & changed/missing objects from Azure Blob, verify SHA-256, apply atomically."""
+    if not cloud_configured(cfg):
+        return False, "Cloud storage not configured"
+    if requests is None:
+        return False, "requests missing"
+
+    def progress(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    sas_url = str(cfg["cloud_blob_sas_url"]).strip()
+    server_dir = Path(cfg["server_dir"]).expanduser().resolve()
+    server_dir.mkdir(parents=True, exist_ok=True)
+
+    progress(10, "Downloading cloud manifest...")
+    m_url = _blob_url(sas_url, f"manifests/{manifest_sha256}.json")
+    r_m = requests.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+    if r_m.status_code != 200:
+        return False, f"Could not download cloud manifest {manifest_sha256} (HTTP {r_m.status_code})"
+    manifest = r_m.json()
+    if not verify_manifest_digest(manifest) or manifest.get("manifest_sha256") != manifest_sha256:
+        return False, "Cloud manifest checksum mismatch!"
+
+    progress(20, "Computing incremental local delta...")
+    plan = compute_sync_plan(manifest, server_dir)
+    to_dl = plan["to_download"]
+    if not to_dl and not plan["to_delete"]:
+        progress(100, "Local server already matches cloud manifest.")
+        return True, "Local server already up-to-date with cloud."
+
+    transfer_id = f"cloud-{manifest_sha256[:12]}"
+    stage_root = staging_dir_for(server_dir, transfer_id)
+    stage_root.mkdir(parents=True, exist_ok=True)
+
+    total_bytes = max(1, int(plan["download_bytes"]))
+    done_bytes = 0
+    done_count = 0
+    last_reported_pct = -1
+    lock = threading.Lock()
+    progress(
+        25,
+        f"Downloading {len(to_dl)} file(s) from cloud ({round(plan['download_bytes'] / (1024 * 1024), 2)} MB), "
+        f"{len(plan['unchanged'])} unchanged...",
+    )
+
+    def _dl_one(item: dict[str, Any]) -> None:
+        nonlocal done_bytes, done_count, last_reported_pct
+        rel_posix = item["path"]
+        sz = int(item["size"])
+        sha = str(item["sha256"]).lower()
+        sess = _http_session()
+        if not stage_has_verified_file(stage_root, rel_posix, sz, sha):
+            b_url = _blob_url(sas_url, f"objects/{sha}")
+            with sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0) as r:
+                if r.status_code != 200:
+                    raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code})")
+                write_staged_file_from_stream(
+                    stage_root,
+                    rel_posix,
+                    sz,
+                    sha,
+                    r.iter_content(chunk_size=1024 * 256),
+                )
+        with lock:
+            done_bytes += sz
+            done_count += 1
+            pct = 25 + int((done_bytes / total_bytes) * 60)
+            if pct != last_reported_pct or done_count == len(to_dl):
+                last_reported_pct = pct
+                progress(
+                    pct,
+                    f"Downloaded {done_count}/{len(to_dl)} files "
+                    f"({round(done_bytes / (1024 * 1024), 1)}/{round(plan['download_bytes'] / (1024 * 1024), 1)} MB)...",
+                )
+
+    if to_dl:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            futs = [pool.submit(_dl_one, it) for it in to_dl]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+    local_world = server_dir / "world"
+    if local_world.is_dir() and to_dl:
+        progress(88, "Creating local safety backup before applying cloud sync...")
+        from utils import backup_manager
+        backup_manager.create_verified_tar_backup(
+            server_dir,
+            cfg["backups_dir"],
+            keep=int(cfg.get("backup_retention", 10)),
+        )
+
+    progress(92, "Verifying destination hashes and applying update...")
+    ok_apply, apply_msg = apply_staged_sync(server_dir, transfer_id, manifest, plan)
+    if not ok_apply:
+        return False, apply_msg
+    progress(100, apply_msg)
+    return True, apply_msg

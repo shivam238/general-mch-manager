@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import os
+import platform
+import socket
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+
+def is_port_listening_tcp(port: int, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def is_port_listening_udp(port: int) -> bool:
+    system = platform.system()
+    if system == "Linux":
+        try:
+            r = subprocess.run(["ss", "-lun"], capture_output=True, text=True, timeout=3, check=False)
+            for line in r.stdout.splitlines():
+                if f":{port} " in line or line.rstrip().endswith(f":{port}"):
+                    return True
+            return False
+        except Exception:
+            return False
+    if system == "Windows":
+        try:
+            r = subprocess.run(["netstat", "-ano", "-p", "udp"], capture_output=True, text=True, timeout=4, check=False)
+            needle = f":{port} "
+            for line in r.stdout.splitlines():
+                if needle in line or f":{port}\t" in line:
+                    return True
+            return False
+        except Exception:
+            return False
+    return False
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    system = platform.system()
+    if system == "Windows":
+        try:
+            import psutil
+            if psutil.pid_exists(pid):
+                p = psutil.Process(pid)
+                return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+            return False
+        except ImportError:
+            pass
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            return f'"{pid}"' in r.stdout
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def tmux_session_exists(session_name: str = "mc-cardboard") -> bool:
+    if platform.system() == "Windows":
+        return False
+    try:
+        r = subprocess.run(
+            ["tmux", "has-session", "-t", f"={session_name}"],
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-server-launch.jar") -> list[int]:
+    """Detect any live Java processes associated with server_dir or server_jar."""
+    server_str = str(Path(server_dir).expanduser().resolve()).lower()
+    jar_low = str(server_jar or "").lower()
+    pids: list[int] = []
+
+    try:
+        import psutil
+        for proc in psutil.process_iter(["pid", "name", "cmdline", "cwd"]):
+            try:
+                name = str(proc.info.get("name") or "").lower()
+                if "java" not in name:
+                    continue
+                cwd = str(proc.info.get("cwd") or "").lower()
+                cmd = " ".join(proc.info.get("cmdline") or []).lower()
+                if server_str and (cwd == server_str or server_str in cmd):
+                    pids.append(int(proc.info["pid"]))
+                elif jar_low and jar_low in cmd:
+                    pids.append(int(proc.info["pid"]))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return sorted(set(pids))
+    except ImportError:
+        pass
+
+    system = platform.system()
+    if system == "Linux":
+        proc_dir = Path("/proc")
+        if proc_dir.is_dir():
+            for entry in proc_dir.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                try:
+                    comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip().lower()
+                    if "java" not in comm:
+                        continue
+                    cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+                    cwd = ""
+                    try:
+                        cwd = os.readlink(entry / "cwd").lower()
+                    except OSError:
+                        pass
+                    if (server_str and (cwd == server_str or server_str in cmdline)) or (jar_low and jar_low in cmdline):
+                        pids.append(pid)
+                except OSError:
+                    continue
+    elif system == "Windows":
+        try:
+            # Fast pre-check (~50ms): if no java.exe/javaw.exe is running at all, skip slow PowerShell spawn.
+            tl = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq java.exe", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            tlw = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq javaw.exe", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if "java.exe" not in tl.stdout.lower() and "javaw.exe" not in tlw.stdout.lower():
+                return []
+
+            ps = (
+                "Get-CimInstance Win32_Process -Filter \"Name LIKE 'java%'\" | "
+                "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+            )
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+            import json
+            raw = r.stdout.strip()
+            if raw:
+                rows = json.loads(raw)
+                if isinstance(rows, dict):
+                    rows = [rows]
+                for row in rows:
+                    cmd = str(row.get("CommandLine") or "").lower()
+                    if (server_str and server_str in cmd) or (jar_low and jar_low in cmd):
+                        pids.append(int(row["ProcessId"]))
+        except Exception:
+            pass
+    return sorted(set(pids))
+
+
+def read_runner_pid(server_dir: str | Path) -> int | None:
+    p = Path(server_dir).expanduser() / ".mc-runner.pid"
+    if not p.is_file():
+        return None
+    try:
+        val = int(p.read_text(encoding="utf-8", errors="replace").strip())
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
+def inspect_minecraft_runtime(
+    server_dir: str | Path,
+    *,
+    server_jar: str = "fabric-server-launch.jar",
+    tmux_session: str = "mc-cardboard",
+    mc_port: int = 25565,
+    vc_port: int = 24454,
+) -> dict[str, Any]:
+    pids = find_minecraft_java_pids(server_dir, server_jar=server_jar)
+    tmux_up = tmux_session_exists(tmux_session) if platform.system() != "Windows" else False
+    tcp_up = is_port_listening_tcp(mc_port)
+    udp_up = is_port_listening_udp(vc_port)
+    runner_pid = read_runner_pid(server_dir)
+    runner_alive = pid_alive(runner_pid)
+    session_lock = (Path(server_dir).expanduser() / "world" / "session.lock").exists()
+    running = bool(pids or tmux_up or tcp_up or runner_alive)
+    return {
+        "running": running,
+        "java_pids": pids,
+        "tmux_session": tmux_up,
+        "tcp_port_open": tcp_up,
+        "udp_voicechat_open": udp_up,
+        "runner_pid": runner_pid,
+        "runner_alive": runner_alive,
+        "session_lock_present": session_lock,
+    }
+
+
+def wait_for_minecraft_stopped(
+    server_dir: str | Path,
+    *,
+    server_jar: str = "fabric-server-launch.jar",
+    tmux_session: str = "mc-cardboard",
+    mc_port: int = 25565,
+    timeout_seconds: float = 180.0,
+    poll_interval: float = 0.5,
+) -> tuple[bool, dict[str, Any]]:
+    """Block until Java process(es), tmux session, and TCP port have ALL completely exited."""
+    deadline = time.monotonic() + max(5.0, float(timeout_seconds))
+    last_state: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last_state = inspect_minecraft_runtime(
+            server_dir,
+            server_jar=server_jar,
+            tmux_session=tmux_session,
+            mc_port=mc_port,
+        )
+        if not last_state["java_pids"] and not last_state["tmux_session"] and not last_state["tcp_port_open"]:
+            return True, last_state
+        time.sleep(poll_interval)
+    last_state = inspect_minecraft_runtime(
+        server_dir,
+        server_jar=server_jar,
+        tmux_session=tmux_session,
+        mc_port=mc_port,
+    )
+    ok = not last_state["java_pids"] and not last_state["tmux_session"] and not last_state["tcp_port_open"]
+    return ok, last_state

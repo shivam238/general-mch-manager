@@ -1,0 +1,474 @@
+"""Interactive & scriptable cross-platform Setup Wizard for General MC Host Manager."""
+from __future__ import annotations
+
+import base64
+import getpass
+import json
+import os
+import platform
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from utils.cloud_sync import cloud_configured, push_server_to_cloud, register_cloud_peer
+from utils.cluster_state import (
+    DEFAULT_BACKUPS_SUBDIR,
+    DEFAULT_SERVER_SUBDIR,
+    generate_cluster_secret,
+    load_cluster_config,
+    load_ownership,
+    merge_remote_peers,
+    save_cluster_config,
+    save_ownership,
+)
+from utils.providers_win import collect_tailscale_info, get_lan_ipv4
+
+
+_PREFERRED_JAR_ORDER = (
+    "fabric-server-launch.jar",
+    "paper",
+    "purpur",
+    "folia",
+    "neoforge",
+    "forge",
+    "spigot",
+    "server.jar",
+)
+
+
+def slugify_id(raw: str, fallback: str = "my-smp") -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", (raw or "").strip().lower()).strip("-_")
+    return s or fallback
+
+
+def _detect_java_version() -> str:
+    try:
+        r = subprocess.run(["java", "-version"], capture_output=True, text=True, timeout=5, check=False)
+        out = (r.stderr or "") + "\n" + (r.stdout or "")
+        m = re.search(r'version\s+"([^"]+)"', out)
+        return m.group(1) if m else ("Installed" if r.returncode == 0 else "Not found")
+    except Exception:
+        return "Not found"
+
+
+def _prompt(label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    val = input(f"{label}{suffix}: ").strip()
+    return val if val else default
+
+
+def _prompt_yes_no(label: str, default_yes: bool = False) -> bool:
+    hint = "Y/n" if default_yes else "y/N"
+    raw = input(f"{label} [{hint}]: ").strip().lower()
+    if not raw:
+        return default_yes
+    return raw in ("y", "yes")
+
+
+def _discover_server_jars(server_dir: Path) -> list[Path]:
+    if not server_dir.is_dir():
+        return []
+    jars = [p for p in server_dir.glob("*.jar") if p.is_file()]
+
+    def _rank(p: Path) -> tuple[int, str]:
+        low = p.name.lower()
+        for idx, pat in enumerate(_PREFERRED_JAR_ORDER):
+            if low == pat or pat in low:
+                return (idx, low)
+        return (len(_PREFERRED_JAR_ORDER), low)
+
+    return sorted(jars, key=_rank)
+
+
+def _read_server_properties_ports(server_dir: Path) -> tuple[int, int]:
+    mc_port = 25565
+    vc_port = 24454
+    sp = server_dir / "server.properties"
+    if sp.is_file():
+        try:
+            for line in sp.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("server-port="):
+                    mc_port = int(line.split("=", 1)[1].strip())
+        except Exception:
+            pass
+    vc_cfg = server_dir / "config" / "voicechat" / "voicechat-server.properties"
+    if vc_cfg.is_file():
+        try:
+            for line in vc_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("port="):
+                    vc_port = int(line.split("=", 1)[1].strip())
+        except Exception:
+            pass
+    return mc_port, vc_port
+
+
+def resolve_server_layout(raw_path: str | Path, *, cluster_slug: str = "my_mc_server") -> tuple[Path, Path, Path]:
+    """Accept either an existing server_dir (with jars/world) or an smp_root folder cleanly."""
+    p = Path(raw_path).expanduser().resolve()
+    if (p / "server.properties").is_file() or any(p.glob("*.jar")):
+        server_dir = p
+        smp_root = p.parent
+        backups_dir = smp_root / DEFAULT_BACKUPS_SUBDIR
+        return smp_root, server_dir, backups_dir
+
+    # Check common server subdirectories inside smp_root
+    for sub in ("server", "cardboard-server", "minecraft", "mc-server"):
+        cand = p / sub
+        if cand.is_dir() and ((cand / "server.properties").is_file() or any(cand.glob("*.jar")) or (cand / "world").is_dir()):
+            return p, cand, p / DEFAULT_BACKUPS_SUBDIR
+
+    # New folder layout
+    smp_root = p if p.name else (Path.home() / "Games" / "minecraft" / cluster_slug)
+    return smp_root, smp_root / DEFAULT_SERVER_SUBDIR, smp_root / DEFAULT_BACKUPS_SUBDIR
+
+
+def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram: str) -> None:
+    server_dir.mkdir(parents=True, exist_ok=True)
+    if platform.system() == "Windows":
+        bat = server_dir / "start.bat"
+        if not bat.exists():
+            bat.write_text(
+                "@echo off\r\n"
+                "cd /d \"%~dp0\"\r\n"
+                f"if \"%MIN_RAM%\"==\"\" set \"MIN_RAM={min_ram}\"\r\n"
+                f"if \"%MAX_RAM%\"==\"\" set \"MAX_RAM={max_ram}\"\r\n"
+                f"java -Xms%MIN_RAM% -Xmx%MAX_RAM% -XX:+UseG1GC -jar {jar_name} nogui\r\n",
+                encoding="ascii",
+            )
+    else:
+        sh = server_dir / "start.sh"
+        if not sh.exists():
+            sh.write_text(
+                "#!/usr/bin/env bash\n"
+                "cd \"$(dirname \"$0\")\"\n"
+                f"MIN_RAM=\"${{MIN_RAM:-{min_ram}}}\"\n"
+                f"MAX_RAM=\"${{MAX_RAM:-{max_ram}}}\"\n"
+                f"exec java -Xms\"$MIN_RAM\" -Xmx\"$MAX_RAM\" -XX:+UseG1GC -jar {jar_name} nogui\n",
+                encoding="utf-8",
+            )
+            sh.chmod(0o755)
+
+
+def decode_invite_token(raw_token: str) -> dict[str, Any]:
+    tok = str(raw_token or "").strip()
+    if tok.startswith("MCHOST-PAIR-v1:"):
+        tok = tok[len("MCHOST-PAIR-v1:") :]
+    payload = json.loads(base64.urlsafe_b64decode(tok.encode("ascii")).decode("utf-8"))
+    if not isinstance(payload, dict) or not payload.get("cluster_secret"):
+        raise ValueError("Missing cluster_secret in invite token")
+    return payload
+
+
+def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
+    port = int(cfg.get("agent_port") or 7842)
+    my_id = cfg["node_id"]
+    my_name = cfg["node_name"]
+    eps: list[str] = []
+    ts = collect_tailscale_info()
+    if ts.get("ipv4"):
+        eps.append(f"{ts['ipv4']}:{port}")
+    lan = get_lan_ipv4()
+    if lan and lan != "127.0.0.1" and f"{lan}:{port}" not in eps:
+        eps.append(f"{lan}:{port}")
+
+    all_peers = dict(cfg.get("peers") or {})
+    all_peers[my_id] = {
+        "node_id": my_id,
+        "name": my_name,
+        "endpoints": eps,
+        "port": port,
+        "os": cfg.get("os", ""),
+    }
+
+    payload = {
+        "v": 2,
+        "cluster_id": cfg["cluster_id"],
+        "cluster_secret": cfg["cluster_secret"],
+        "coordinator_url": cfg.get("coordinator_url", ""),
+        "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
+        "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
+        "default_allow_console": bool(cfg.get("invite_allow_console", False)),
+        "initial_owner_id": own.get("owner_id") or my_id,
+        "initial_owner_name": own.get("owner_name") or my_name,
+        "epoch": int(own.get("epoch") or 1),
+        "peer": {
+            "node_id": my_id,
+            "name": my_name,
+            "endpoints": eps,
+            "port": port,
+        },
+        "all_peers": all_peers,
+        "target": {},
+    }
+    b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    return f"MCHOST-PAIR-v1:{b64}"
+
+
+def _print_env_banner() -> dict[str, Any]:
+    ts = collect_tailscale_info()
+    java_ver = _detect_java_version()
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    print("\n==================================================================")
+    print("  General MC Host Manager — Interactive Multi-Host Setup Wizard")
+    print("==================================================================")
+    print(f"  OS:        {platform.system()} ({platform.machine()})")
+    print(f"  Python:    {py_ver}")
+    print(f"  Java:      {java_ver}")
+    print(f"  Tailscale: {'Connected (' + ts['ipv4'] + ')' if ts.get('connected') else ts.get('backend_state', 'Not installed')}")
+    print("==================================================================\n")
+    return ts
+
+
+def run_setup_wizard(
+    *,
+    role: str = "",
+    cluster_name: str = "",
+    node_name: str = "",
+    node_id: str = "",
+    server_path: str = "",
+    server_jar: str = "",
+    min_ram: str = "",
+    max_ram: str = "",
+    mc_port: int | None = None,
+    voicechat_port: int | None = None,
+    cloud_url: str = "",
+    cloud_sas: str = "",
+    invite_token: str = "",
+    allow_console_friends: bool | None = None,
+    non_interactive: bool = False,
+    ensure_agent_cb=None,
+) -> int:
+    cfg = load_cluster_config()
+    if not non_interactive:
+        _print_env_banner()
+
+    if not role:
+        if non_interactive:
+            role = "join" if invite_token else "host"
+        else:
+            print("Choose your setup mode:")
+            print("  [1] Create a NEW shared Minecraft server cluster (Primary Host / Admin)")
+            print("  [2] Join an EXISTING friend's cluster (Paste Invite Token)")
+            ch = _prompt("Select [1/2]", "1")
+            role = "join" if ch == "2" else "host"
+
+    default_user = getpass.getuser() or socket.gethostname()
+    os_suffix = "win11" if os.name == "nt" else "linux"
+
+    if role == "join":
+        raw_tok = invite_token
+        if not raw_tok:
+            if non_interactive:
+                print("[FAIL] --token is required for --role join", file=sys.stderr)
+                return 1
+            raw_tok = _prompt("Paste Invite Token (MCHOST-PAIR-v1:...)")
+        try:
+            payload = decode_invite_token(raw_tok)
+        except Exception as e:
+            print(f"[FAIL] Invalid invite token: {e}", file=sys.stderr)
+            return 1
+
+        cid = str(payload.get("cluster_id") or "my-smp")
+        peers_preview = sorted(set(
+            ([str((payload.get("peer") or {}).get("node_id") or "")] if (payload.get("peer") or {}).get("node_id") else [])
+            + [str(k) for k in (payload.get("all_peers") or {}).keys()]
+        ))
+        has_cloud = bool(payload.get("cloud_coordinator_url") and payload.get("cloud_blob_sas_url"))
+        if not non_interactive:
+            print("\n--- Cluster Invite Preview ---")
+            print(f"  Cluster ID:   {cid}")
+            print(f"  Current Owner:{payload.get('initial_owner_name') or payload.get('initial_owner_id')}")
+            print(f"  Known Hosts:  {', '.join(peers_preview) or '1'}")
+            print(f"  Cloud Sync:   {'Enabled (Always-On)' if has_cloud else 'P2P Direct Only (Tailscale)'}")
+            print()
+
+        target = payload.get("target") or {}
+        d_name = node_name or target.get("name") or default_user
+        d_id = node_id or target.get("node_id") or f"{slugify_id(d_name, 'friend')}-{os_suffix}"
+        if not non_interactive:
+            d_name = _prompt("Your display name", d_name)
+            d_id = slugify_id(_prompt("Your unique host ID", f"{slugify_id(d_name, 'friend')}-{os_suffix}"), d_id)
+
+        default_root = str(Path.home() / "Games" / "minecraft" / slugify_id(cid, "my_mc_server"))
+        chosen_root = server_path or (default_root if non_interactive else _prompt("Local folder to store Minecraft server & backups", default_root))
+        smp_root, server_dir, backups_dir = resolve_server_layout(chosen_root, cluster_slug=slugify_id(cid))
+        server_dir.mkdir(parents=True, exist_ok=True)
+        backups_dir.mkdir(parents=True, exist_ok=True)
+
+        chosen_min = min_ram or (cfg.get("min_ram") or "2G" if non_interactive else _prompt("Minimum RAM (-Xms)", cfg.get("min_ram") or "2G"))
+        chosen_max = max_ram or (cfg.get("max_ram") or "4G" if non_interactive else _prompt("Maximum RAM (-Xmx)", cfg.get("max_ram") or "4G"))
+
+        if allow_console_friends is not None:
+            allow_con = bool(allow_console_friends)
+        elif "default_allow_console" in payload:
+            allow_con = bool(payload["default_allow_console"])
+        else:
+            allow_con = False
+
+        cfg["enabled"] = True
+        cfg["cluster_id"] = cid
+        cfg["cluster_secret"] = payload["cluster_secret"]
+        cfg["coordinator_url"] = payload.get("coordinator_url") or ""
+        cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
+        cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+        cfg["node_id"] = d_id
+        cfg["node_name"] = d_name
+        cfg["smp_root"] = str(smp_root)
+        cfg["server_dir"] = str(server_dir)
+        cfg["backups_dir"] = str(backups_dir)
+        cfg["min_ram"] = chosen_min
+        cfg["max_ram"] = chosen_max
+        cfg["allow_console"] = allow_con
+        cfg["portable_cli"] = True
+
+        cfg["peers"] = {}
+        if (payload.get("peer") or {}).get("node_id"):
+            merge_remote_peers(cfg, {payload["peer"]["node_id"]: payload["peer"]}, persist=False)
+        if isinstance(payload.get("all_peers"), dict):
+            merge_remote_peers(cfg, payload["all_peers"], persist=False)
+        cfg["peers"].pop(d_id, None)
+        save_cluster_config(cfg)
+
+        own = load_ownership(cfg)
+        own["cluster_id"] = cid
+        own["epoch"] = int(payload.get("epoch") or 1)
+        own["owner_id"] = payload.get("initial_owner_id") or ""
+        own["owner_name"] = payload.get("initial_owner_name") or own["owner_id"]
+        own["mc_state"] = "stopped"
+        own["transfer_state"] = "idle"
+        save_ownership(own)
+
+        if ensure_agent_cb:
+            ensure_agent_cb(cfg)
+
+        if cloud_configured(cfg):
+            register_cloud_peer(cfg, node_id=d_id, node_name=d_name)
+
+        print("\n========== CLUSTER JOINED SUCCESSFULLY ==========")
+        print(f"  Cluster:     {cid}")
+        print(f"  This Host:   {d_name} ({d_id})")
+        print(f"  Server Dir:  {server_dir}")
+        print(f"  Known Peers: {', '.join(sorted((cfg.get('peers') or {}).keys())) or 'None'}")
+        print("  Next step:   Run 'mcserver status' and then 'mcserver on crossplay' (or 'mcserver on local') when ready!")
+        return 0
+
+    # Branch: Create a NEW shared server cluster (host)
+    d_cluster = cluster_name or cfg.get("cluster_id") or "my-smp"
+    if not non_interactive:
+        d_cluster = _prompt("Server / SMP Name", d_cluster)
+    cid = slugify_id(d_cluster, "my-smp")
+
+    d_name = node_name or (cfg.get("node_name") if cfg.get("node_name") else default_user)
+    if not non_interactive:
+        d_name = _prompt("Your display name", d_name)
+    d_id = node_id or f"{slugify_id(d_name, 'host')}-{os_suffix}"
+    if not non_interactive:
+        d_id = slugify_id(_prompt("Your unique host ID", d_id), d_id)
+
+    default_srv_root = str(Path.home() / "Games" / "minecraft" / slugify_id(cid, "my_mc_server"))
+    chosen_path = server_path or (default_srv_root if non_interactive else _prompt("Path to your existing Minecraft server folder (or new folder path)", default_srv_root))
+    smp_root, server_dir, backups_dir = resolve_server_layout(chosen_path, cluster_slug=slugify_id(cid))
+    server_dir.mkdir(parents=True, exist_ok=True)
+    backups_dir.mkdir(parents=True, exist_ok=True)
+
+    # Auto-discover server jar
+    jars = _discover_server_jars(server_dir)
+    chosen_jar = server_jar
+    if not chosen_jar:
+        if jars:
+            if non_interactive or len(jars) == 1:
+                chosen_jar = jars[0].name
+            else:
+                print(f"\nFound server JAR file(s) in '{server_dir}':")
+                for i, j in enumerate(jars[:10], 1):
+                    print(f"  [{i}] {j.name}")
+                pick = _prompt(f"Pick server JAR [1-{min(10, len(jars))}] or type filename", "1")
+                if pick.isdigit() and 1 <= int(pick) <= len(jars):
+                    chosen_jar = jars[int(pick) - 1].name
+                else:
+                    chosen_jar = pick
+        else:
+            chosen_jar = "server.jar" if non_interactive else _prompt("Server JAR filename (e.g. server.jar, paper.jar, fabric-server-launch.jar)", "server.jar")
+
+    det_mc, det_vc = _read_server_properties_ports(server_dir)
+    chosen_mc_port = mc_port if mc_port is not None else (det_mc if non_interactive else int(_prompt("Minecraft TCP port", str(det_mc))))
+    chosen_vc_port = voicechat_port if voicechat_port is not None else (det_vc if non_interactive else int(_prompt("Simple Voice Chat UDP port (0 if unused)", str(det_vc))))
+    chosen_min = min_ram or ("2G" if non_interactive else _prompt("Minimum RAM (-Xms)", "2G"))
+    chosen_max = max_ram or ("4G" if non_interactive else _prompt("Maximum RAM (-Xmx)", "4G"))
+    _ensure_launch_script(server_dir, chosen_jar, chosen_min, chosen_max)
+
+    if allow_console_friends is not None:
+        invite_console = bool(allow_console_friends)
+    elif non_interactive:
+        invite_console = False
+    else:
+        invite_console = _prompt_yes_no("Allow invited friends to run 'mcserver console' (admin server commands) on their PC?", default_yes=False)
+
+    # Coordination Mode
+    c_url = cloud_url.strip()
+    c_sas = cloud_sas.strip()
+    if not non_interactive and not (c_url or c_sas):
+        print("\nCoordination / Sync Mode:")
+        print("  [1] P2P Direct via Tailscale (100% Free, zero cloud accounts — current host stays online during handover)")
+        print("  [2] Always-On Cloud (Cloudflare Worker + Azure Blob — host even when friends' PCs are OFF!)")
+        m_ch = _prompt("Select [1/2]", "1")
+        if m_ch == "2":
+            print("\nDeploy 'cloudflare_worker/' with `npx wrangler deploy` & `npx wrangler secret put CLUSTER_SECRET`.")
+            c_url = _prompt("Cloudflare Worker URL (e.g. https://mc-host-coordinator.yourname.workers.dev)", "")
+            c_sas = _prompt("Azure Blob Container SAS URL (rcwl permissions)", "")
+
+    secret = cfg.get("cluster_secret") or generate_cluster_secret()
+    cfg["enabled"] = True
+    cfg["cluster_id"] = cid
+    cfg["cluster_secret"] = secret
+    cfg["cloud_coordinator_url"] = c_url.rstrip("/")
+    cfg["cloud_blob_sas_url"] = c_sas
+    cfg["node_id"] = d_id
+    cfg["node_name"] = d_name
+    cfg["smp_root"] = str(smp_root)
+    cfg["server_dir"] = str(server_dir)
+    cfg["backups_dir"] = str(backups_dir)
+    cfg["server_jar"] = chosen_jar
+    cfg["mc_port"] = chosen_mc_port
+    cfg["voicechat_port"] = chosen_vc_port
+    cfg["min_ram"] = chosen_min
+    cfg["max_ram"] = chosen_max
+    cfg["allow_console"] = True  # Primary host keeps console enabled
+    cfg["invite_allow_console"] = invite_console
+    cfg["portable_cli"] = True
+    cfg["peers"] = dict(cfg.get("peers") or {})
+    save_cluster_config(cfg)
+
+    own = load_ownership(cfg)
+    own["cluster_id"] = cid
+    own["owner_id"] = d_id
+    own["owner_name"] = d_name
+    own["mc_state"] = "stopped"
+    own["transfer_state"] = "idle"
+    save_ownership(own)
+
+    if ensure_agent_cb:
+        ensure_agent_cb(cfg)
+
+    if cloud_configured(cfg):
+        register_cloud_peer(cfg, node_id=d_id, node_name=d_name)
+        if not non_interactive and any(server_dir.glob("*.jar")) and _prompt_yes_no("Upload/seed existing server files to Cloud right now?", default_yes=False):
+            push_server_to_cloud(cfg, progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}", flush=True))
+
+    token = build_invite_token(cfg, own)
+    print("\n========== SETUP COMPLETE! ==========")
+    print(f"  Cluster ID:   {cid}")
+    print(f"  Host:         {d_name} ({d_id})")
+    print(f"  Server Dir:   {server_dir} (jar: {chosen_jar})")
+    print(f"  Backups Dir:  {backups_dir}")
+    print(f"  Mode:         {'Always-On Cloud + P2P' if cloud_configured(cfg) else 'P2P Direct via Tailscale'}")
+    if cloud_configured(cfg):
+        print("\n  [Cloudflare Secret] Ensure this secret is set on your Worker (`npx wrangler secret put CLUSTER_SECRET`):")
+        print(f"    (Stored locally in cluster_config.json -> 'cluster_secret')")
+    print("\n  Share this Invite Token (via private DM) with any friend:")
+    print(f'    mcserver pair-join "{token}"')
+    print("\n  Try now:  mcserver status   |   mcserver on crossplay   |   mcserver off")
+    return 0

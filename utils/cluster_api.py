@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+import json
+import os
+import platform
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from utils import backup_manager
+from utils.cluster_state import (
+    append_history,
+    cluster_mutex,
+    is_console_allowed,
+    load_cluster_config,
+    load_ownership,
+    save_ownership,
+    verify_cluster_headers,
+)
+from utils.handover import (
+    handle_handover_abort,
+    handle_handover_commit,
+    handle_handover_prepare,
+)
+from utils.process_guard import inspect_minecraft_runtime, wait_for_minecraft_stopped
+from utils.providers_win import WindowsProviderManager
+from utils.sync_manifest import validate_rel_posix
+
+win_providers = WindowsProviderManager()
+_local_op_lock = threading.Lock()
+
+
+def _is_loopback(client_address: Any) -> bool:
+    ip = str(client_address[0] if client_address else "")
+    return ip in ("127.0.0.1", "::1", "localhost")
+
+
+def _send_json(handler, data: dict[str, Any], code: int = 200) -> None:
+    body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _read_raw_body(handler) -> bytes:
+    length = int(handler.headers.get("Content-Length", 0) or 0)
+    if length <= 0:
+        return b""
+    return handler.rfile.read(length)
+
+
+def _verify_cluster_auth(handler, method: str, path: str, body_bytes: bytes = b"") -> tuple[bool, dict[str, Any]]:
+    cfg = load_cluster_config()
+    if not cfg.get("enabled"):
+        _send_json(handler, {"ok": False, "msg": "Cluster mode not enabled on this host"}, code=403)
+        return False, cfg
+    ok, msg = verify_cluster_headers(cfg.get("cluster_secret", ""), method, path, handler.headers, body_bytes)
+    if not ok:
+        _send_json(handler, {"ok": False, "msg": msg}, code=401)
+        return False, cfg
+    return True, cfg
+
+
+def handle_cluster_get(handler, path: str, mc_server) -> bool:
+    if path == "/v1/cluster/ping":
+        _send_json(handler, {"ok": True, "service": "mc-host-agent", "os": platform.system().lower()})
+        return True
+
+    if path == "/v1/cluster/status":
+        ok, cfg = _verify_cluster_auth(handler, "GET", path, b"")
+        if not ok:
+            return True
+        own = load_ownership(cfg)
+        rt = inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+            vc_port=int(cfg.get("voicechat_port", 24454)),
+        )
+        _send_json(handler, {
+            "ok": True,
+            "node_id": cfg["node_id"],
+            "node_name": cfg["node_name"],
+            "os": cfg["os"],
+            "ownership": own,
+            "runtime": rt,
+        })
+        return True
+
+    if path.startswith("/v1/local/"):
+        if not _is_loopback(handler.client_address):
+            _send_json(handler, {"ok": False, "msg": "Loopback access only"}, code=403)
+            return True
+        cfg = load_cluster_config()
+        if path == "/v1/local/status":
+            own = load_ownership(cfg)
+            rt = inspect_minecraft_runtime(
+                cfg["server_dir"],
+                server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                mc_port=int(cfg.get("mc_port", 25565)),
+                vc_port=int(cfg.get("voicechat_port", 24454)),
+            )
+            prov = win_providers.status_snapshot(cfg)
+            _send_json(handler, {
+                "ok": True,
+                "config": {k: v for k, v in cfg.items() if k != "cluster_secret"},
+                "ownership": own,
+                "runtime": rt,
+                "providers": prov,
+                "managed_running": mc_server.is_running(),
+                "managed_ready": mc_server.is_ready(),
+                "uptime_s": mc_server.get_uptime_seconds(),
+            })
+            return True
+
+        if path.startswith("/v1/local/console/logs"):
+            if not is_console_allowed(cfg):
+                _send_json(handler, {"ok": False, "msg": "Console access is disabled on this host."}, code=403)
+                return True
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(path).query)
+            n = min(500, max(10, int((qs.get("n") or ["120"])[0])))
+            _send_json(handler, {
+                "ok": True,
+                "running": mc_server.is_running(),
+                "ready": mc_server.is_ready(),
+                "logs": mc_server.get_logs(n),
+            })
+            return True
+
+    return False
+
+
+def handle_cluster_post(handler, path: str, mc_server) -> bool:
+    if path.startswith("/v1/cluster/"):
+        body_bytes = _read_raw_body(handler)
+        ok, cfg = _verify_cluster_auth(handler, "POST", path, body_bytes)
+        if not ok:
+            return True
+        try:
+            body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+        except Exception:
+            _send_json(handler, {"ok": False, "msg": "Invalid JSON body"}, code=400)
+            return True
+
+        if path == "/v1/cluster/handover/prepare":
+            code, resp = handle_handover_prepare(cfg, body, mc_controller=mc_server)
+            if code == 200:
+                win_providers.stop_all()
+            _send_json(handler, resp, code=code)
+            return True
+
+        if path == "/v1/cluster/handover/commit":
+            code, resp = handle_handover_commit(cfg, body)
+            _send_json(handler, resp, code=code)
+            return True
+
+        if path == "/v1/cluster/handover/abort":
+            code, resp = handle_handover_abort(cfg, body)
+            _send_json(handler, resp, code=code)
+            return True
+
+        if path == "/v1/cluster/sync/file":
+            rel_posix = str(body.get("path") or "")
+            try:
+                rel_p = validate_rel_posix(rel_posix)
+            except ValueError as e:
+                _send_json(handler, {"ok": False, "msg": str(e)}, code=400)
+                return True
+
+            rt = inspect_minecraft_runtime(
+                cfg["server_dir"],
+                server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                mc_port=int(cfg.get("mc_port", 25565)),
+            )
+            if rt["running"]:
+                _send_json(handler, {"ok": False, "msg": "Refusing file sync while Minecraft is running"}, code=409)
+                return True
+
+            root = Path(cfg["server_dir"]).expanduser().resolve()
+            fp = (root / rel_p).resolve()
+            if root not in fp.parents or not fp.is_file() or fp.is_symlink():
+                _send_json(handler, {"ok": False, "msg": f"File not found: {rel_posix}"}, code=404)
+                return True
+
+            size = fp.stat().st_size
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/octet-stream")
+            handler.send_header("Content-Length", str(size))
+            handler.end_headers()
+            with open(fp, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 256)
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+            return True
+
+        return False
+
+    if path.startswith("/v1/local/"):
+        if not _is_loopback(handler.client_address):
+            _send_json(handler, {"ok": False, "msg": "Loopback access only"}, code=403)
+            return True
+        body_bytes = _read_raw_body(handler)
+        try:
+            body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+        except Exception:
+            _send_json(handler, {"ok": False, "msg": "Invalid JSON body"}, code=400)
+            return True
+
+        cfg = load_cluster_config()
+
+        if path == "/v1/local/start":
+            with _local_op_lock, cluster_mutex(timeout_seconds=15.0):
+                own = load_ownership(cfg)
+                if cfg.get("enabled") and own.get("owner_id") != cfg["node_id"]:
+                    _send_json(handler, {"ok": False, "msg": f"Cannot start: owner is {own.get('owner_id')}"}, code=409)
+                    return True
+                rt = inspect_minecraft_runtime(
+                    cfg["server_dir"],
+                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                    mc_port=int(cfg.get("mc_port", 25565)),
+                )
+                if rt["running"] and mc_server.is_running():
+                    providers = list(body.get("providers") or [])
+                    prov_res = win_providers.apply_providers(cfg, providers)
+                    _send_json(handler, {"ok": True, "already_running": True, "providers": prov_res})
+                    return True
+                if rt["running"] and not mc_server.is_running():
+                    _send_json(handler, {"ok": False, "msg": f"Port {cfg['mc_port']} or Java already running outside agent."}, code=409)
+                    return True
+
+                server_dir = Path(cfg["server_dir"]).expanduser()
+                if not server_dir.is_dir():
+                    _send_json(handler, {"ok": False, "msg": f"Server directory missing: {server_dir}"}, code=400)
+                    return True
+
+                # Apply optional local voice_host override if configured in machine-local providers
+                java_args = f"-Xms{cfg.get('min_ram', '1536M')} -Xmx{cfg.get('max_ram', '3584M')} -XX:+UseG1GC"
+                ok_s, msg_s = mc_server.start(server_dir, cfg.get("server_jar", "fabric-server-launch.jar"), java_args)
+                if not ok_s:
+                    _send_json(handler, {"ok": False, "msg": msg_s}, code=500)
+                    return True
+
+                # Wait for server readiness (Done / TCP port listening)
+                deadline = time.monotonic() + 180.0
+                ready = False
+                while time.monotonic() < deadline:
+                    if not mc_server.is_running():
+                        tail = "\n".join(mc_server.get_logs(15))
+                        _send_json(handler, {"ok": False, "msg": f"Minecraft exited during startup.\n{tail}"}, code=500)
+                        return True
+                    rt_now = inspect_minecraft_runtime(
+                        server_dir,
+                        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                        tmux_session="",
+                        mc_port=int(cfg.get("mc_port", 25565)),
+                    )
+                    if rt_now["tcp_port_open"] and (mc_server.is_ready() or mc_server.get_uptime_seconds() >= 10):
+                        ready = True
+                        break
+                    time.sleep(1.0)
+
+                if not ready:
+                    _send_json(handler, {"ok": False, "msg": "Minecraft startup timed out waiting for TCP port."}, code=504)
+                    return True
+
+                providers = list(body.get("providers") or [])
+                prov_res = win_providers.apply_providers(cfg, providers)
+
+                own["mc_state"] = "running"
+                own["mc_pid"] = mc_server.get_pid()
+                own["active_providers"] = prov_res.get("active_providers", providers)
+                own["joining_addresses"] = prov_res.get("addresses", {})
+                append_history(own, "server_started", f"providers={','.join(providers) or 'local'}")
+                save_ownership(own)
+
+                _send_json(handler, {
+                    "ok": True,
+                    "pid": mc_server.get_pid(),
+                    "providers": prov_res,
+                    "ownership": own,
+                })
+                return True
+
+        if path == "/v1/local/stop":
+            with _local_op_lock, cluster_mutex(timeout_seconds=15.0):
+                if mc_server.is_running():
+                    if not mc_server.stop(timeout_seconds=180.0, force_kill_on_timeout=False):
+                        _send_json(handler, {"ok": False, "msg": "Minecraft did not exit within timeout"}, code=500)
+                        return True
+                stopped_ok, rt_after = wait_for_minecraft_stopped(
+                    cfg["server_dir"],
+                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                    mc_port=int(cfg.get("mc_port", 25565)),
+                    timeout_seconds=180.0,
+                )
+                if not stopped_ok:
+                    _send_json(handler, {"ok": False, "msg": f"Java/port still active: {rt_after}"}, code=500)
+                    return True
+                prov_stop = win_providers.stop_all()
+
+                own = load_ownership(cfg)
+                own["mc_state"] = "stopped"
+                own["mc_pid"] = None
+                own["active_providers"] = []
+                own["joining_addresses"] = {}
+                append_history(own, "server_stopped", "graceful")
+                save_ownership(own)
+
+                _send_json(handler, {"ok": True, "providers": prov_stop, "ownership": own})
+                return True
+
+        if path == "/v1/local/providers":
+            providers = list(body.get("providers") or [])
+            prov_res = win_providers.apply_providers(cfg, providers)
+            own = load_ownership(cfg)
+            own["active_providers"] = prov_res.get("active_providers", providers)
+            own["joining_addresses"] = prov_res.get("addresses", {})
+            save_ownership(own)
+            _send_json(handler, {"ok": True, "providers": prov_res, "ownership": own})
+            return True
+
+        if path == "/v1/local/console/send":
+            if not is_console_allowed(cfg):
+                _send_json(handler, {"ok": False, "msg": "Console access is disabled on this host."}, code=403)
+                return True
+            cmd = str(body.get("cmd") or "").strip()
+            if not cmd or len(cmd) > 300 or any(c in cmd for c in ("\n", "\r", "\0")):
+                _send_json(handler, {"ok": False, "msg": "Invalid command"}, code=400)
+                return True
+            ok = mc_server.send_command(cmd)
+            _send_json(handler, {"ok": bool(ok), "msg": "Sent" if ok else "Server offline"})
+            return True
+
+        if path == "/v1/local/backup":
+            rt = inspect_minecraft_runtime(
+                cfg["server_dir"],
+                server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                mc_port=int(cfg.get("mc_port", 25565)),
+            )
+            if rt["running"]:
+                _send_json(handler, {"ok": False, "msg": "Stop server before creating backup."}, code=409)
+                return True
+            try:
+                arc = backup_manager.create_verified_tar_backup(
+                    cfg["server_dir"],
+                    cfg["backups_dir"],
+                    keep=int(cfg.get("backup_retention", 10)),
+                )
+                _send_json(handler, {"ok": True, "archive": str(arc), "name": arc.name})
+            except Exception as e:
+                _send_json(handler, {"ok": False, "msg": str(e)}, code=500)
+            return True
+
+    return False

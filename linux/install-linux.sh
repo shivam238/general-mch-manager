@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable Linux Installer for General MC Host Manager (Multi-Host)
+# Works on Fedora, Ubuntu, Debian, Arch, Pop!_OS, etc.
+
+SMP_ROOT="${SMP_ROOT:-$HOME/Games/minecraft/my_mc_server}"
+NODE_NAME="${NODE_NAME:-$(hostname -s 2>/dev/null || hostname)}"
+DEFAULT_HOST_ID=$(printf '%s' "$NODE_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//')
+NODE_ID="${NODE_ID:-${DEFAULT_HOST_ID}-linux}"
+PAIR_TOKEN="${PAIR_TOKEN:-}"
+AGENT_PORT="${AGENT_PORT:-7842}"
+NON_INTERACTIVE=0
+SKIP_TAILSCALE=0
+SKIP_FIREWALL=0
+SKIP_WIZARD=0
+
+while (( $# > 0 )); do
+    case "$1" in
+        --smp-root) SMP_ROOT="$2"; shift 2 ;;
+        --node-name) NODE_NAME="$2"; shift 2 ;;
+        --node-id) NODE_ID="$2"; shift 2 ;;
+        --pair-token) PAIR_TOKEN="$2"; shift 2 ;;
+        --port) AGENT_PORT="$2"; shift 2 ;;
+        --non-interactive) NON_INTERACTIVE=1; shift ;;
+        --skip-tailscale) SKIP_TAILSCALE=1; shift ;;
+        --skip-firewall) SKIP_FIREWALL=1; shift ;;
+        --skip-wizard) SKIP_WIZARD=1; shift ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ ! -f "$REPO_ROOT/mc_cli.py" ]]; then
+    echo "[FAIL] mc_cli.py not found in '$REPO_ROOT'. Extract the full archive first." >&2
+    exit 1
+fi
+
+SHARE_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/mc-host-manager"
+STATE_BASE="${XDG_STATE_HOME:-$HOME/.local/state}/mc-host-manager"
+LOCAL_BIN="$HOME/.local/bin"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+REPO_INSTALL="$SHARE_BASE/repo"
+PORTABLE_JAVA_DIR="$SHARE_BASE/java"
+
+mkdir -p "$SHARE_BASE" "$STATE_BASE" "$LOCAL_BIN" "$SYSTEMD_USER_DIR"
+
+echo
+echo "=========================================================="
+echo "  General MC Host Manager - Linux Setup"
+echo "=========================================================="
+echo "  Host Name:    $NODE_NAME ($NODE_ID)"
+echo "  Arch:         $(uname -m)"
+echo
+
+# 1. Python 3.10+ & requests
+echo "[SETUP] Checking Python 3.10+ & requests..."
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
+    if command -v dnf >/dev/null 2>&1; then
+        sudo dnf install -y python3 python3-pip python3-requests || true
+    elif command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get update && sudo apt-get install -y python3 python3-pip python3-requests || true
+    elif command -v pacman >/dev/null 2>&1; then
+        sudo pacman -Sy --noconfirm python python-pip python-requests || true
+    fi
+fi
+python3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1 || {
+    echo "[FAIL] Python 3.10+ is required." >&2
+    exit 1
+}
+
+if ! python3 -c "import requests" >/dev/null 2>&1; then
+    python3 -m pip install --user -r "$REPO_ROOT/requirements.txt" >/dev/null 2>&1 \
+        || python3 -m pip install --user --break-system-packages -r "$REPO_ROOT/requirements.txt" >/dev/null 2>&1 \
+        || {
+            if command -v dnf >/dev/null 2>&1; then sudo dnf install -y python3-requests || true; fi
+            if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y python3-requests || true; fi
+        }
+fi
+python3 -c "import requests" >/dev/null 2>&1 || {
+    echo "[FAIL] Python 'requests' package could not be installed." >&2
+    exit 1
+}
+echo "[ OK  ] Python & requests verified."
+
+# 2. Java 25+ check / portable Temurin 25 install
+echo "[SETUP] Checking Java 25+..."
+get_java_major() {
+    local jbin="$1"
+    "$jbin" -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+JAVA_BIN=""
+if [[ -x "$PORTABLE_JAVA_DIR/bin/java" ]]; then
+    maj=$(get_java_major "$PORTABLE_JAVA_DIR/bin/java" || true)
+    if [[ -n "$maj" ]] && (( maj >= 25 )); then JAVA_BIN="$PORTABLE_JAVA_DIR/bin/java"; fi
+fi
+if [[ -z "$JAVA_BIN" ]] && command -v java >/dev/null 2>&1; then
+    maj=$(get_java_major "$(command -v java)" || true)
+    if [[ -n "$maj" ]] && (( maj >= 25 )); then JAVA_BIN="$(command -v java)"; fi
+fi
+
+if [[ -z "$JAVA_BIN" ]]; then
+    echo "[WARN ] Java 25+ not found. Trying automatic install..."
+    arch="$(uname -m)"
+    api_arch="x64"
+    [[ "$arch" == "aarch64" || "$arch" == "arm64" ]] && api_arch="aarch64"
+    if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+        tmp_tar="/tmp/mch-temurin25-$$.tar.gz"
+        tmp_ext="/tmp/mch-temurin25-ext-$$"
+        rm -rf "$tmp_ext" "$tmp_tar"
+        mkdir -p "$tmp_ext"
+        if curl -fsSL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/${api_arch}/jdk/hotspot/normal/eclipse" -o "$tmp_tar"; then
+            tar -xzf "$tmp_tar" -C "$tmp_ext"
+            top_dir=$(find "$tmp_ext" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            if [[ -n "$top_dir" && -x "$top_dir/bin/java" ]]; then
+                rm -rf "$PORTABLE_JAVA_DIR"
+                mv "$top_dir" "$PORTABLE_JAVA_DIR"
+                JAVA_BIN="$PORTABLE_JAVA_DIR/bin/java"
+            fi
+        fi
+        rm -rf "$tmp_ext" "$tmp_tar"
+    fi
+fi
+
+if [[ -n "$JAVA_BIN" ]]; then
+    echo "[ OK  ] Java $(get_java_major "$JAVA_BIN") verified ($JAVA_BIN)."
+else
+    echo "[WARN ] Java 25+ could not be installed automatically. Install Temurin JDK 25 from https://adoptium.net/."
+    JAVA_BIN="java"
+fi
+
+# 3. Tailscale auto-check / install / status
+echo "[SETUP] Checking Tailscale & Playit.gg..."
+if ! command -v tailscale >/dev/null 2>&1 && (( SKIP_TAILSCALE == 0 )); then
+    echo "[WARN ] Tailscale not found. Installing via official Tailscale script..."
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL https://tailscale.com/install.sh | sh || true
+    fi
+fi
+
+if command -v tailscale >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl is-active --quiet tailscaled 2>/dev/null || sudo systemctl enable --now tailscaled 2>/dev/null || true
+    fi
+    TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+    if [[ -n "$TS_IP" ]]; then
+        echo "[ OK  ] Tailscale connected ($TS_IP)."
+    else
+        echo "[WARN ] Tailscale installed but not logged in yet."
+        if (( SKIP_TAILSCALE == 0 )); then
+            if (( NON_INTERACTIVE == 0 )); then
+                sudo tailscale up || true
+            else
+                ts_out=$(timeout 6s sudo tailscale up 2>&1 || true)
+                ts_url=$(printf '%s\n' "$ts_out" | grep -Eo 'https://login\.tailscale\.com/[^[:space:]]+' | head -n 1 || true)
+                if [[ -n "$ts_url" ]]; then
+                    echo "[WARN ] TAILSCALE_LOGIN_REQUIRED: Open $ts_url in browser to connect & accept tailnet share."
+                else
+                    echo "[WARN ] Run 'sudo tailscale up' once to sign in and connect."
+                fi
+            fi
+        fi
+    fi
+else
+    echo "[WARN ] Tailscale not found. Install from https://tailscale.com/download/linux for live peer handover & Voice Chat."
+fi
+
+if command -v playit >/dev/null 2>&1 || [[ -x "$LOCAL_BIN/playit" ]]; then
+    echo "[ OK  ] Playit.gg binary found."
+else
+    echo "[WARN ] Playit.gg ('playit') not found yet. Install it if using 'mcserver on crossplay playit'."
+fi
+
+# 4. Prepare default directory layout (Wizard will customize paths & JAR)
+echo "[SETUP] Preparing default workspace at '$SMP_ROOT'..."
+SERVER_DIR="$SMP_ROOT/server"
+BACKUPS_DIR="$SMP_ROOT/backups"
+mkdir -p "$SERVER_DIR" "$BACKUPS_DIR"
+
+# 5. Copy portable repo & install mcserver wrapper
+echo "[SETUP] Installing portable mcserver CLI to '$LOCAL_BIN/mcserver'..."
+pkill -f "mc_agent\.py" 2>/dev/null || true
+rm -rf "$REPO_INSTALL"
+mkdir -p "$REPO_INSTALL"
+cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
+install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
+
+if [[ ":$PATH:" != *":$LOCAL_BIN:"* ]]; then
+    for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+        if [[ -f "$rc" ]] && ! grep -q '\.local/bin' "$rc"; then
+            printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
+        fi
+    done
+    export PATH="$LOCAL_BIN:$PATH"
+    echo "[ OK  ] Added '$LOCAL_BIN' to shell PATH."
+fi
+
+# 6. Write initial portable cluster_config.json if absent
+CFG_PATH="$STATE_BASE/cluster_config.json"
+if [[ ! -f "$CFG_PATH" ]]; then
+    python3 - <<PY
+import json
+from pathlib import Path
+cfg = {
+    "enabled": False,
+    "cluster_id": "my-smp",
+    "node_id": "$NODE_ID",
+    "node_name": "$NODE_NAME",
+    "smp_root": "$SMP_ROOT",
+    "server_dir": "$SERVER_DIR",
+    "backups_dir": "$BACKUPS_DIR",
+    "server_jar": "server.jar",
+    "tmux_session": "",
+    "mc_port": 25565,
+    "voicechat_port": 24454,
+    "agent_port": int($AGENT_PORT),
+    "java_bin": "$JAVA_BIN",
+    "min_ram": "2G",
+    "max_ram": "4G",
+    "backup_retention": 10,
+    "allow_console": False,
+    "portable_cli": True,
+    "peers": {},
+    "providers": {},
+}
+Path("$CFG_PATH").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+PY
+    echo "[ OK  ] Initialized portable cluster_config.json."
+fi
+
+# 7. Firewall hints / rules
+if (( SKIP_FIREWALL == 0 )); then
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        echo "[INFO ] firewalld detected. To allow Minecraft + VoiceChat + Agent ports, run:"
+        echo "  sudo firewall-cmd --add-port=25565/tcp --add-port=24454/udp --add-port=$AGENT_PORT/tcp --permanent && sudo firewall-cmd --reload"
+    elif command -v ufw >/dev/null 2>&1 && sudo -n ufw status 2>/dev/null | grep -qi "Status: active"; then
+        echo "[INFO ] ufw active. Allow ports with: sudo ufw allow 25565/tcp && sudo ufw allow 24454/udp && sudo ufw allow $AGENT_PORT/tcp"
+    fi
+fi
+
+# 8. Install & start systemd --user service (with fallback)
+cat > "$SYSTEMD_USER_DIR/mc-host-agent.service" <<EOF
+[Unit]
+Description=MC Host Manager Multi-Host Peer & Sync Agent
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$REPO_INSTALL
+Environment="PYTHONPATH=$REPO_INSTALL"
+ExecStart=$(command -v python3) $REPO_INSTALL/mc_agent.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+
+if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+    systemctl --user enable --now mc-host-agent.service >/dev/null 2>&1 || true
+fi
+"$LOCAL_BIN/mcserver" agent start || true
+
+# 9. Pairing or Interactive Setup Wizard
+if [[ -n "$PAIR_TOKEN" ]]; then
+    echo "[SETUP] Joining cluster..."
+    "$LOCAL_BIN/mcserver" pair-join "$PAIR_TOKEN" --my-id "$NODE_ID" --my-name "$NODE_NAME" --smp-root "$SMP_ROOT" --port "$AGENT_PORT"
+elif (( NON_INTERACTIVE == 0 && SKIP_WIZARD == 0 )); then
+    "$LOCAL_BIN/mcserver" wizard
+fi
+
+echo
+echo "=========================================================="
+echo "  Linux Setup Complete! Open terminal and run:"
+echo "    mcserver status"
+echo "    mcserver wizard     (re-run setup wizard anytime)"
+echo "    mcserver on crossplay"
+echo "=========================================================="

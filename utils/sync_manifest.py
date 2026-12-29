@@ -1,0 +1,416 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+MANIFEST_VERSION = 1
+
+SYNC_EXCLUDE_DIRS = {
+    "backups",
+    "client-pack",
+    "logs",
+    "crash-reports",
+    "cache",
+    ".fabric",
+    ".paper",
+    ".mc-sync-staging",
+    ".mc-sync-rollback",
+    ".mc-host-shared",
+    ".git",
+    "__pycache__",
+}
+
+SYNC_EXCLUDE_FILES = {
+    "start.sh",
+    "start.bat",
+    "run.sh",
+    "run.bat",
+    "session.lock",
+    ".mc_project_key",
+    ".remote_console.json",
+    ".mc-runner.pid",
+    ".mc-runner.log",
+    ".mc-runner.lock",
+}
+
+SYNC_EXCLUDE_PREFIXES = (".mc-backup-", ".mcserver-backup-", ".mcserver-restore-", ".mc-sync-")
+
+
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_excluded_rel(rel_parts: tuple[str, ...], is_dir: bool = False) -> bool:
+    if not rel_parts:
+        return True
+    for idx, part in enumerate(rel_parts):
+        low = part.lower()
+        for pref in SYNC_EXCLUDE_PREFIXES:
+            if part.startswith(pref):
+                return True
+        if idx < len(rel_parts) - 1 or is_dir:
+            if part in SYNC_EXCLUDE_DIRS or low in SYNC_EXCLUDE_DIRS:
+                return True
+    if not is_dir:
+        name = rel_parts[-1]
+        if name in SYNC_EXCLUDE_FILES or name.lower() in SYNC_EXCLUDE_FILES:
+            return True
+    return False
+
+
+def validate_rel_posix(rel_posix: str) -> Path:
+    s = str(rel_posix or "").replace("\\", "/").strip()
+    if not s or s.startswith("/"):
+        raise ValueError(f"Unsafe relative path: {rel_posix!r}")
+    p = Path(s)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Path traversal rejected: {rel_posix!r}")
+    if is_excluded_rel(p.parts, is_dir=False):
+        raise ValueError(f"Excluded path cannot be synced: {rel_posix!r}")
+    return p
+
+
+def build_manifest(
+    server_dir: str | Path,
+    *,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Scan server_dir and compute a deterministic SHA-256 manifest of persistent files."""
+    root = Path(server_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise RuntimeError(f"Server directory not found: {root}")
+
+    candidates: list[tuple[Path, str]] = []
+    empty_dirs: list[str] = []
+
+    for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        cur_p = Path(cur_root)
+        rel_root = cur_p.relative_to(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+            dp = cur_p / d
+            if dp.is_symlink():
+                continue
+            rel_parts = rel_root.parts + (d,)
+            if is_excluded_rel(rel_parts, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        kept_files: list[str] = []
+        for fn in sorted(files):
+            fp = cur_p / fn
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            rel_parts = rel_root.parts + (fn,)
+            if is_excluded_rel(rel_parts, is_dir=False):
+                continue
+            rel_posix = "/".join(rel_parts)
+            candidates.append((fp, rel_posix))
+            kept_files.append(fn)
+
+        if rel_root.parts and not kept_dirs and not kept_files:
+            empty_dirs.append("/".join(rel_root.parts))
+
+    files_map: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
+    total = len(candidates)
+    for idx, (fp, rel_posix) in enumerate(candidates, 1):
+        st = fp.stat()
+        digest = sha256_file(fp)
+        files_map[rel_posix] = {
+            "size": int(st.st_size),
+            "sha256": digest,
+            "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+        }
+        total_bytes += int(st.st_size)
+        if progress_cb is not None and (idx % 50 == 0 or idx == total):
+            progress_cb(int((idx / max(1, total)) * 100), f"Hashing server files ({idx}/{total})...")
+
+    canonical = json.dumps(
+        {"files": files_map, "empty_dirs": sorted(empty_dirs)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    manifest_sha = hashlib.sha256(canonical).hexdigest()
+
+    return {
+        "version": MANIFEST_VERSION,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "total_files": len(files_map),
+        "total_bytes": total_bytes,
+        "empty_dirs": sorted(empty_dirs),
+        "files": files_map,
+        "manifest_sha256": manifest_sha,
+    }
+
+
+def verify_manifest_digest(manifest: dict[str, Any]) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    files_map = manifest.get("files")
+    empty_dirs = manifest.get("empty_dirs") or []
+    expected = str(manifest.get("manifest_sha256") or "")
+    if not isinstance(files_map, dict) or not expected:
+        return False
+    canonical = json.dumps(
+        {"files": files_map, "empty_dirs": sorted(empty_dirs)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    actual = hashlib.sha256(canonical).hexdigest()
+    return actual == expected
+
+
+def compute_sync_plan(
+    remote_manifest: dict[str, Any],
+    local_server_dir: str | Path,
+) -> dict[str, Any]:
+    """Compare remote manifest against local server_dir by size + SHA-256."""
+    if not verify_manifest_digest(remote_manifest):
+        raise ValueError("Remote sync manifest checksum is invalid or corrupted.")
+
+    root = Path(local_server_dir).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    remote_files: dict[str, dict[str, Any]] = remote_manifest.get("files") or {}
+
+    to_download: list[dict[str, Any]] = []
+    unchanged: list[str] = []
+    download_bytes = 0
+
+    for rel_posix, meta in sorted(remote_files.items()):
+        rel_path = validate_rel_posix(rel_posix)
+        dest = root / rel_path
+        expected_size = int(meta["size"])
+        expected_sha = str(meta["sha256"]).lower()
+
+        if dest.is_file() and not dest.is_symlink():
+            try:
+                if dest.stat().st_size == expected_size and sha256_file(dest).lower() == expected_sha:
+                    unchanged.append(rel_posix)
+                    continue
+            except OSError:
+                pass
+        to_download.append({
+            "path": rel_posix,
+            "size": expected_size,
+            "sha256": expected_sha,
+        })
+        download_bytes += expected_size
+
+    to_delete: list[str] = []
+    for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        cur_p = Path(cur_root)
+        rel_root = cur_p.relative_to(root)
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not (cur_p / d).is_symlink() and not is_excluded_rel(rel_root.parts + (d,), is_dir=True)
+        ]
+        for fn in sorted(files):
+            fp = cur_p / fn
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            rel_parts = rel_root.parts + (fn,)
+            if is_excluded_rel(rel_parts, is_dir=False):
+                continue
+            rel_posix = "/".join(rel_parts)
+            if rel_posix not in remote_files:
+                to_delete.append(rel_posix)
+
+    return {
+        "to_download": to_download,
+        "download_bytes": download_bytes,
+        "unchanged": unchanged,
+        "to_delete": to_delete,
+        "empty_dirs": list(remote_manifest.get("empty_dirs") or []),
+    }
+
+
+def staging_dir_for(local_server_dir: str | Path, transfer_id: str) -> Path:
+    safe_tid = "".join(c for c in str(transfer_id) if c.isalnum() or c in "-_")
+    if not safe_tid:
+        raise ValueError("Invalid transfer_id")
+    return Path(local_server_dir).expanduser().resolve() / ".mc-sync-staging" / safe_tid
+
+
+def rollback_dir_for(local_server_dir: str | Path, transfer_id: str) -> Path:
+    safe_tid = "".join(c for c in str(transfer_id) if c.isalnum() or c in "-_")
+    if not safe_tid:
+        raise ValueError("Invalid transfer_id")
+    return Path(local_server_dir).expanduser().resolve() / ".mc-sync-rollback" / safe_tid
+
+
+def stage_has_verified_file(stage_root: Path, rel_posix: str, expected_size: int, expected_sha: str) -> bool:
+    rel_path = validate_rel_posix(rel_posix)
+    fp = stage_root / "files" / rel_path
+    if not fp.is_file() or fp.is_symlink():
+        return False
+    try:
+        return fp.stat().st_size == expected_size and sha256_file(fp).lower() == expected_sha.lower()
+    except OSError:
+        return False
+
+
+def write_staged_file_from_stream(
+    stage_root: Path,
+    rel_posix: str,
+    expected_size: int,
+    expected_sha: str,
+    chunk_iter,
+) -> Path:
+    """Stream bytes into a .part file in staging, verify size + SHA-256, then atomically rename."""
+    rel_path = validate_rel_posix(rel_posix)
+    final_path = stage_root / "files" / rel_path
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = final_path.with_name(final_path.name + ".part")
+
+    h = hashlib.sha256()
+    written = 0
+    try:
+        with open(part_path, "wb") as fh:
+            for chunk in chunk_iter:
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                h.update(chunk)
+                written += len(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
+
+    if written != expected_size:
+        part_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Incomplete transfer for {rel_posix}: got {written} bytes, expected {expected_size}"
+        )
+
+    actual_sha = h.hexdigest().lower()
+    if actual_sha != expected_sha.lower():
+        part_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Corrupted transfer for {rel_posix}: SHA-256 mismatch ({actual_sha} != {expected_sha})"
+        )
+
+    os.replace(part_path, final_path)
+    return final_path
+
+
+def apply_staged_sync(
+    local_server_dir: str | Path,
+    transfer_id: str,
+    remote_manifest: dict[str, Any],
+    plan: dict[str, Any],
+) -> tuple[bool, str]:
+    """Atomically apply verified staged files into local_server_dir with full rollback on error."""
+    if not verify_manifest_digest(remote_manifest):
+        return False, "Manifest verification failed before apply."
+
+    root = Path(local_server_dir).expanduser().resolve()
+    stage_root = staging_dir_for(root, transfer_id)
+    rollback_root = rollback_dir_for(root, transfer_id)
+    files_stage = stage_root / "files"
+    remote_files: dict[str, dict[str, Any]] = remote_manifest.get("files") or {}
+
+    # 1. Pre-flight check: verify every file in plan['to_download'] is staged and valid
+    for item in plan["to_download"]:
+        rel_posix = item["path"]
+        if not stage_has_verified_file(stage_root, rel_posix, int(item["size"]), str(item["sha256"])):
+            return False, f"Staged file missing or corrupt before apply: {rel_posix}"
+
+    if rollback_root.exists():
+        shutil.rmtree(rollback_root, ignore_errors=True)
+    rollback_root.mkdir(parents=True, exist_ok=True)
+
+    placed_new_paths: list[Path] = []
+    backed_up_rel_paths: list[Path] = []
+
+    try:
+        # 2. Move overwritten & deleted files to rollback dir
+        affected_rels = [validate_rel_posix(item["path"]) for item in plan["to_download"]]
+        delete_rels = [validate_rel_posix(p) for p in plan["to_delete"]]
+
+        for rel_p in affected_rels + delete_rels:
+            dest = root / rel_p
+            if dest.exists() and not dest.is_symlink():
+                rb_dest = rollback_root / rel_p
+                rb_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dest), str(rb_dest))
+                backed_up_rel_paths.append(rel_p)
+
+        # 3. Move staged files into destination
+        for item in plan["to_download"]:
+            rel_p = validate_rel_posix(item["path"])
+            src = files_stage / rel_p
+            dest = root / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+            placed_new_paths.append(dest)
+
+        # 4. Create empty persistent directories from manifest
+        for ed in plan.get("empty_dirs") or []:
+            ed_p = Path(str(ed).replace("\\", "/"))
+            if not ed_p.is_absolute() and ".." not in ed_p.parts and not is_excluded_rel(ed_p.parts, is_dir=True):
+                (root / ed_p).mkdir(parents=True, exist_ok=True)
+
+        # 5. Clean up empty dirs left behind after deletions (never touch excluded dirs)
+        for rel_p in delete_rels:
+            parent = (root / rel_p).parent
+            while parent != root and parent.is_dir():
+                try:
+                    if any(parent.iterdir()):
+                        break
+                    parent.rmdir()
+                    parent = parent.parent
+                except OSError:
+                    break
+
+        # 6. Post-apply end-to-end verification of EVERY file in manifest
+        for rel_posix, meta in remote_files.items():
+            rel_p = validate_rel_posix(rel_posix)
+            fp = root / rel_p
+            if not fp.is_file():
+                raise RuntimeError(f"Post-apply verification failed: missing {rel_posix}")
+            if fp.stat().st_size != int(meta["size"]):
+                raise RuntimeError(f"Post-apply verification failed: size mismatch {rel_posix}")
+            if sha256_file(fp).lower() != str(meta["sha256"]).lower():
+                raise RuntimeError(f"Post-apply verification failed: SHA-256 mismatch {rel_posix}")
+
+        # Clean up staging & rollback only after full verification
+        shutil.rmtree(stage_root, ignore_errors=True)
+        shutil.rmtree(rollback_root, ignore_errors=True)
+        return True, f"Applied and verified {len(remote_files)} files ({len(plan['to_download'])} updated, {len(plan['unchanged'])} unchanged, {len(plan['to_delete'])} removed)."
+
+    except Exception as e:
+        # Roll back to pre-apply state
+        for placed in placed_new_paths:
+            try:
+                if placed.exists():
+                    placed.unlink()
+            except OSError:
+                pass
+        for rel_p in backed_up_rel_paths:
+            rb_src = rollback_root / rel_p
+            dest = root / rel_p
+            if rb_src.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    shutil.move(str(rb_src), str(dest))
+                except Exception:
+                    pass
+        shutil.rmtree(rollback_root, ignore_errors=True)
+        return False, f"Sync apply failed and rolled back safely: {e}"

@@ -1,0 +1,354 @@
+import { DurableObject } from "cloudflare:workers";
+
+const HMAC_WINDOW_SECONDS = 180;
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(hex) {
+  const clean = String(hex || "").trim().toLowerCase();
+  if (!/^[0-9a-f]+$/.test(clean) || clean.length % 2 !== 0) return null;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function verifyHmac(secret, method, pathname, headers, bodyBytes) {
+  if (!secret) return { ok: false, msg: "Worker CLUSTER_SECRET is not configured" };
+  const tsRaw = (headers.get("X-MC-Cluster-TS") || "").trim();
+  const nonce = (headers.get("X-MC-Cluster-Nonce") || "").trim();
+  const sigHex = (headers.get("X-MC-Cluster-Sig") || "").trim();
+  if (!tsRaw || !nonce || !sigHex) {
+    return { ok: false, msg: "Missing cluster auth headers" };
+  }
+  const ts = Number(tsRaw);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(ts) || Math.abs(now - ts) > HMAC_WINDOW_SECONDS) {
+    return { ok: false, msg: "Cluster request timestamp outside allowed window" };
+  }
+  const sigBytes = hexToBytes(sigHex);
+  if (!sigBytes) {
+    return { ok: false, msg: "Malformed cluster signature" };
+  }
+
+  const bodyHash = await sha256Hex(bodyBytes);
+  const canonical = `${method.toUpperCase()}\n${pathname}\n${tsRaw}\n${nonce}\n${bodyHash}`;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  const valid = await crypto.subtle.verify(
+    "HMAC",
+    key,
+    sigBytes,
+    new TextEncoder().encode(canonical)
+  );
+  return valid ? { ok: true, msg: "OK" } : { ok: false, msg: "Invalid cluster HMAC signature" };
+}
+
+function jsonResp(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+export class ClusterLockDO extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS cluster_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          payload TEXT NOT NULL
+        )
+      `);
+    });
+  }
+
+  _loadState(clusterId = "my-smp") {
+    const rows = this.ctx.storage.sql.exec("SELECT payload FROM cluster_state WHERE id = 1").toArray();
+    if (rows.length > 0) {
+      try {
+        return JSON.parse(rows[0].payload);
+      } catch {}
+    }
+    return {
+      cluster_id: clusterId,
+      epoch: 0,
+      owner_id: "",
+      owner_name: "",
+      mc_state: "stopped",
+      sync_state: "uninitialized",
+      manifest_sha256: "",
+      last_backup_file: "",
+      active_providers: [],
+      joining_addresses: {},
+      peers: {},
+      updated_at_utc: new Date().toISOString(),
+      history: [],
+    };
+  }
+
+  _upsertPeer(state, nodeId, nodeName, endpoints, port = 7842, osName = "") {
+    const id = String(nodeId || "").trim();
+    if (!id) return;
+    if (!state.peers || typeof state.peers !== "object") {
+      state.peers = {};
+    }
+    const prev = state.peers[id] && typeof state.peers[id] === "object" ? state.peers[id] : {};
+    const cleanEps = Array.isArray(endpoints)
+      ? endpoints.map((e) => String(e || "").trim()).filter(Boolean)
+      : Array.isArray(prev.endpoints) ? prev.endpoints : [];
+    const seen = new Set();
+    const dedupEps = [];
+    for (const ep of cleanEps) {
+      if (!seen.has(ep)) {
+        seen.add(ep);
+        dedupEps.push(ep);
+      }
+    }
+    state.peers[id] = {
+      name: String(nodeName || prev.name || id).trim() || id,
+      endpoints: dedupEps,
+      port: Number(port || prev.port || 7842),
+      os: String(osName || prev.os || "").trim(),
+      updated_at_utc: new Date().toISOString(),
+    };
+  }
+
+  _saveState(state, event, detail = "") {
+    state.updated_at_utc = new Date().toISOString();
+    const hist = Array.isArray(state.history) ? state.history : [];
+    if (event) {
+      hist.push({
+        at: state.updated_at_utc,
+        event,
+        epoch: state.epoch,
+        owner_id: state.owner_id,
+        detail,
+      });
+    }
+    state.history = hist.slice(-30);
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO cluster_state (id, payload) VALUES (1, ?)",
+      JSON.stringify(state)
+    );
+    return state;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const parts = url.pathname.split("/").filter(Boolean);
+    // Expected inside DO: /<clusterId>/<action>
+    const clusterId = parts[0] || "my-smp";
+    const action = parts[1] || "state";
+
+    if (request.method === "GET" && action === "state") {
+      return jsonResp({ ok: true, state: this._loadState(clusterId) });
+    }
+
+    if (request.method !== "POST") {
+      return jsonResp({ ok: false, msg: "Method not allowed" }, 405);
+    }
+
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+
+    const state = this._loadState(clusterId);
+
+    if (action === "acquire") {
+      const reqId = String(body.requester_id || "").trim();
+      const reqName = String(body.requester_name || reqId).trim();
+      const expectedEpoch = body.expected_epoch;
+      if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+
+      if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
+        return jsonResp({
+          ok: false,
+          msg: `Epoch conflict (expected ${expectedEpoch}, current ${state.epoch})`,
+          state,
+        }, 409);
+      }
+
+      if (state.epoch > 0 && state.owner_id && state.owner_id !== reqId) {
+        if (state.mc_state === "running") {
+          return jsonResp({
+            ok: false,
+            msg: `Minecraft is currently running on ${state.owner_name || state.owner_id}`,
+            state,
+          }, 409);
+        }
+        if (state.sync_state !== "synced") {
+          return jsonResp({
+            ok: false,
+            msg: `Previous host ${state.owner_name || state.owner_id} has unsynced state (${state.sync_state}). Fail-closed.`,
+            state,
+          }, 409);
+        }
+      }
+
+      state.epoch = Number(state.epoch || 0) + 1;
+      state.owner_id = reqId;
+      state.owner_name = reqName;
+      state.mc_state = "running";
+      state.sync_state = "dirty";
+      state.active_providers = Array.isArray(body.active_providers) ? body.active_providers : [];
+      state.joining_addresses = body.joining_addresses && typeof body.joining_addresses === "object" ? body.joining_addresses : {};
+      if (Array.isArray(body.endpoints)) {
+        this._upsertPeer(state, reqId, reqName, body.endpoints, body.port, body.os);
+      }
+      const saved = this._saveState(state, "cloud_acquire", `by=${reqId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "mark-synced") {
+      const nodeId = String(body.node_id || "").trim();
+      const nodeName = String(body.node_name || nodeId).trim();
+      const manifestSha = String(body.manifest_sha256 || "").trim();
+      if (!nodeId || !manifestSha) {
+        return jsonResp({ ok: false, msg: "node_id and manifest_sha256 required" }, 400);
+      }
+      if (state.epoch > 0 && state.owner_id && state.owner_id !== nodeId && state.mc_state === "running") {
+        return jsonResp({
+          ok: false,
+          msg: `Refused mark-synced: active owner is ${state.owner_id}`,
+          state,
+        }, 409);
+      }
+      state.epoch = Number(state.epoch || 0) + 1;
+      state.owner_id = nodeId;
+      state.owner_name = nodeName;
+      state.mc_state = "stopped";
+      state.sync_state = "synced";
+      state.manifest_sha256 = manifestSha;
+      if (body.backup_file) state.last_backup_file = String(body.backup_file);
+      state.active_providers = [];
+      state.joining_addresses = {};
+      if (Array.isArray(body.endpoints)) {
+        this._upsertPeer(state, nodeId, nodeName, body.endpoints, body.port, body.os);
+      }
+      const saved = this._saveState(state, "cloud_synced", `by=${nodeId} manifest=${manifestSha.slice(0, 12)}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "mark-stopped") {
+      const nodeId = String(body.node_id || "").trim();
+      if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (state.owner_id && state.owner_id !== nodeId) {
+        return jsonResp({ ok: false, msg: `Not owner (${state.owner_id})`, state }, 409);
+      }
+      state.mc_state = "stopped";
+      state.active_providers = [];
+      state.joining_addresses = {};
+      const saved = this._saveState(state, "stopped_pending_sync", `by=${nodeId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "commit-transfer") {
+      const newId = String(body.new_owner_id || "").trim();
+      const newName = String(body.new_owner_name || newId).trim();
+      const expectedEpoch = body.expected_epoch;
+      if (!newId) return jsonResp({ ok: false, msg: "new_owner_id required" }, 400);
+      if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
+        return jsonResp({ ok: false, msg: `Epoch mismatch (${state.epoch} != ${expectedEpoch})`, state }, 409);
+      }
+      state.epoch = Number(state.epoch || 0) + 1;
+      state.owner_id = newId;
+      state.owner_name = newName;
+      state.mc_state = "stopped";
+      state.sync_state = body.manifest_sha256 ? "synced" : state.sync_state;
+      if (body.manifest_sha256) state.manifest_sha256 = String(body.manifest_sha256);
+      state.active_providers = [];
+      state.joining_addresses = {};
+      if (Array.isArray(body.endpoints)) {
+        this._upsertPeer(state, newId, newName, body.endpoints, body.port, body.os);
+      }
+      const saved = this._saveState(state, "p2p_transfer", `to=${newId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "register-peer") {
+      const nodeId = String(body.node_id || "").trim();
+      if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      const nodeName = String(body.node_name || nodeId).trim();
+      this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "");
+      const saved = this._saveState(state, "peer_registered", `id=${nodeId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "remove-peer") {
+      const nodeId = String(body.node_id || "").trim();
+      if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (state.peers && typeof state.peers === "object") {
+        delete state.peers[nodeId];
+      }
+      const saved = this._saveState(state, "peer_removed", `id=${nodeId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "recover") {
+      const reqId = String(body.requester_id || "").trim();
+      const reqName = String(body.requester_name || reqId).trim();
+      if (!reqId || !body.confirm_peer_offline) {
+        return jsonResp({ ok: false, msg: "confirm_peer_offline=true required" }, 400);
+      }
+      state.epoch = Number(state.epoch || 0) + 1;
+      state.owner_id = reqId;
+      state.owner_name = reqName;
+      state.mc_state = "stopped";
+      state.sync_state = "synced";
+      if (body.manifest_sha256) state.manifest_sha256 = String(body.manifest_sha256);
+      state.active_providers = [];
+      state.joining_addresses = {};
+      const saved = this._saveState(state, "break_glass_recover", `to=${reqId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    return jsonResp({ ok: false, msg: `Unknown action: ${action}` }, 404);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/v1/health") {
+      return jsonResp({ ok: true, service: "mc-host-coordinator", time: new Date().toISOString() });
+    }
+
+    const m = url.pathname.match(/^\/v1\/cluster\/([a-zA-Z0-9_-]+)\/([a-z-]+)$/);
+    if (!m) {
+      return jsonResp({ ok: false, msg: "Not found" }, 404);
+    }
+
+    const bodyBytes = request.method === "GET" ? new ArrayBuffer(0) : await request.arrayBuffer();
+    const auth = await verifyHmac(env.CLUSTER_SECRET, request.method, url.pathname, request.headers, bodyBytes);
+    if (!auth.ok) {
+      return jsonResp({ ok: false, msg: auth.msg }, 401);
+    }
+
+    const clusterId = m[1];
+    const action = m[2];
+    const stub = env.CLUSTER_DO.getByName(clusterId);
+    const forwardReq = new Request(`https://do.internal/${clusterId}/${action}`, {
+      method: request.method,
+      headers: { "Content-Type": "application/json" },
+      body: request.method === "GET" ? undefined : bodyBytes,
+    });
+    return stub.fetch(forwardReq);
+  },
+};
