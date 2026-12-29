@@ -844,7 +844,7 @@ def pull_server_from_cloud(
                 )
 
     if to_dl:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
             futs = [pool.submit(_dl_one, it) for it in to_dl]
             for fut in concurrent.futures.as_completed(futs):
                 fut.result()

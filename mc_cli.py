@@ -52,6 +52,7 @@ from utils.cluster_state import (
     peer_endpoints,
     profiles_root_dir,
     query_peer_status,
+    query_peers_parallel,
     remove_server_profile,
     save_cluster_config,
     save_ownership,
@@ -1424,8 +1425,7 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
                 print(f"  Cloud Lock (CF DO):  owner={cstate.get('owner_id') or '-'}, mc={cstate.get('mc_state')}, sync={cstate.get('sync_state')}, epoch={cstate.get('epoch')}")
             else:
                 print(f"  Cloud Lock (CF DO):  UNREACHABLE ({msg_cs})")
-        for pid in (cfg.get("peers") or {}).keys():
-            ok_p, msg_p, pdata = query_peer_status(cfg, pid, timeout=6.0)
+        for pid, ok_p, msg_p, pdata in query_peers_parallel(cfg, timeout=(1.5, 4.0)):
             if ok_p:
                 pr = pdata.get("runtime") or {}
                 po = pdata.get("ownership") or {}
@@ -1437,11 +1437,7 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
     if ui_is_live():
         ts = collect_tailscale_info() if (platform.system() == "Windows" or cfg.get("portable_cli")) else None
         cstate = fetch_cloud_state(cfg) if (cfg.get("enabled") and cloud_configured(cfg)) else None
-        peer_rows = []
-        if cfg.get("enabled"):
-            for pid in (cfg.get("peers") or {}).keys():
-                ok_p, msg_p, pdata = query_peer_status(cfg, pid, timeout=6.0)
-                peer_rows.append((pid, ok_p, msg_p, pdata))
+        peer_rows = query_peers_parallel(cfg, timeout=(1.5, 4.0)) if cfg.get("enabled") else []
         print_status_box(cfg, own, rt, ts, cstate, peer_rows)
         return 0
 
@@ -1477,8 +1473,7 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
                 print(f"  Cloud Status:        UNREACHABLE ({msg_cs})")
         print()
         print("PEERS")
-        for pid in (cfg.get("peers") or {}).keys():
-            ok_p, msg_p, pdata = query_peer_status(cfg, pid, timeout=6.0)
+        for pid, ok_p, msg_p, pdata in query_peers_parallel(cfg, timeout=(1.5, 4.0)):
             if ok_p:
                 pr = pdata.get("runtime") or {}
                 po = pdata.get("ownership") or {}

@@ -26,6 +26,7 @@ from utils.cluster_state import (
     load_ownership,
     peer_endpoints,
     query_peer_status,
+    query_peers_parallel,
     save_ownership,
     sign_cluster_headers,
     utc_now_iso,
@@ -460,8 +461,11 @@ def perform_handover_to_me(
             best_epoch = int(own.get("epoch") or 1)
             best_owner = owner_id
             best_owner_name = str(own.get("owner_name") or owner_id)
-            for pid in sorted((cfg.get("peers") or {}).keys()):
-                ok_scan, msg_scan, scan_data = query_peer_status(cfg, pid, timeout=2.5)
+            for pid, ok_scan, msg_scan, scan_data in query_peers_parallel(
+                cfg,
+                sorted((cfg.get("peers") or {}).keys()),
+                timeout=(1.5, 2.5),
+            ):
                 if not ok_scan:
                     low_err = str(msg_scan or "").lower()
                     if "http 401" in low_err or "http 403" in low_err or "revoked" in low_err:

@@ -39,7 +39,21 @@ def find_tailscale_exe() -> str | None:
     return None
 
 
-def collect_tailscale_info() -> dict[str, Any]:
+_TS_CACHE_LOCK = threading.Lock()
+_TS_CACHE_AT: float = 0.0
+_TS_CACHE_EXE: str | None = None
+_TS_CACHE_DATA: dict[str, Any] | None = None
+_TS_CACHE_TTL_S: float = 3.0
+
+
+def collect_tailscale_info(*, max_age_s: float = _TS_CACHE_TTL_S) -> dict[str, Any]:
+    global _TS_CACHE_AT, _TS_CACHE_EXE, _TS_CACHE_DATA
+    exe = find_tailscale_exe()
+    now = time.monotonic()
+    if max_age_s > 0:
+        with _TS_CACHE_LOCK:
+            if _TS_CACHE_DATA is not None and _TS_CACHE_EXE == exe and (now - _TS_CACHE_AT) < max_age_s:
+                return dict(_TS_CACHE_DATA)
     info: dict[str, Any] = {
         "installed": False,
         "connected": False,
@@ -49,14 +63,21 @@ def collect_tailscale_info() -> dict[str, Any]:
         "p2p_detail": "No active peer verified",
         "peers": [],
     }
-    exe = find_tailscale_exe()
     if not exe:
+        with _TS_CACHE_LOCK:
+            _TS_CACHE_AT = now
+            _TS_CACHE_EXE = exe
+            _TS_CACHE_DATA = dict(info)
         return info
     info["installed"] = True
     try:
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=6, check=False, **kw)
         if r.returncode != 0 or not r.stdout.strip():
+            with _TS_CACHE_LOCK:
+                _TS_CACHE_AT = now
+                _TS_CACHE_EXE = exe
+                _TS_CACHE_DATA = dict(info)
             return info
         d = json.loads(r.stdout)
         state = str(d.get("BackendState") or "Unknown")
@@ -96,6 +117,10 @@ def collect_tailscale_info() -> dict[str, Any]:
             info["p2p_detail"] = ", ".join(relay_peers)
     except Exception:
         pass
+    with _TS_CACHE_LOCK:
+        _TS_CACHE_AT = time.monotonic()
+        _TS_CACHE_EXE = exe
+        _TS_CACHE_DATA = dict(info)
     return info
 
 

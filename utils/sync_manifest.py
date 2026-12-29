@@ -250,6 +250,7 @@ def build_manifest(
     prev_files: dict[str, Any] = (cached_manifest.get("files") or {}) if isinstance(cached_manifest, dict) else {}
 
     files_map: dict[str, dict[str, Any]] = {}
+    to_hash: list[tuple[int, Path, str, int, int]] = []
     total_bytes = 0
     total = len(entries)
     last_reported_pct = -1
@@ -260,18 +261,47 @@ def build_manifest(
             cand_sha = str(pm.get("sha256") or "").lower()
             if len(cand_sha) == 64:
                 cached_sha = cand_sha
-        digest = cached_sha if cached_sha else sha256_file(fp)
-        files_map[rel_posix] = {
-            "size": sz,
-            "sha256": digest,
-            "mtime_ns": mtime_ns,
-        }
-        total_bytes += sz
-        if progress_cb is not None:
-            pct = int((idx / max(1, total)) * 100)
-            if (not cached_sha and (idx % 25 == 0 or pct != last_reported_pct)) or idx == total or idx % 500 == 0:
+        if cached_sha:
+            files_map[rel_posix] = {
+                "size": sz,
+                "sha256": cached_sha,
+                "mtime_ns": mtime_ns,
+            }
+            if progress_cb is not None and (idx == total or idx % 500 == 0):
+                pct = int((idx / max(1, total)) * 100)
                 last_reported_pct = pct
                 progress_cb(pct, f"Hashing server files ({idx}/{total})...")
+        else:
+            to_hash.append((idx, fp, rel_posix, sz, mtime_ns))
+        total_bytes += sz
+
+    if to_hash:
+        if len(to_hash) == 1:
+            idx, fp, rel_posix, sz, mtime_ns = to_hash[0]
+            files_map[rel_posix] = {"size": sz, "sha256": sha256_file(fp), "mtime_ns": mtime_ns}
+            if progress_cb is not None:
+                progress_cb(100, f"Hashing server files ({total}/{total})...")
+        else:
+            import concurrent.futures
+            workers = min(8, max(2, (os.cpu_count() or 4)), len(to_hash))
+            done = total - len(to_hash)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {
+                    pool.submit(sha256_file, fp): (rel_posix, sz, mtime_ns)
+                    for _, fp, rel_posix, sz, mtime_ns in to_hash
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    rel_posix, sz, mtime_ns = futs[fut]
+                    files_map[rel_posix] = {"size": sz, "sha256": fut.result(), "mtime_ns": mtime_ns}
+                    done += 1
+                    if progress_cb is not None:
+                        pct = int((done / max(1, total)) * 100)
+                        if done % 25 == 0 or pct != last_reported_pct or done == total:
+                            last_reported_pct = pct
+                            progress_cb(pct, f"Hashing server files ({done}/{total})...")
+
+    # Preserve deterministic sorted key order matching entries
+    files_map = {rel: files_map[rel] for _, rel, _, _ in entries}
 
     canonical = json.dumps(
         {"files": files_map, "empty_dirs": empty_dirs},

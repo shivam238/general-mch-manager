@@ -761,6 +761,64 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 self.assertEqual(len(list_server_profiles()), 1)
                 self.assertTrue((srv2 / "world_marker.txt").is_file())
 
+    def test_performance_optimizations_parallel_and_caching(self):
+        import hashlib
+        import time
+        from utils import cluster_state, providers_win, sync_manifest
+
+        # 1. query_peers_parallel executes concurrently and preserves order + split timeout
+        def fake_query(_cfg, peer_id, timeout=(1.5, 4.0)):
+            time.sleep(0.15)
+            return True, "OK", {"node_id": peer_id, "timeout": timeout}
+
+        t0 = time.monotonic()
+        with mock.patch.object(cluster_state, "query_peer_status", side_effect=fake_query):
+            rows = cluster_state.query_peers_parallel(
+                {"peers": {"p1": {}, "p2": {}, "p3": {}, "p4": {}}},
+                timeout=(1.5, 4.0),
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual([r[0] for r in rows], ["p1", "p2", "p3", "p4"])
+        self.assertTrue(all(r[1] and r[3]["timeout"] == (1.5, 4.0) for r in rows))
+        self.assertLess(elapsed, 0.45, f"Expected parallel peer scan, took {elapsed:.2f}s")
+
+        # 2. build_manifest parallel uncached hashing is deterministic & matches SHA-256
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            srv.mkdir()
+            expected = {}
+            for i in range(12):
+                data = f"file-payload-{i}".encode("utf-8") * 64
+                fp = srv / f"f_{i:02d}.bin"
+                fp.write_bytes(data)
+                expected[fp.name] = hashlib.sha256(data).hexdigest()
+            manifest = sync_manifest.build_manifest(srv)
+            self.assertTrue(sync_manifest.verify_manifest_digest(manifest))
+            self.assertEqual(list(manifest["files"].keys()), sorted(expected.keys()))
+            for k, sha in expected.items():
+                self.assertEqual(manifest["files"][k]["sha256"], sha)
+
+        # 3. collect_tailscale_info caches within TTL and skips duplicate subprocess calls
+        fake_res = mock.Mock(returncode=0, stdout='{"BackendState":"Running","TailscaleIPs":["100.1.2.3"],"Self":{},"Peer":{}}')
+        with mock.patch.object(providers_win, "find_tailscale_exe", return_value="/fake/tailscale"), \
+             mock.patch.object(providers_win.subprocess, "run", return_value=fake_res) as m_run:
+            providers_win._TS_CACHE_DATA = None
+            info1 = providers_win.collect_tailscale_info(max_age_s=5.0)
+            info2 = providers_win.collect_tailscale_info(max_age_s=5.0)
+            self.assertEqual(info1["ipv4"], "100.1.2.3")
+            self.assertEqual(info2["ipv4"], "100.1.2.3")
+            self.assertEqual(m_run.call_count, 1)
+
+        # 4. Windows mcserver.cmd direct Python fast-path & cloud_sync 24-worker download pool
+        repo = Path(__file__).resolve().parent.parent
+        cmd_txt = (repo / "windows" / "mcserver.cmd").read_text(encoding="utf-8")
+        self.assertIn("python_path.txt", cmd_txt)
+        self.assertIn("mc_cli.py", cmd_txt)
+        ps1_txt = (repo / "windows" / "install-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn("python_path.txt", ps1_txt)
+        cs_txt = (repo / "utils" / "cloud_sync.py").read_text(encoding="utf-8")
+        self.assertIn("max_workers=24", cs_txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

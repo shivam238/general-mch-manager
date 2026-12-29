@@ -651,7 +651,11 @@ def peer_endpoints(cfg: dict[str, Any], peer_id: str) -> list[str]:
     return endpoints
 
 
-def query_peer_status(cfg: dict[str, Any], peer_id: str, timeout: float = 6.0) -> tuple[bool, str, dict[str, Any]]:
+def query_peer_status(
+    cfg: dict[str, Any],
+    peer_id: str,
+    timeout: float | tuple[float, float] = (1.5, 4.0),
+) -> tuple[bool, str, dict[str, Any]]:
     if requests is None:
         return False, "Python 'requests' package is required", {}
     eps = peer_endpoints(cfg, peer_id)
@@ -659,12 +663,16 @@ def query_peer_status(cfg: dict[str, Any], peer_id: str, timeout: float = 6.0) -
         return False, f"No network endpoints configured for peer '{peer_id}'", {}
     secret = str(cfg.get("cluster_secret") or "")
     path = "/v1/cluster/status"
+    if isinstance(timeout, (int, float)):
+        req_timeout: float | tuple[float, float] = (min(1.5, float(timeout)), float(timeout))
+    else:
+        req_timeout = timeout
     errs: list[str] = []
     for ep in eps:
         url = f"http://{ep}{path}"
         try:
             headers = sign_cluster_headers(secret, "GET", path, b"", sender_id=cfg["node_id"])
-            r = requests.get(url, headers=headers, timeout=timeout)
+            r = requests.get(url, headers=headers, timeout=req_timeout)
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, dict) and data.get("ok"):
@@ -674,6 +682,32 @@ def query_peer_status(cfg: dict[str, Any], peer_id: str, timeout: float = 6.0) -
         except Exception as e:
             errs.append(f"{ep}: {e}")
     return False, f"Peer '{peer_id}' unreachable ({'; '.join(errs) or 'no response'})", {}
+
+
+def query_peers_parallel(
+    cfg: dict[str, Any],
+    peer_ids: list[str] | None = None,
+    timeout: float | tuple[float, float] = (1.5, 4.0),
+) -> list[tuple[str, bool, str, dict[str, Any]]]:
+    """Query multiple peers concurrently, preserving input order."""
+    ids = list(peer_ids if peer_ids is not None else (cfg.get("peers") or {}).keys())
+    if not ids:
+        return []
+    if len(ids) == 1:
+        pid = ids[0]
+        ok_p, msg_p, pdata = query_peer_status(cfg, pid, timeout=timeout)
+        return [(pid, ok_p, msg_p, pdata)]
+    import concurrent.futures
+    results: dict[str, tuple[bool, str, dict[str, Any]]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ids))) as pool:
+        futs = {pool.submit(query_peer_status, cfg, pid, timeout=timeout): pid for pid in ids}
+        for fut in concurrent.futures.as_completed(futs):
+            pid = futs[fut]
+            try:
+                results[pid] = fut.result()
+            except Exception as e:
+                results[pid] = (False, f"Peer '{pid}' query error: {e}", {})
+    return [(pid, *results[pid]) for pid in ids]
 
 
 def evaluate_local_start_safety(
