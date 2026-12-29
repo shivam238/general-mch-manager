@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -9,14 +10,76 @@ import tempfile
 import time
 import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional
 
 
 TAR_BACKUP_PREFIX = "minecraft-server-"
+DELTA_BACKUP_PREFIX = "pre-sync-delta-"
+DELTA_MANIFEST_NAME = ".mc-delta-manifest.json"
 TAR_BACKUP_SUFFIX = ".tar.gz"
 TAR_EXCLUDE_TOP = {"cache", "logs", "libraries", "versions", ".paper", ".fabric", "crash-reports", "backups"}
 TAR_EXCLUDE_PREFIXES = (".mc-sync-staging", ".mc-sync-rollback", ".mc-backup-", ".mc-host-shared")
+
+
+def _strip_dot_slash(rel_posix: str) -> str:
+    norm = str(rel_posix).replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _validate_rel_posix(rel_posix: str) -> Path:
+    norm = _strip_dot_slash(rel_posix)
+    if not norm or norm.startswith("/"):
+        raise ValueError(f"Unsafe relative path: {rel_posix}")
+    p = PurePosixPath(norm)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Unsafe path traversal: {rel_posix}")
+    return Path(*p.parts)
+
+
+def resolve_pre_sync_backup_mode(cfg: Dict[str, Any], override: Optional[str] = None) -> str:
+    """Resolve pre-sync backup mode to 'delta' (default), 'full', or 'off'."""
+    raw = str(override if override is not None else cfg.get("pre_sync_backup", "delta")).strip().lower()
+    if raw in ("0", "false", "no", "none", "off", "skip"):
+        return "off"
+    if raw == "full":
+        return "full"
+    return "delta"
+
+
+def run_pre_sync_backup(
+    cfg: Dict[str, Any],
+    server_dir: str | Path,
+    plan: Dict[str, Any],
+    *,
+    transfer_id: str = "",
+    backup_mode: Optional[str] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Optional[Path]:
+    """Run the configured pre-sync safety backup ('delta', 'full', or 'off') if changes affect existing local world."""
+    server_path = Path(server_dir).expanduser().resolve()
+    has_world = any((server_path / d).is_dir() for d in get_world_dirs(server_path))
+    has_changes = bool((plan.get("to_download") or []) or (plan.get("to_delete") or []))
+    mode = resolve_pre_sync_backup_mode(cfg, override=backup_mode)
+    if not has_world or not has_changes or mode == "off":
+        return None
+    keep = int(cfg.get("backup_retention", 10))
+    if mode == "full":
+        if progress_cb is not None:
+            progress_cb(0, "Creating full pre-sync backup...")
+        return create_verified_tar_backup(server_path, cfg["backups_dir"], keep=keep, progress_cb=progress_cb)
+    if progress_cb is not None:
+        progress_cb(0, "Creating delta pre-sync backup...")
+    return create_delta_pre_sync_backup(
+        server_path,
+        cfg["backups_dir"],
+        plan,
+        transfer_id=transfer_id,
+        keep=keep,
+        progress_cb=progress_cb,
+    )
 
 
 def get_world_dirs(server_dir: Path) -> List[str]:
@@ -98,6 +161,63 @@ def verify_tar_backup(archive_path: str | Path) -> tuple[bool, str]:
         return False, f"Backup verification failed: {e}"
 
 
+def _unique_tar_name(backup_path: Path, prefix: str) -> str:
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    name = f"{prefix}{timestamp}{TAR_BACKUP_SUFFIX}"
+    if not (backup_path / name).exists() and not (backup_path / f"{name}.sha256").exists():
+        return name
+    suffix = 1
+    while True:
+        cand = f"{prefix}{timestamp}_{suffix}{TAR_BACKUP_SUFFIX}"
+        if not (backup_path / cand).exists() and not (backup_path / f"{cand}.sha256").exists():
+            return cand
+        suffix += 1
+
+
+def _finalize_tar_archive(
+    stage_dir: Path,
+    stage_archive: Path,
+    stage_checksum: Path,
+    backup_path: Path,
+    name: str,
+    *,
+    prefix: str,
+    keep: int,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    pct_checksum: int = 85,
+    pct_verify: int = 92,
+) -> Path:
+    """Write .sha256 sidecar, verify tar archive, move atomically into backup_path, and prune old archives."""
+    final_archive = backup_path / name
+    final_checksum = backup_path / f"{name}.sha256"
+    if progress_cb is not None:
+        progress_cb(pct_checksum, "Computing SHA-256 checksum...")
+    digest = sha256_file(stage_archive)
+    stage_checksum.write_text(f"{digest}  {name}\n", encoding="utf-8")
+
+    if progress_cb is not None:
+        progress_cb(pct_verify, "Verifying archive integrity...")
+    ok, vmsg = verify_tar_backup(stage_archive)
+    if not ok:
+        raise RuntimeError(vmsg)
+
+    os.replace(stage_checksum, final_checksum)
+    try:
+        os.replace(stage_archive, final_archive)
+    except Exception:
+        try:
+            os.replace(final_checksum, stage_checksum)
+        except Exception:
+            pass
+        raise
+
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    _prune_verified_archives(backup_path, prefix=prefix, keep=keep)
+    if progress_cb is not None:
+        progress_cb(100, f"Verified backup created: {final_archive.name}")
+    return final_archive
+
+
 def create_verified_tar_backup(
     server_dir: str | Path,
     backup_dir: str | Path,
@@ -111,18 +231,7 @@ def create_verified_tar_backup(
         raise RuntimeError(f"Server directory not found: {server_path}")
     backup_path.mkdir(parents=True, exist_ok=True)
 
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    name = f"{TAR_BACKUP_PREFIX}{timestamp}{TAR_BACKUP_SUFFIX}"
-    final_archive = backup_path / name
-    final_checksum = backup_path / f"{name}.sha256"
-    if final_archive.exists() or final_checksum.exists():
-        suffix = 1
-        while (backup_path / f"{TAR_BACKUP_PREFIX}{timestamp}_{suffix}{TAR_BACKUP_SUFFIX}").exists():
-            suffix += 1
-        name = f"{TAR_BACKUP_PREFIX}{timestamp}_{suffix}{TAR_BACKUP_SUFFIX}"
-        final_archive = backup_path / name
-        final_checksum = backup_path / f"{name}.sha256"
-
+    name = _unique_tar_name(backup_path, TAR_BACKUP_PREFIX)
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-backup-", dir=str(backup_path)))
     stage_archive = stage_dir / name
     stage_checksum = stage_dir / f"{name}.sha256"
@@ -156,43 +265,135 @@ def create_verified_tar_backup(
                 if progress_cb is not None and (idx % 25 == 0 or idx == total):
                     progress_cb(int((idx / total) * 80), f"Archiving {idx}/{total} files...")
 
-        if progress_cb is not None:
-            progress_cb(85, "Computing SHA-256 checksum...")
-        digest = sha256_file(stage_archive)
-        stage_checksum.write_text(f"{digest}  {name}\n", encoding="utf-8")
-
-        if progress_cb is not None:
-            progress_cb(92, "Verifying archive integrity...")
-        ok, vmsg = verify_tar_backup(stage_archive)
-        if not ok:
-            raise RuntimeError(vmsg)
-
-        os.replace(stage_checksum, final_checksum)
-        try:
-            os.replace(stage_archive, final_archive)
-        except Exception:
-            try:
-                os.replace(final_checksum, stage_checksum)
-            except Exception:
-                pass
-            raise
-
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        prune_tar_backups(backup_path, keep=keep)
-        if progress_cb is not None:
-            progress_cb(100, f"Verified backup created: {final_archive.name}")
-        return final_archive
+        return _finalize_tar_archive(
+            stage_dir,
+            stage_archive,
+            stage_checksum,
+            backup_path,
+            name,
+            prefix=TAR_BACKUP_PREFIX,
+            keep=keep,
+            progress_cb=progress_cb,
+        )
     except Exception:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
 
-def prune_tar_backups(backup_dir: str | Path, keep: int = 10) -> None:
-    backup_path = Path(backup_dir).expanduser()
+def create_delta_pre_sync_backup(
+    server_dir: str | Path,
+    backup_dir: str | Path,
+    plan: Dict[str, Any],
+    *,
+    transfer_id: str = "",
+    keep: int = 10,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Optional[Path]:
+    """Create a fast, verified delta backup of only files overwritten or deleted by an incoming sync plan."""
+    server_path = Path(server_dir).expanduser().resolve()
+    backup_path = Path(backup_dir).expanduser().resolve()
+    if not server_path.is_dir():
+        raise RuntimeError(f"Server directory not found: {server_path}")
+    backup_path.mkdir(parents=True, exist_ok=True)
+
+    backed_up_rel: list[str] = []
+    seen_rel: set[str] = set()
+    newly_added_rel: list[str] = []
+    seen_new: set[str] = set()
+
+    for item in (plan.get("to_download") or []):
+        rel_posix = _strip_dot_slash(str(item.get("path") or ""))
+        rel_p = _validate_rel_posix(rel_posix)
+        fp = (server_path / rel_p).resolve()
+        if fp != server_path and server_path not in fp.parents:
+            raise ValueError(f"Unsafe target path outside server_dir: {rel_posix}")
+        if fp.is_file() and not fp.is_symlink():
+            if rel_posix not in seen_rel:
+                seen_rel.add(rel_posix)
+                backed_up_rel.append(rel_posix)
+        elif not fp.exists():
+            if rel_posix not in seen_new:
+                seen_new.add(rel_posix)
+                newly_added_rel.append(rel_posix)
+
+    for raw_del in (plan.get("to_delete") or []):
+        rel_posix = _strip_dot_slash(str(raw_del))
+        rel_p = _validate_rel_posix(rel_posix)
+        fp = (server_path / rel_p).resolve()
+        if fp != server_path and server_path not in fp.parents:
+            raise ValueError(f"Unsafe delete path outside server_dir: {rel_posix}")
+        if fp.is_file() and not fp.is_symlink():
+            if rel_posix not in seen_rel:
+                seen_rel.add(rel_posix)
+                backed_up_rel.append(rel_posix)
+
+    backed_up_rel.sort()
+    newly_added_rel.sort()
+    if not backed_up_rel and not newly_added_rel:
+        return None
+
+    name = _unique_tar_name(backup_path, DELTA_BACKUP_PREFIX)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-delta-bkp-", dir=str(backup_path)))
+    stage_archive = stage_dir / name
+    stage_checksum = stage_dir / f"{name}.sha256"
+    manifest_stage = stage_dir / DELTA_MANIFEST_NAME
+
+    try:
+        file_hashes: dict[str, str] = {}
+        files_to_pack: list[tuple[Path, str]] = []
+        total_changes = max(1, len(backed_up_rel))
+        for idx, rel_posix in enumerate(backed_up_rel, 1):
+            rel_p = _validate_rel_posix(rel_posix)
+            fp = server_path / rel_p
+            if fp.is_file() and not fp.is_symlink():
+                file_hashes[rel_posix] = sha256_file(fp)
+                files_to_pack.append((fp, f"./{rel_posix}"))
+            if progress_cb is not None and (idx % 10 == 0 or idx == len(backed_up_rel)):
+                progress_cb(int((idx / total_changes) * 35), f"Hashing {idx}/{len(backed_up_rel)} changed...")
+
+        meta = {
+            "type": "pre_sync_delta",
+            "version": 1,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "transfer_id": str(transfer_id or ""),
+            "backed_up_files": [rel for rel in backed_up_rel if rel in file_hashes],
+            "newly_added": newly_added_rel,
+            "file_hashes": file_hashes,
+        }
+        manifest_stage.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        total_pack = len(files_to_pack)
+        with tarfile.open(stage_archive, "w:gz", compresslevel=3) as tf:
+            # Put delta manifest FIRST so is_delta_tar_backup identifies delta archives in O(1).
+            tf.add(manifest_stage, arcname=f"./{DELTA_MANIFEST_NAME}", recursive=False)
+            for idx, (fp, arcname) in enumerate(files_to_pack, 1):
+                tf.add(fp, arcname=arcname, recursive=False)
+                if progress_cb is not None and (idx % 5 == 0 or idx == total_pack):
+                    pct = 35 + int((idx / max(1, total_pack)) * 45)
+                    progress_cb(pct, f"Delta backup: {idx}/{total_pack} files...")
+
+        return _finalize_tar_archive(
+            stage_dir,
+            stage_archive,
+            stage_checksum,
+            backup_path,
+            name,
+            prefix=DELTA_BACKUP_PREFIX,
+            keep=keep,
+            progress_cb=progress_cb,
+            pct_checksum=84,
+            pct_verify=92,
+        )
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+
+def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> None:
     if not backup_path.is_dir():
         return
     keep = max(1, int(keep))
-    archives = sorted(backup_path.glob(f"{TAR_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"))
+    archives = sorted(backup_path.glob(f"{prefix}*{TAR_BACKUP_SUFFIX}"))
     if len(archives) <= keep:
         return
     kept = 0
@@ -209,20 +410,42 @@ def prune_tar_backups(backup_dir: str | Path, keep: int = 10) -> None:
         Path(f"{archive}.sha256").unlink(missing_ok=True)
 
 
-def list_tar_backups(backup_dir: str | Path) -> List[Dict[str, Any]]:
+def prune_tar_backups(backup_dir: str | Path, keep: int = 10) -> None:
+    _prune_verified_archives(Path(backup_dir).expanduser(), prefix=TAR_BACKUP_PREFIX, keep=keep)
+
+
+def is_delta_tar_backup(archive_path: str | Path) -> bool:
+    archive = Path(archive_path)
+    if archive.name.startswith(DELTA_BACKUP_PREFIX):
+        return True
+    try:
+        with tarfile.open(archive, "r:gz") as tf:
+            first = next(iter(tf), None)
+            if first is not None and _strip_dot_slash(first.name) == DELTA_MANIFEST_NAME:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> List[Dict[str, Any]]:
     p = Path(backup_dir).expanduser()
     if not p.is_dir():
         return []
-    archives = sorted(p.glob(f"{TAR_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"), key=lambda x: x.stat().st_mtime, reverse=True)
+    candidates: list[tuple[str, Path]] = [("full", a) for a in p.glob(f"{TAR_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}")]
+    if include_delta:
+        candidates.extend(("delta", a) for a in p.glob(f"{DELTA_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"))
+    candidates.sort(key=lambda item: item[1].stat().st_mtime if item[1].exists() else 0.0, reverse=True)
     out: List[Dict[str, Any]] = []
-    for a in archives:
+    for kind, a in candidates:
         if not a.is_file():
             continue
         verified, reason = verify_tar_backup(a)
         out.append({
             "name": a.name,
             "path": str(a),
-            "size_mb": round(a.stat().st_size / (1024 * 1024), 1),
+            "kind": kind,
+            "size_mb": round(a.stat().st_size / (1024 * 1024), 2 if kind == "delta" else 1),
             "mtime": a.stat().st_mtime,
             "time": datetime.fromtimestamp(a.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
             "verified": verified,
@@ -231,12 +454,152 @@ def list_tar_backups(backup_dir: str | Path) -> List[Dict[str, Any]]:
     return out
 
 
+def restore_delta_backup(
+    archive_path: str | Path,
+    server_dir: str | Path,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> tuple[bool, str]:
+    """Restore only the overwritten/deleted/newly-added files recorded by a pre-sync delta backup."""
+    archive = Path(archive_path).expanduser().resolve()
+    server_path = Path(server_dir).expanduser().resolve()
+    ok, msg = verify_tar_backup(archive)
+    if not ok:
+        return False, msg
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-delta-restore-", dir=str(server_path.parent)))
+    rollback_dir = server_path.parent / f".mcserver-delta-rollback-{int(time.time())}"
+    moved_for_rollback: list[Path] = []
+    placed_files: list[Path] = []
+    server_path.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if progress_cb is not None:
+            progress_cb(15, "Reading delta backup manifest...")
+        meta: dict[str, Any] | None = None
+        safe_members: list[tarfile.TarInfo] = []
+        with tarfile.open(archive, "r:gz") as tf:
+            for member in tf.getmembers():
+                rel = Path(member.name)
+                if rel.is_absolute() or ".." in rel.parts:
+                    return False, f"Unsafe path in delta archive: {member.name}"
+                if member.issym() or member.islnk():
+                    return False, f"Refusing link member in delta archive: {member.name}"
+                clean_posix = _strip_dot_slash(member.name)
+                if clean_posix == DELTA_MANIFEST_NAME:
+                    fh = tf.extractfile(member)
+                    if fh is not None:
+                        meta = json.loads(fh.read().decode("utf-8"))
+                elif member.isfile():
+                    safe_members.append(member)
+
+            if not isinstance(meta, dict) or meta.get("type") != "pre_sync_delta":
+                return False, f"Archive is not a valid pre-sync delta backup: {archive.name}"
+
+            backed_up_files = [str(x) for x in (meta.get("backed_up_files") or [])]
+            newly_added = [str(x) for x in (meta.get("newly_added") or [])]
+            file_hashes = meta.get("file_hashes") if isinstance(meta.get("file_hashes"), dict) else {}
+
+            for rel_str in backed_up_files + newly_added:
+                rel_p = _validate_rel_posix(rel_str)
+                dest = (server_path / rel_p).resolve()
+                if dest != server_path and server_path not in dest.parents:
+                    return False, f"Unsafe restore path in delta manifest: {rel_str}"
+
+            if progress_cb is not None:
+                progress_cb(35, f"Extracting {len(safe_members)} delta file(s)...")
+            try:
+                tf.extractall(stage_dir, members=safe_members, filter="data")
+            except TypeError:
+                tf.extractall(stage_dir, members=safe_members)
+
+        for rel_str in backed_up_files:
+            rel_p = _validate_rel_posix(rel_str)
+            staged_fp = stage_dir / rel_p
+            if not staged_fp.is_file():
+                raise RuntimeError(f"Missing backed-up file in delta archive: {rel_str}")
+            exp_sha = str(file_hashes.get(rel_str) or "").lower()
+            if exp_sha and sha256_file(staged_fp).lower() != exp_sha:
+                raise RuntimeError(f"Delta archive file hash mismatch: {rel_str}")
+
+        rollback_dir.mkdir(parents=True, exist_ok=True)
+        if progress_cb is not None:
+            progress_cb(65, "Rolling back synced changes...")
+
+        for rel_str in newly_added:
+            rel_p = _validate_rel_posix(rel_str)
+            dest = server_path / rel_p
+            if dest.exists() and not dest.is_symlink():
+                rb_dest = rollback_dir / rel_p
+                rb_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dest), str(rb_dest))
+                moved_for_rollback.append(rel_p)
+                parent = dest.parent
+                while parent != server_path and parent.is_dir():
+                    try:
+                        if any(parent.iterdir()):
+                            break
+                        parent.rmdir()
+                        parent = parent.parent
+                    except OSError:
+                        break
+
+        for rel_str in backed_up_files:
+            rel_p = _validate_rel_posix(rel_str)
+            dest = server_path / rel_p
+            if dest.exists() and not dest.is_symlink() and rel_p not in moved_for_rollback:
+                rb_dest = rollback_dir / rel_p
+                rb_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dest), str(rb_dest))
+                moved_for_rollback.append(rel_p)
+            staged_fp = stage_dir / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(staged_fp), str(dest))
+            placed_files.append(dest)
+
+        for rel_str in backed_up_files:
+            rel_p = _validate_rel_posix(rel_str)
+            dest = server_path / rel_p
+            exp_sha = str(file_hashes.get(rel_str) or "").lower()
+            if not dest.is_file() or (exp_sha and sha256_file(dest).lower() != exp_sha):
+                raise RuntimeError(f"Post-restore verification failed: {rel_str}")
+
+        safe_rmtree(stage_dir)
+        safe_rmtree(rollback_dir)
+        if progress_cb is not None:
+            progress_cb(100, "Delta pre-sync state restored and verified.")
+        return True, (
+            f"Restored pre-sync delta {archive.name} "
+            f"({len(backed_up_files)} restored, {len(newly_added)} added-files removed)"
+        )
+    except Exception as e:
+        for placed in placed_files:
+            try:
+                if placed.exists():
+                    placed.unlink()
+            except OSError:
+                pass
+        for rel_p in moved_for_rollback:
+            rb_src = rollback_dir / rel_p
+            dest = server_path / rel_p
+            if rb_src.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    shutil.move(str(rb_src), str(dest))
+                except Exception:
+                    pass
+        safe_rmtree(stage_dir)
+        safe_rmtree(rollback_dir)
+        return False, f"Delta restore failed safely: {e}"
+
+
 def restore_tar_backup(
     archive_path: str | Path,
     server_dir: str | Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> tuple[bool, str]:
     archive = Path(archive_path).expanduser().resolve()
+    if is_delta_tar_backup(archive):
+        return restore_delta_backup(archive, server_dir, progress_cb=progress_cb)
     server_path = Path(server_dir).expanduser().resolve()
     ok, msg = verify_tar_backup(archive)
     if not ok:

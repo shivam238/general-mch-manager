@@ -137,7 +137,7 @@ def _local_post(cfg: dict[str, Any], path: str, body: dict[str, Any] | None = No
 # Cluster Hooks (used by both Fedora Bash mcserver & Windows CLI)
 # ---------------------------------------------------------------------------
 
-def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
+def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup: bool = False) -> int:
     if not cfg.get("enabled"):
         return 0
     ensure_local_agent(cfg)
@@ -173,6 +173,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
                     cfg,
                     expected_owner_id=c_owner,
                     progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                    backup_mode=("off" if skip_backup else None),
                 )
                 if not ok_h:
                     print(f"[FAIL] {msg_h}", file=sys.stderr)
@@ -186,7 +187,12 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
                         print(f"[INFO] {c_owner_name} has unsynced local state and is online. Pulling via direct handover...")
                     (ok_h, msg_h, _), _ = run_with_progress_box(
                         f"MC SERVER • HANDOVER ({c_owner_name} -> {cfg['node_name']})",
-                        lambda cb: perform_handover_to_me(cfg, expected_owner_id=c_owner, progress_cb=cb),
+                        lambda cb: perform_handover_to_me(
+                            cfg,
+                            expected_owner_id=c_owner,
+                            progress_cb=cb,
+                            backup_mode=("off" if skip_backup else None),
+                        ),
                         label="Direct Handover",
                     )
                     if not ok_h:
@@ -206,7 +212,12 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
                         print(f"[INFO] Latest world is in cloud from {c_owner_name} (even if their PC is OFF). Syncing delta...")
                     (ok_pull, msg_pull), _ = run_with_progress_box(
                         f"MC SERVER • CLOUD PULL ({c_owner_name})",
-                        lambda cb: pull_server_from_cloud(cfg, manifest_sha256=c_manifest, progress_cb=cb),
+                        lambda cb: pull_server_from_cloud(
+                            cfg,
+                            manifest_sha256=c_manifest,
+                            progress_cb=cb,
+                            backup_mode=("off" if skip_backup else None),
+                        ),
                         label="Cloud Download",
                     )
                     if not ok_pull:
@@ -220,7 +231,12 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False) -> int:
                     print("[INFO] Restoring world from cloud...")
                 (ok_pull, msg_pull), _ = run_with_progress_box(
                     "MC SERVER • CLOUD RESTORE",
-                    lambda cb: pull_server_from_cloud(cfg, manifest_sha256=c_manifest, progress_cb=cb),
+                    lambda cb: pull_server_from_cloud(
+                        cfg,
+                        manifest_sha256=c_manifest,
+                        progress_cb=cb,
+                        backup_mode=("off" if skip_backup else None),
+                    ),
                     label="Cloud Download",
                 )
                 if not ok_pull:
@@ -884,6 +900,15 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
 
 
 def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
+    skip_backup = False
+    clean_args: list[str] = []
+    for a in args:
+        if a in ("--no-backup", "--skip-backup"):
+            skip_backup = True
+        else:
+            clean_args.append(a)
+    args = clean_args
+
     if not args:
         if not sys.stdin.isatty():
             print("Usage: mcserver on [local|public|crossplay <providers...>]", file=sys.stderr)
@@ -932,7 +957,7 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
         return 1
 
     # Enforce single-active-host safety + automatic safe handover if needed
-    rc_pre = cmd_pre_start(cfg)
+    rc_pre = cmd_pre_start(cfg, skip_backup=skip_backup)
     if rc_pre != 0:
         return rc_pre
 
@@ -1093,7 +1118,7 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
         print("[FAIL] Stop Minecraft first ('mcserver off') before restoring a backup.", file=sys.stderr)
         return 1
 
-    archives = backup_manager.list_tar_backups(cfg["backups_dir"])
+    archives = backup_manager.list_tar_backups(cfg["backups_dir"], include_delta=True)
     if not archives:
         print(f"[FAIL] No verified backups found in {cfg['backups_dir']}", file=sys.stderr)
         return 1
@@ -1113,7 +1138,8 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
         print("\n========== AVAILABLE BACKUPS ==========")
         for idx, arc in enumerate(archives[:15], 1):
             badge = "verified" if arc.get("verified") else "unverified"
-            print(f"  [{idx:2d}] {arc['name']} ({arc['size_mb']} MB, {badge})")
+            kind_lbl = "Delta Pre-Sync" if arc.get("kind") == "delta" else "Full"
+            print(f"  [{idx:2d}] [{kind_lbl}] {arc['name']} ({arc['size_mb']} MB, {badge})")
         pick = input("Choose backup number to restore (or Enter to cancel): ").strip()
         if not pick:
             print("Restore cancelled.")
@@ -1311,16 +1337,16 @@ def print_win_help(cfg: dict[str, Any] | None = None) -> None:
 
 Usage:
   mcserver setup | wizard                     Run interactive friendly setup wizard
-  mcserver on | start                         Interactive mode/provider menu
-  mcserver on local                           Start locally (LAN / localhost)
+  mcserver on | start [--no-backup]           Interactive mode/provider menu
+  mcserver on local [--no-backup]             Start locally (LAN / localhost)
   mcserver on crossplay [playit|tailscale|relay|full]
-  mcserver on public                          Start with Playit.gg + Tailscale
+  mcserver on public [--no-backup]            Start with Playit.gg + Tailscale
   mcserver off | shutdown | stop              Gracefully stop Minecraft, backup prompt & sync
   mcserver restart                            Restart Minecraft preserving current providers
   mcserver full restart                       Full stop + restart of Minecraft & providers
   mcserver status                             Show local server, cluster ownership, peers & ports
   mcserver backup                             Create verified .tar.gz + .sha256 backup
-  mcserver restore [archive|index]            Restore verified local backup safely
+  mcserver restore [archive|index]            Restore verified full or pre-sync delta backup safely
 {console_line}  mcserver handover                           Transfer ownership & sync latest server state to this PC
   mcserver sync-push                          Upload stopped local server delta to Cloud & mark synced
   mcserver cloud-cleanup [--keep 5] [--dry-run]  Prune old Azure blobs beyond latest N snapshots
@@ -1388,7 +1414,11 @@ def main(argv: list[str] | None = None) -> int:
             ensure_agent_cb=ensure_local_agent,
         )
     if cmd == "pre-start":
-        return cmd_pre_start(cfg, no_handover=("--no-handover" in rest))
+        return cmd_pre_start(
+            cfg,
+            no_handover=("--no-handover" in rest),
+            skip_backup=("--no-backup" in rest or "--skip-backup" in rest),
+        )
     if cmd == "post-start":
         p = argparse.ArgumentParser()
         p.add_argument("--providers", default="")

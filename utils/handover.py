@@ -402,6 +402,7 @@ def perform_handover_to_me(
     *,
     expected_owner_id: str = "",
     progress_cb: Callable[[int, str], None] | None = None,
+    backup_mode: str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Execute full safe manual handover from current owner to THIS machine.
 
@@ -574,22 +575,28 @@ def perform_handover_to_me(
                 own,
             )
 
-        # Create local safety backup on THIS machine before overwriting existing local world (if present)
-        local_world = Path(cfg["server_dir"]).expanduser() / "world"
-        if local_world.is_dir() and to_dl:
-            progress(82, "Creating local pre-sync safety backup...")
-            try:
-                backup_manager.create_verified_tar_backup(
-                    cfg["server_dir"],
-                    cfg["backups_dir"],
-                    keep=int(cfg.get("backup_retention", 10)),
-                )
-            except Exception as e:
-                return False, f"Local pre-sync safety backup failed (aborted before touching local files): {e}", own
+        # Create local pre-sync safety backup before overwriting existing local changes
+        try:
+            backup_manager.run_pre_sync_backup(
+                cfg,
+                cfg["server_dir"],
+                plan,
+                transfer_id=transfer_id,
+                backup_mode=backup_mode,
+                progress_cb=lambda p, m: progress(80 + int(p * 0.06), m),
+            )
+        except Exception as e:
+            return False, f"Local pre-sync safety backup failed (aborted before touching local files): {e}", own
 
         # Step 7: Atomically apply & verify destination integrity
-        progress(86, "Applying staged files and verifying destination hashes...")
-        ok_apply, apply_msg = apply_staged_sync(cfg["server_dir"], transfer_id, manifest, plan)
+        progress(86, "Applying updates & verifying files...")
+        ok_apply, apply_msg = apply_staged_sync(
+            cfg["server_dir"],
+            transfer_id,
+            manifest,
+            plan,
+            progress_cb=lambda p, m: progress(86 + int(p * 0.08), m),
+        )
         if not ok_apply:
             return False, apply_msg, own
 

@@ -372,6 +372,145 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             self.assertGreaterEqual(el, 0.0)
             self.assertIn("TEST SPIN", buf.getvalue())
 
+    def test_delta_pre_sync_backup_and_restore_and_progress(self):
+        import tarfile
+        from utils import backup_manager
+        from utils.sync_manifest import (
+            apply_staged_sync,
+            build_manifest,
+            compute_sync_plan,
+            staging_dir_for,
+            write_staged_file_from_stream,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_srv = root / "remote"
+            local_srv = root / "local"
+            bkp_dir = root / "backups"
+
+            # Local starts with untouched mod, OLD level.dat, and old_region.mca (to be deleted by remote)
+            (local_srv / "mods").mkdir(parents=True, exist_ok=True)
+            (local_srv / "mods" / "untouched.jar").write_bytes(b"UNCHANGED_MOD_DATA")
+            (local_srv / "world").mkdir(parents=True, exist_ok=True)
+            (local_srv / "world" / "level.dat").write_bytes(b"OLD_LEVEL_BYTES")
+            (local_srv / "world" / "old_region.mca").write_bytes(b"OLD_REGION_BYTES")
+
+            # Remote has untouched mod, NEW level.dat, NO old_region.mca, and brand new playerdata file
+            (remote_srv / "mods").mkdir(parents=True, exist_ok=True)
+            (remote_srv / "mods" / "untouched.jar").write_bytes(b"UNCHANGED_MOD_DATA")
+            (remote_srv / "world" / "playerdata").mkdir(parents=True, exist_ok=True)
+            (remote_srv / "world" / "level.dat").write_bytes(b"NEW_LEVEL_BYTES_V2")
+            (remote_srv / "world" / "playerdata" / "new_player.dat").write_bytes(b"NEW_PLAYER_DATA")
+
+            manifest = build_manifest(remote_srv)
+            plan = compute_sync_plan(manifest, local_srv)
+            self.assertEqual(len(plan["to_download"]), 2)
+            self.assertEqual(plan["to_delete"], ["world/old_region.mca"])
+
+            delta_events = []
+            delta_arc = backup_manager.create_delta_pre_sync_backup(
+                local_srv,
+                bkp_dir,
+                plan,
+                transfer_id="tid-delta-1",
+                keep=5,
+                progress_cb=lambda p, m: delta_events.append((p, m)),
+            )
+            self.assertIsNotNone(delta_arc)
+            assert delta_arc is not None
+            self.assertTrue(delta_arc.name.startswith(backup_manager.DELTA_BACKUP_PREFIX))
+            self.assertTrue(backup_manager.is_delta_tar_backup(delta_arc))
+            self.assertGreaterEqual(len(delta_events), 3)
+            self.assertEqual(delta_events[-1][0], 100)
+
+            with tarfile.open(delta_arc, "r:gz") as tf:
+                names = [backup_manager._strip_dot_slash(m.name) for m in tf.getmembers()]
+            self.assertEqual(names[0], backup_manager.DELTA_MANIFEST_NAME)
+            self.assertIn("world/level.dat", names)
+            self.assertIn("world/old_region.mca", names)
+            self.assertNotIn("mods/untouched.jar", names)
+
+            # Stage and apply incoming sync with live progress callback
+            tid = "tid-delta-1"
+            st_root = staging_dir_for(local_srv, tid)
+            for item in plan["to_download"]:
+                rel = item["path"]
+                raw_bytes = (remote_srv / rel).read_bytes()
+                write_staged_file_from_stream(st_root, rel, item["size"], item["sha256"], [raw_bytes])
+
+            apply_events = []
+            ok_a, msg_a = apply_staged_sync(
+                local_srv,
+                tid,
+                manifest,
+                plan,
+                progress_cb=lambda p, m: apply_events.append((p, m)),
+            )
+            self.assertTrue(ok_a, msg_a)
+            self.assertTrue(any(p >= 35 for p, _ in apply_events))
+            self.assertEqual(apply_events[-1][0], 100)
+            self.assertEqual((local_srv / "world" / "level.dat").read_bytes(), b"NEW_LEVEL_BYTES_V2")
+            self.assertTrue((local_srv / "world" / "playerdata" / "new_player.dat").is_file())
+            self.assertFalse((local_srv / "world" / "old_region.mca").exists())
+
+            # Full list ignores delta by default; include_delta=True exposes both
+            self.assertEqual(backup_manager.list_tar_backups(bkp_dir, include_delta=False), [])
+            listed = backup_manager.list_tar_backups(bkp_dir, include_delta=True)
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["kind"], "delta")
+            self.assertTrue(listed[0]["verified"])
+
+            # Restore delta via restore_tar_backup (must auto-dispatch & NOT wipe untouched mods)
+            ok_r, msg_r = backup_manager.restore_tar_backup(delta_arc, local_srv)
+            self.assertTrue(ok_r, msg_r)
+            self.assertEqual((local_srv / "world" / "level.dat").read_bytes(), b"OLD_LEVEL_BYTES")
+            self.assertEqual((local_srv / "world" / "old_region.mca").read_bytes(), b"OLD_REGION_BYTES")
+            self.assertFalse((local_srv / "world" / "playerdata" / "new_player.dat").exists())
+            self.assertFalse((local_srv / "world" / "playerdata").exists())
+            self.assertEqual((local_srv / "mods" / "untouched.jar").read_bytes(), b"UNCHANGED_MOD_DATA")
+
+    def test_pre_sync_backup_modes_and_cli_no_backup_flag(self):
+        import mc_cli
+        from utils import backup_manager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "server"
+            bkp = root / "backups"
+            (srv / "world").mkdir(parents=True, exist_ok=True)
+            (srv / "world" / "level.dat").write_bytes(b"DATA_1")
+            plan = {"to_download": [{"path": "world/level.dat", "size": 6, "sha256": "x"}], "to_delete": []}
+
+            cfg_base = {"server_dir": str(srv), "backups_dir": str(bkp), "backup_retention": 3}
+            self.assertIsNone(backup_manager.run_pre_sync_backup(cfg_base, srv, plan, backup_mode="off"))
+            arc_delta = backup_manager.run_pre_sync_backup(cfg_base, srv, plan)
+            self.assertIsNotNone(arc_delta)
+            assert arc_delta is not None
+            self.assertTrue(arc_delta.name.startswith(backup_manager.DELTA_BACKUP_PREFIX))
+
+            arc_full = backup_manager.run_pre_sync_backup({**cfg_base, "pre_sync_backup": "full"}, srv, plan)
+            self.assertIsNotNone(arc_full)
+            assert arc_full is not None
+            self.assertTrue(arc_full.name.startswith(backup_manager.TAR_BACKUP_PREFIX))
+
+            # Verify --no-backup on `mcserver on local --no-backup` reaches cmd_pre_start
+            seen_flags = {}
+            def _fake_pre_start(c, *, no_handover=False, skip_backup=False):
+                seen_flags["skip_backup"] = skip_backup
+                return 0
+
+            with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                 mock.patch.object(mc_cli, "cmd_pre_start", side_effect=_fake_pre_start), \
+                 mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
+                 mock.patch.object(mc_cli, "_local_post", return_value=(200, {"ok": True, "pid": 1234, "providers": {"results": {}, "addresses": {}}})):
+                rc = mc_cli.cmd_win_on(
+                    {"server_dir": str(srv), "backups_dir": str(bkp), "cluster_id": "test", "node_name": "TestNode"},
+                    ["local", "--no-backup"],
+                )
+                self.assertEqual(rc, 0)
+                self.assertTrue(seen_flags.get("skip_backup"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

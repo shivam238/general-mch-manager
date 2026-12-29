@@ -315,10 +315,15 @@ def apply_staged_sync(
     transfer_id: str,
     remote_manifest: dict[str, Any],
     plan: dict[str, Any],
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str]:
     """Atomically apply verified staged files into local_server_dir with full rollback on error."""
     if not verify_manifest_digest(remote_manifest):
         return False, "Manifest verification failed before apply."
+
+    def _emit(pct: int, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(pct, msg)
 
     root = Path(local_server_dir).expanduser().resolve()
     stage_root = staging_dir_for(root, transfer_id)
@@ -326,6 +331,7 @@ def apply_staged_sync(
     files_stage = stage_root / "files"
     remote_files: dict[str, dict[str, Any]] = remote_manifest.get("files") or {}
 
+    _emit(5, f"Checking {len(plan['to_download'])} staged file(s)...")
     # 1. Pre-flight check: verify every file in plan['to_download'] is staged and valid
     for item in plan["to_download"]:
         rel_posix = item["path"]
@@ -340,6 +346,7 @@ def apply_staged_sync(
     backed_up_rel_paths: list[Path] = []
 
     try:
+        _emit(20, f"Applying {len(plan['to_download'])} file update(s)...")
         # 2. Move overwritten & deleted files to rollback dir
         affected_rels = [validate_rel_posix(item["path"]) for item in plan["to_download"]]
         delete_rels = [validate_rel_posix(p) for p in plan["to_delete"]]
@@ -380,7 +387,9 @@ def apply_staged_sync(
                     break
 
         # 6. Post-apply end-to-end verification of EVERY file in manifest
-        for rel_posix, meta in remote_files.items():
+        total_verify = max(1, len(remote_files))
+        last_verify_pct = -1
+        for idx, (rel_posix, meta) in enumerate(remote_files.items(), 1):
             rel_p = validate_rel_posix(rel_posix)
             fp = root / rel_p
             if not fp.is_file():
@@ -389,6 +398,12 @@ def apply_staged_sync(
                 raise RuntimeError(f"Post-apply verification failed: size mismatch {rel_posix}")
             if sha256_file(fp).lower() != str(meta["sha256"]).lower():
                 raise RuntimeError(f"Post-apply verification failed: SHA-256 mismatch {rel_posix}")
+            pct = 35 + int((idx / total_verify) * 63)
+            if pct != last_verify_pct or idx == len(remote_files):
+                last_verify_pct = pct
+                _emit(pct, f"Verifying {idx}/{len(remote_files)} files...")
+
+        _emit(100, "Sync applied and verified.")
 
         # Clean up staging & rollback only after full verification
         shutil.rmtree(stage_root, ignore_errors=True)

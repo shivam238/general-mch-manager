@@ -161,6 +161,7 @@ def load_cluster_config() -> dict[str, Any]:
         "min_ram": str(raw.get("min_ram") or "1536M"),
         "max_ram": str(raw.get("max_ram") or "3584M"),
         "backup_retention": int(raw.get("backup_retention") or 10),
+        "pre_sync_backup": str(raw.get("pre_sync_backup") or "delta"),
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
         "portable_cli": bool(raw.get("portable_cli", False)),
         "peers": raw.get("peers") if isinstance(raw.get("peers"), dict) else {},

@@ -746,6 +746,7 @@ def pull_server_from_cloud(
     *,
     manifest_sha256: str,
     progress_cb: Callable[[int, str], None] | None = None,
+    backup_mode: str | None = None,
 ) -> tuple[bool, str]:
     """Download manifest & changed/missing objects from Azure Blob, verify SHA-256, apply atomically."""
     if not cloud_configured(cfg):
@@ -828,18 +829,27 @@ def pull_server_from_cloud(
             for fut in concurrent.futures.as_completed(futs):
                 fut.result()
 
-    local_world = server_dir / "world"
-    if local_world.is_dir() and to_dl:
-        progress(88, "Creating local safety backup before applying cloud sync...")
+    try:
         from utils import backup_manager
-        backup_manager.create_verified_tar_backup(
+        backup_manager.run_pre_sync_backup(
+            cfg,
             server_dir,
-            cfg["backups_dir"],
-            keep=int(cfg.get("backup_retention", 10)),
+            plan,
+            transfer_id=transfer_id,
+            backup_mode=backup_mode,
+            progress_cb=lambda p, m: progress(85 + int(p * 0.05), m),
         )
+    except Exception as e:
+        return False, f"Pre-sync safety backup failed (local files untouched): {e}"
 
-    progress(92, "Verifying destination hashes and applying update...")
-    ok_apply, apply_msg = apply_staged_sync(server_dir, transfer_id, manifest, plan)
+    progress(90, "Applying update & verifying files...")
+    ok_apply, apply_msg = apply_staged_sync(
+        server_dir,
+        transfer_id,
+        manifest,
+        plan,
+        progress_cb=lambda p, m: progress(90 + int(p * 0.09), m),
+    )
     if not ok_apply:
         return False, apply_msg
     progress(100, apply_msg)
