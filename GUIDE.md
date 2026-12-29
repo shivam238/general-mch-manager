@@ -100,6 +100,8 @@ flowchart LR
 | `mcserver full restart` | Full stop + clean restart preserving current providers (skips backup prompt). |
 
 > Flag aliases: `--no-backup` and `--skip-backup` both skip creating a pre-sync backup during `on` / `pre-start`.
+>
+> **Windows PowerShell tip (`&` in `--cloud-sas` URLs):** PowerShell strips quotes around URLs without spaces before calling `mcserver.cmd`, so `cmd.exe` splits `&sig=...`. Either paste SAS URLs interactively inside `mcserver wizard`, run the command in `cmd.exe`, or invoke `& "$env:LOCALAPPDATA\mc-host-manager\scripts\mcserver.ps1" setup --cloud-sas "..."` (or `mcserver --% setup --cloud-sas "..."`).
 
 ### B. Monitoring & Live Console
 | Command | Description |

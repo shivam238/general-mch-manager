@@ -792,12 +792,28 @@ def print_help_box(os_label: str, *, allow_console: bool = True) -> None:
     max_cmd = max(len(c) for c in all_cmds)
 
     if not ui_is_live():
+        try:
+            cols = shutil.get_terminal_size((100, 24)).columns
+        except Exception:
+            cols = 100
+        plain_w = max(54, cols)
         print(title_text)
         print()
+        cmd_col = max_cmd + 2
         for sec_title, items in groups:
             print(sec_title)
             for cmd, desc in items:
-                print(f"  {cmd:<{max_cmd + 2}}{desc}")
+                if 2 + cmd_col + len(desc) <= plain_w:
+                    print(f"  {cmd:<{cmd_col}}{desc}")
+                elif plain_w - 2 - cmd_col >= 22:
+                    wrapped = _wrap_plain(desc, plain_w - 2 - cmd_col)
+                    print(f"  {cmd:<{cmd_col}}{wrapped[0]}")
+                    for cont in wrapped[1:]:
+                        print(f"  {'':<{cmd_col}}{cont}")
+                else:
+                    print(f"  {cmd}")
+                    for cont in _wrap_plain(desc, max(20, plain_w - 4)):
+                        print(f"    {cont}")
             print()
         return
 

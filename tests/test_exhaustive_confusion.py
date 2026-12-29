@@ -353,7 +353,7 @@ class ExhaustiveConfusionTests(unittest.TestCase):
                 # `--server` with space + caps matches slugified profile in any arg position
                 with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
                     self.assertEqual(mc_cli.main(["status", "--server", "MAIN SMP"]), 0)
-                    self.assertIn(str(srv1), out.getvalue())
+                    self.assertIn(str(srv1.resolve()), out.getvalue())
 
     def test_02_live_legacy_root_agent_survives_multi_server_migration(self) -> None:
         """An already-running legacy root mc_agent.py must keep serving server #1 after setup --new-profile migrates root."""
