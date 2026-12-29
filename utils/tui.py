@@ -305,7 +305,7 @@ def prompt_mode_tui() -> str | None:
                 return None
 
 
-def prompt_providers_tui(default_providers: tuple[str, ...] = ("playit", "tailscale")) -> list[str] | None:
+def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) -> list[str] | None:
     """Interactive multi-select checkbox TUI for crossplay providers."""
     items = [
         ("playit", "Playit.gg", "Public tunnel"),
@@ -313,7 +313,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("playit", "tailsc
         ("azure", "Azure / SSH Relay", "Custom relay_ssh host"),
     ]
     selected = [k in default_providers for k, _, _ in items]
-    cursor = 0
+    cursor = 1 if len(items) > 1 and selected[1] else 0
     warn_msg = ""
     ch = _box_chars()
     lines_drawn = 0
@@ -324,8 +324,9 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("playit", "tailsc
             for idx, (_key, title, desc) in enumerate(items):
                 ptr = f"{CYAN}{BOLD}{ch['ptr']}{RESET}" if idx == cursor else " "
                 mark = f"{GREEN}{BOLD}[{ch['ok']}]{RESET}" if selected[idx] else f"{DIM}[ ]{RESET}"
-                name_fmt = f"{BOLD}{WHITE}{title}{RESET}" if idx == cursor else title
-                rows.append(f"    {ptr} {mark} {name_fmt:<28} {DIM}{desc}{RESET}")
+                padded = f"{title:<19}"
+                name_fmt = f"{BOLD}{WHITE}{padded}{RESET}" if idx == cursor else padded
+                rows.append(f"    {ptr} {mark} {name_fmt} {DIM}{desc}{RESET}")
             rows.append("")
             if chosen_names:
                 rows.append(f"  {DIM}Selected:{RESET} {GREEN}{', '.join(chosen_names)}{RESET}")
@@ -339,7 +340,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("playit", "tailsc
                 f"  {DIM}Up/Down Navigate   Space Toggle   A Select All{RESET}",
                 f"  {DIM}N Clear All        Enter Confirm  Esc Cancel{RESET}",
             ])
-            lines = box_lines("MC SERVER • CROSSPLAY", rows, width=62)
+            lines = box_lines("MC SERVER • CROSSPLAY", rows, width=68)
             lines_drawn = _redraw_lines(lines_drawn, lines)
             warn_msg = ""
 

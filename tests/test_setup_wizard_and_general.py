@@ -322,12 +322,17 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
         self.assertEqual(len(vis_widths), 1)
         self.assertTrue(any("MC SERVER • TEST" in ln for ln in lines))
 
-        keys = iter(["DOWN", "SPACE", "ENTER"])  # default playit+tailscale -> toggle tailscale off -> confirm playit only
+        with mock.patch.object(tui, "read_key", side_effect=lambda: "ENTER"), \
+             mock.patch.object(tui, "ui_is_live", return_value=False), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(tui.prompt_providers_tui(), ["tailscale"])
+
+        keys = iter(["UP", "SPACE", "ENTER"])  # default tailscale (cursor=1) -> up to playit -> toggle on -> playit+tailscale
         with mock.patch.object(tui, "read_key", side_effect=lambda: next(keys)), \
              mock.patch.object(tui, "ui_is_live", return_value=False), \
              mock.patch("sys.stdout", new_callable=io.StringIO):
             picked = tui.prompt_providers_tui()
-            self.assertEqual(picked, ["playit"])
+            self.assertEqual(picked, ["playit", "tailscale"])
 
         cancel_keys = iter(["A", "N", "ESC"])
         with mock.patch.object(tui, "read_key", side_effect=lambda: next(cancel_keys)), \
