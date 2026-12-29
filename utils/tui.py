@@ -239,6 +239,44 @@ def read_key(timeout: float | None = None) -> str:
             time.sleep(0.02)
 
     import select
+    fd = sys.stdin.fileno()
+    r, _, _ = select.select([fd], [], [], timeout)
+    if not r:
+        return ""
+    b1 = os.read(fd, 1)
+    if not b1:
+        return "EOF"
+    if b1 == b"\x03":
+        return "CTRL_C"
+    if b1 == b"\x1b":
+        r2, _, _ = select.select([fd], [], [], 0.05)
+        if not r2:
+            return "ESC"
+        b2 = os.read(fd, 1)
+        if b2 in (b"[", b"O"):
+            r3, _, _ = select.select([fd], [], [], 0.05)
+            if not r3:
+                return "ESC"
+            b3 = os.read(fd, 1)
+            return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}.get(b3, "")
+        return "ESC"
+    if b1 in (b"\r", b"\n"):
+        return "ENTER"
+    if b1 == b" ":
+        return "SPACE"
+    ch = b1.decode("utf-8", errors="ignore").upper()
+    if ch in ("K", "W"):
+        return "UP"
+    if ch in ("J", "S"):
+        return "DOWN"
+    return ch
+
+
+@contextmanager
+def _terminal_cbreak() -> Iterator[None]:
+    if os.name == "nt" or not ui_is_live():
+        yield
+        return
     import termios
     import tty
 
@@ -246,36 +284,7 @@ def read_key(timeout: float | None = None) -> str:
     old = termios.tcgetattr(fd)
     try:
         tty.setcbreak(fd)
-        r, _, _ = select.select([fd], [], [], timeout)
-        if not r:
-            return ""
-        b1 = os.read(fd, 1)
-        if not b1:
-            return "EOF"
-        if b1 == b"\x03":
-            return "CTRL_C"
-        if b1 == b"\x1b":
-            r2, _, _ = select.select([fd], [], [], 0.05)
-            if not r2:
-                return "ESC"
-            b2 = os.read(fd, 1)
-            if b2 in (b"[", b"O"):
-                r3, _, _ = select.select([fd], [], [], 0.05)
-                if not r3:
-                    return "ESC"
-                b3 = os.read(fd, 1)
-                return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}.get(b3, "")
-            return "ESC"
-        if b1 in (b"\r", b"\n"):
-            return "ENTER"
-        if b1 == b" ":
-            return "SPACE"
-        ch = b1.decode("utf-8", errors="ignore").upper()
-        if ch in ("K", "W"):
-            return "UP"
-        if ch in ("J", "S"):
-            return "DOWN"
-        return ch
+        yield
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -320,7 +329,7 @@ def prompt_mode_tui() -> str | None:
     cursor = 0
     ch = _box_chars()
     lines_drawn = 0
-    with _hidden_cursor():
+    with _hidden_cursor(), _terminal_cbreak():
         while True:
             rows = ["", f"  {BOLD}Select your server hosting mode{RESET}", ""]
             for idx, (_key, title, desc) in enumerate(options):
@@ -366,7 +375,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
     warn_msg = ""
     ch = _box_chars()
     lines_drawn = 0
-    with _hidden_cursor():
+    with _hidden_cursor(), _terminal_cbreak():
         while True:
             chosen_names = [title for idx, (_, title, _) in enumerate(items) if selected[idx]]
             rows = ["", f"  {BOLD}Select your hosting providers{RESET}", ""]
@@ -467,7 +476,7 @@ def run_with_live_box(
 
     tick = 0
     lines_drawn = 0
-    with _hidden_cursor():
+    with _hidden_cursor(), _terminal_cbreak():
         while not box_res["done"]:
             elapsed = time.monotonic() - t0
             footer = f"  {render_pulse_bar(tick, width=28)}   {DIM}Elapsed: {elapsed:5.1f}s{RESET}"
@@ -519,7 +528,7 @@ def run_with_progress_box(
 
     tick = 0
     lines_drawn = 0
-    with _hidden_cursor():
+    with _hidden_cursor(), _terminal_cbreak():
         while True:
             with state_lock:
                 done = bool(prog["done"])
