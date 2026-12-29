@@ -48,7 +48,7 @@ from utils.cluster_state import (
 )
 from utils.handover import perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, wait_for_minecraft_stopped
-from utils.providers_win import collect_tailscale_info, get_lan_ipv4
+from utils.providers_win import _systemd_playit_active, collect_tailscale_info, get_lan_ipv4, has_systemd_playit
 
 
 def _agent_base_url(cfg: dict[str, Any]) -> str:
@@ -717,6 +717,12 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
             print(f"Unknown mode '{args[0]}'. Use local, crossplay, or public.", file=sys.stderr)
             return 2
 
+    if "playit" in providers and has_systemd_playit() and sys.stdin.isatty():
+        chk = subprocess.run(["sudo", "-n", "systemctl", "status", "playit.service"], capture_output=True, timeout=4, check=False)
+        if chk.returncode != 0:
+            print("[INFO] playit.service requires sudo authentication to start...")
+            subprocess.run(["sudo", "-v"], check=False)
+
     ok_ag, msg_ag = ensure_local_agent(cfg)
     if not ok_ag:
         print(f"[FAIL] {msg_ag}", file=sys.stderr)
@@ -746,6 +752,12 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
 
 
 def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int:
+    if has_systemd_playit() and _systemd_playit_active() and sys.stdin.isatty():
+        chk = subprocess.run(["sudo", "-n", "systemctl", "status", "playit.service"], capture_output=True, timeout=4, check=False)
+        if chk.returncode != 0:
+            print("[INFO] Stopping playit.service requires sudo authentication...")
+            subprocess.run(["sudo", "-v"], check=False)
+
     ok_ag, msg_ag = ensure_local_agent(cfg)
     if not ok_ag:
         print(f"[FAIL] {msg_ag}", file=sys.stderr)

@@ -131,6 +131,40 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 cfg["enabled"] = False
                 save_cluster_config(cfg)
 
+    def test_linux_systemd_playit_service_start_stop(self):
+        from utils import providers_win
+
+        pm = providers_win.WindowsProviderManager()
+        active_state = {"running": False}
+
+        def fake_run(cmd, **_kwargs):
+            r = mock.Mock()
+            if cmd[:3] == ["sudo", "-n", "systemctl"]:
+                if cmd[3] == "start":
+                    active_state["running"] = True
+                    r.returncode, r.stdout, r.stderr = 0, "", ""
+                elif cmd[3] == "stop":
+                    active_state["running"] = False
+                    r.returncode, r.stdout, r.stderr = 0, "", ""
+            elif cmd[:2] == ["playit", "status"]:
+                r.returncode, r.stdout, r.stderr = 0, "tunnel: example-mc.tun.ply.gg\n", ""
+            else:
+                r.returncode, r.stdout, r.stderr = 0, "", ""
+            return r
+
+        with mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
+             mock.patch.object(providers_win, "_systemd_playit_active", side_effect=lambda: active_state["running"]), \
+             mock.patch.object(providers_win.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(providers_win.shutil, "which", return_value="/usr/bin/playit"):
+            ok, msg = pm.start_playit({"providers": {}})
+            self.assertTrue(ok, msg)
+            self.assertIn("example-mc.tun.ply.gg", msg)
+            self.assertTrue(active_state["running"])
+
+            ok_s, msg_s = pm.stop_playit()
+            self.assertTrue(ok_s, msg_s)
+            self.assertFalse(active_state["running"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

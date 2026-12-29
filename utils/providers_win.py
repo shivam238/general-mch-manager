@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -118,8 +119,63 @@ def find_playit_exe(cfg: dict[str, Any]) -> str | None:
     return None
 
 
+def has_systemd_playit() -> bool:
+    if platform.system() != "Linux":
+        return False
+    selected = Path("/opt/playit/share/init/selected-manager")
+    if selected.is_file():
+        try:
+            if selected.read_text(encoding="utf-8", errors="replace").strip() == "systemd":
+                return True
+        except Exception:
+            pass
+    return (
+        Path("/usr/lib/systemd/system/playit.service").is_file()
+        or Path("/etc/systemd/system/playit.service").is_file()
+    )
+
+
+def _systemd_playit_active() -> bool:
+    try:
+        r = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "playit.service"],
+            timeout=5,
+            check=False,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _query_systemd_playit_address(fallback: str = "") -> str:
+    if shutil.which("playit"):
+        try:
+            r = subprocess.run(
+                ["playit", "status"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            m = re.search(r"([a-zA-Z0-9.-]+\.(?:ply\.gg|joinmc\.link)(?::\d+)?)", r.stdout or "")
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+    log_path = Path("/var/log/playit/playit.log")
+    try:
+        if log_path.is_file():
+            txt = log_path.read_text(encoding="utf-8", errors="replace")
+            matches = re.findall(r"([a-zA-Z0-9.-]+\.(?:ply\.gg|joinmc\.link)(?::\d+)?)", txt)
+            if matches:
+                return matches[-1]
+    except Exception:
+        pass
+    return fallback
+
+
 class WindowsProviderManager:
-    """Manages machine-local Windows providers (Playit.gg, Tailscale check, optional scoped SSH relay)."""
+    """Manages machine-local providers (Playit.gg CLI or Linux systemd service, Tailscale check, optional SSH relay)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -131,6 +187,35 @@ class WindowsProviderManager:
     def start_playit(self, cfg: dict[str, Any]) -> tuple[bool, str]:
         prov = cfg.get("providers") or {}
         fallback_addr = str(prov.get("playit_address") or "").strip()
+
+        if has_systemd_playit():
+            if not _systemd_playit_active():
+                try:
+                    r = subprocess.run(
+                        ["sudo", "-n", "systemctl", "start", "playit.service"],
+                        capture_output=True,
+                        text=True,
+                        stdin=subprocess.DEVNULL,
+                        timeout=15,
+                        check=False,
+                    )
+                except Exception as e:
+                    return False, f"Failed to start playit.service: {e}"
+                if r.returncode != 0:
+                    err = (r.stderr or r.stdout or "").strip()
+                    if any(w in err.lower() for w in ("password", "authentication", "sudo")):
+                        return False, "Playit requires sudo auth. Run 'sudo systemctl start playit.service' or run interactively with sudo."
+                    return False, f"playit.service start failed: {err or f'exit {r.returncode}'}"
+                for _ in range(20):
+                    if _systemd_playit_active():
+                        break
+                    time.sleep(0.5)
+                if not _systemd_playit_active():
+                    return False, "playit.service did not reach active state within 10s."
+            addr = _query_systemd_playit_address(fallback_addr)
+            with self._lock:
+                self.playit_address = addr
+            return True, f"Playit service active ({addr or 'check playit status'})"
 
         with self._lock:
             if self.playit_proc is not None and self.playit_proc.poll() is None:
@@ -186,6 +271,21 @@ class WindowsProviderManager:
         return True, f"Playit active ({addr})"
 
     def stop_playit(self) -> tuple[bool, str]:
+        if has_systemd_playit() and _systemd_playit_active():
+            try:
+                r = subprocess.run(
+                    ["sudo", "-n", "systemctl", "stop", "playit.service"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+                if r.returncode == 0:
+                    return True, "playit.service stopped"
+                return False, f"Could not stop playit.service: {(r.stderr or r.stdout or '').strip()}"
+            except Exception as e:
+                return False, f"Could not stop playit.service: {e}"
         with self._lock:
             proc = self.playit_proc
             self.playit_proc = None
@@ -327,7 +427,9 @@ class WindowsProviderManager:
         ts = collect_tailscale_info()
         mc_port = int(cfg.get("mc_port") or 25565)
         vc_port = int(cfg.get("voicechat_port") or 24454)
-        playit_running = self.playit_proc is not None and self.playit_proc.poll() is None
+        playit_running = (self.playit_proc is not None and self.playit_proc.poll() is None) or (
+            has_systemd_playit() and _systemd_playit_active()
+        )
         relay_running = self.relay_proc is not None and self.relay_proc.poll() is None
         return {
             "playit_running": playit_running,
