@@ -651,6 +651,22 @@ def peer_endpoints(cfg: dict[str, Any], peer_id: str) -> list[str]:
     return endpoints
 
 
+def _short_net_err(exc: Exception) -> str:
+    """Summarize socket/requests errors concisely without raw urllib3 object dumps."""
+    raw = str(exc or "")
+    low = raw.lower()
+    if "timed out" in low or "timeout" in low:
+        return "timed out"
+    if "connection refused" in low or "actively refused" in low or "10061" in low or "errno 111" in low:
+        return "connection refused"
+    if "name or service not known" in low or "getaddrinfo failed" in low or "nodename nor servname" in low:
+        return "host unresolved"
+    if "no route to host" in low or "network is unreachable" in low:
+        return "unreachable"
+    first = raw.splitlines()[0].strip() if raw else exc.__class__.__name__
+    return (first[:60] + "...") if len(first) > 63 else first
+
+
 def query_peer_status(
     cfg: dict[str, Any],
     peer_id: str,
@@ -680,7 +696,7 @@ def query_peer_status(
                     return True, "OK", data
             errs.append(f"{ep}: HTTP {r.status_code}")
         except Exception as e:
-            errs.append(f"{ep}: {e}")
+            errs.append(f"{ep}: {_short_net_err(e)}")
     return False, f"Peer '{peer_id}' unreachable ({'; '.join(errs) or 'no response'})", {}
 
 

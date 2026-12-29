@@ -91,6 +91,26 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertIn("socket exploded", rows[1][2])
         self.assertFalse(rows[2][1])
 
+        # Verify query_peer_status formats raw urllib3/socket tracebacks concisely
+        cfg_err = {
+            "node_id": "self-node",
+            "cluster_secret": "s" * 64,
+            "peers": {"p1": {"endpoints": ["100.1.2.3:7842", "192.168.1.5:7842"], "port": 7842}},
+        }
+        with mock.patch.object(
+            cluster_state.requests,
+            "get",
+            side_effect=[
+                ConnectionError("HTTPConnectionPool(host='100.1.2.3', port=7842): ConnectTimeoutError(<HTTPConnection at 0x1234>, 'timed out')"),
+                ConnectionError("[Errno 111] Connection refused"),
+            ],
+        ):
+            ok_q, msg_q, _ = cluster_state.query_peer_status(cfg_err, "p1")
+        self.assertFalse(ok_q)
+        self.assertIn("100.1.2.3:7842: timed out", msg_q)
+        self.assertIn("192.168.1.5:7842: connection refused", msg_q)
+        self.assertNotIn("HTTPConnectionPool", msg_q)
+
     def test_evaluate_local_start_safety_all_branches(self):
         from utils import cluster_state
 

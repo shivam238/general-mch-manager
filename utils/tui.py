@@ -727,7 +727,15 @@ def print_status_box(
                 for extra in chunks[1:]:
                     p_rows.append(f"{' ' * len(prefix_plain)}{extra}")
             else:
-                p_rows.extend(_kv_wrapped_rows(f"{ch['skip']} {pid}:", f"OFFLINE / UNREACHABLE ({msg_p})", inner_width=inner, label_col=max(16, len(pid) + 4), value_prefix=RED, value_suffix=RESET))
+                detail = str(msg_p or "")
+                prefix_strip = f"Peer '{pid}' unreachable "
+                if detail.startswith(prefix_strip):
+                    detail = detail[len(prefix_strip):].strip("()")
+                is_auth_err = "http 401" in detail.lower() or "http 403" in detail.lower()
+                col = RED if is_auth_err else YELLOW
+                tag = "AUTH ERROR" if is_auth_err else "OFFLINE"
+                summary = f"{tag} ({detail})" if detail else tag
+                p_rows.extend(_kv_wrapped_rows(f"{ch['skip']} {pid}:", summary, inner_width=inner, label_col=max(16, len(pid) + 5), value_prefix=col, value_suffix=RESET))
         sections.append(p_rows)
 
     print()
