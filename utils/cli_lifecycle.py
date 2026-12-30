@@ -15,6 +15,10 @@ def _cli():
     return mod
 
 
+def _is_windows() -> bool:
+    return _cli().os.name == "nt"
+
+
 def _normalize_providers(args_list: list[str]) -> list[str]:
     if not args_list:
         return []
@@ -538,7 +542,7 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
 def _build_console_child_cmd(cfg: dict[str, Any], *, server_override: str = "") -> tuple[list[str], dict[str, str]]:
     c = _cli()
     py_exe = c.sys.executable
-    if c.os.name == "nt" and py_exe.lower().endswith("pythonw.exe"):
+    if _is_windows() and py_exe.lower().endswith("pythonw.exe"):
         pe = Path(py_exe).with_name("python.exe")
         if pe.is_file():
             py_exe = str(pe)
@@ -559,7 +563,7 @@ def _open_console_window(cfg: dict[str, Any], *, server_override: str = "") -> t
     child_cmd, child_env = _build_console_child_cmd(cfg, server_override=server_override)
     repo_dir = str(Path(c.__file__).resolve().parent)
 
-    if c.os.name == "nt":
+    if _is_windows():
         try:
             cflags = getattr(c.subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
             c.subprocess.Popen(
@@ -627,7 +631,7 @@ def cmd_win_console(
         print("[FAIL] Minecraft server is not running.", file=sys.stderr)
         return 1
 
-    has_gui = (c.os.name == "nt") or bool(c.os.environ.get("DISPLAY") or c.os.environ.get("WAYLAND_DISPLAY"))
+    has_gui = _is_windows() or bool(c.os.environ.get("DISPLAY") or c.os.environ.get("WAYLAND_DISPLAY"))
     want_window = (not inline) and (force_window or (has_gui and c.sys.stdin.isatty() and c.sys.stdout.isatty()))
     if want_window:
         ok_win, msg_win = _open_console_window(cfg, server_override=server_override)
@@ -636,7 +640,7 @@ def cmd_win_console(
             return 0
         print(f"[WARN] Could not open separate console window ({msg_win}); attaching inline.")
 
-    if c.os.name == "nt":
+    if _is_windows():
         try:
             import ctypes
             ctypes.windll.kernel32.SetConsoleTitleW(
