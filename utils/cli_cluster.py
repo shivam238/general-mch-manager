@@ -381,10 +381,18 @@ def cmd_sync_push(cfg: dict[str, Any], rest: list[str]) -> int:
         print(f"[FAIL] Cloud coordinator unreachable: {msg_cs}", file=sys.stderr)
         return 1
     c_owner = str(cstate.get("owner_id") or "")
+    c_sync = str(cstate.get("sync_state") or "")
     if c_owner and c_owner != cfg["node_id"] and cstate.get("mc_state") == "running":
         print(f"[FAIL] Refused: {c_owner} is currently running Minecraft.", file=sys.stderr)
         return 1
-    if c_owner and c_owner != cfg["node_id"] and cstate.get("sync_state") == "synced" and "--force-seed" not in rest:
+    if c_owner and c_owner != cfg["node_id"] and c_sync != "synced":
+        print(
+            f"[FAIL] Refused: '{c_owner}' holds unsynced state ({c_sync or 'dirty'}). "
+            "Have them finish uploading or run 'mcserver recover --confirm-peer-offline' if confirmed offline.",
+            file=sys.stderr,
+        )
+        return 1
+    if c_owner and c_owner != cfg["node_id"] and c_sync == "synced" and "--force-seed" not in rest:
         print(f"[FAIL] Cloud already holds synced state from '{c_owner}'. Use 'mcserver on' to pull, or '--force-seed' if you are intentionally seeding.", file=sys.stderr)
         return 1
     c._set_local_operation(cfg, "pushing_cloud", "Pushing server state to Cloud")

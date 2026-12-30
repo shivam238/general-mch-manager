@@ -1959,6 +1959,155 @@ class RemainingCoverageTests(unittest.TestCase):
                 self.assertEqual(seen_posts[0][3], {"new_secret": new_cfg["cluster_secret"]})
                 self.assertIn("Rotated shared cluster_secret", out_buf.getvalue())
 
+    def test_dirty_cloud_owner_blocks_non_owner_sync_push_and_worker_mark_synced(self):
+        import io
+        import mc_cli
+        from utils.cluster_state import save_cluster_config
+
+        # 1. CLI guard: cmd_sync_push MUST refuse non-owner when Cloud state is (stopped, dirty), even with --force-seed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            srv.mkdir()
+            st = root / "state"
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "demo-smp",
+                    "cluster_secret": "b" * 64,
+                    "node_id": "host-b",
+                    "node_name": "HostB",
+                    "server_dir": str(srv),
+                    "coordinator_url": "https://coord.example",
+                    "cloud_coordinator_url": "https://coord.example",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=1",
+                })
+                dirty_state = {
+                    "epoch": 4,
+                    "owner_id": "host-a",
+                    "owner_name": "HostA",
+                    "mc_state": "stopped",
+                    "sync_state": "dirty",
+                    "manifest_sha256": "0" * 64,
+                }
+                for extra_args in ([], ["--force-seed"]):
+                    with mock.patch.object(mc_cli, "inspect_minecraft_runtime", return_value={"running": False}), \
+                         mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(True, "ok", dict(dirty_state))), \
+                         mock.patch.object(mc_cli, "push_server_to_cloud", side_effect=AssertionError("must not upload when dirty owner exists")), \
+                         mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf:
+                        rc = mc_cli.main(["sync-push", *extra_args])
+                    self.assertEqual(rc, 1)
+                    self.assertIn("unsynced state (dirty)", err_buf.getvalue().lower())
+
+        # 2. Worker DO logic (cloudflare_worker/worker.js): A(stopped, dirty) blocks B mark-synced with 409,
+        #    while A retrying mark-synced or B after 'recover --confirm-peer-offline' succeeds (200)
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required to verify cloudflare_worker/worker.js")
+        worker_js = REPO_ROOT / "cloudflare_worker" / "worker.js"
+        with tempfile.TemporaryDirectory() as jtmp:
+            raw_worker = worker_js.read_text(encoding="utf-8")
+            mjs_src = raw_worker.replace(
+                'import { DurableObject } from "cloudflare:workers";',
+                'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }',
+            )
+            (Path(jtmp) / "worker_test.mjs").write_text(mjs_src, encoding="utf-8")
+            driver = Path(jtmp) / "driver.mjs"
+            driver.write_text(
+                r"""
+import assert from 'node:assert/strict';
+import { ClusterLockDO } from './worker_test.mjs';
+
+let savedPayload = null;
+const nonces = new Map();
+const mockCtx = {
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {
+    sql: {
+      exec(sql, ...args) {
+        const s = sql.trim();
+        if (s.startsWith('CREATE TABLE')) return { toArray: () => [] };
+        if (s.startsWith('SELECT payload FROM cluster_state')) {
+          return { toArray: () => (savedPayload === null ? [] : [{ payload: savedPayload }]) };
+        }
+        if (s.startsWith('INSERT OR REPLACE INTO cluster_state')) {
+          savedPayload = args[0];
+          return { toArray: () => [] };
+        }
+        if (s.startsWith('DELETE FROM seen_nonces')) {
+          for (const [k, v] of nonces.entries()) {
+            if (v < args[0]) nonces.delete(k);
+          }
+          return { toArray: () => [] };
+        }
+        if (s.startsWith('SELECT 1 FROM seen_nonces')) {
+          return { toArray: () => (nonces.has(args[0]) ? [{ '1': 1 }] : []) };
+        }
+        if (s.startsWith('INSERT INTO seen_nonces')) {
+          nonces.set(args[0], args[1]);
+          return { toArray: () => [] };
+        }
+        return { toArray: () => [] };
+      }
+    }
+  }
+};
+
+const doObj = new ClusterLockDO(mockCtx, {});
+async function callDo(action, body) {
+  const req = new Request(`https://worker.test/demo/${action}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const resp = await doObj.fetch(req);
+  return { status: resp.status, data: await resp.json() };
+}
+
+// 1. A starts -> running, dirty
+let r = await callDo('acquire', { requester_id: 'host-a', requester_name: 'HostA', expected_epoch: 0 });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.owner_id, 'host-a');
+assert.equal(r.data.state.sync_state, 'dirty');
+
+// 2. A stops Minecraft before upload finishes -> stopped, dirty
+r = await callDo('mark-stopped', { node_id: 'host-a' });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.mc_state, 'stopped');
+assert.equal(r.data.state.sync_state, 'dirty');
+
+// 3. B tries sync-push (mark-synced) -> MUST be rejected 409!
+r = await callDo('mark-synced', { node_id: 'host-b', node_name: 'HostB', manifest_sha256: 'b'.repeat(64) });
+assert.equal(r.status, 409);
+assert.match(r.data.msg, /unsynced/i);
+assert.equal(r.data.state.owner_id, 'host-a');
+assert.equal(r.data.state.sync_state, 'dirty');
+
+// 4. A retries upload -> mark-synced as owner succeeds (200)
+r = await callDo('mark-synced', { node_id: 'host-a', node_name: 'HostA', manifest_sha256: 'a'.repeat(64) });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.owner_id, 'host-a');
+assert.equal(r.data.state.sync_state, 'synced');
+
+// 5. Reset to A stopped+dirty, then B runs explicit recover -> B can mark-synced cleanly
+r = await callDo('acquire', { requester_id: 'host-a', requester_name: 'HostA', expected_epoch: r.data.state.epoch });
+assert.equal(r.status, 200);
+r = await callDo('mark-stopped', { node_id: 'host-a' });
+assert.equal(r.status, 200);
+r = await callDo('recover', { requester_id: 'host-b', requester_name: 'HostB', confirm_peer_offline: true });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.owner_id, 'host-b');
+assert.equal(r.data.state.sync_state, 'synced');
+r = await callDo('mark-synced', { node_id: 'host-b', node_name: 'HostB', manifest_sha256: 'c'.repeat(64) });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.owner_id, 'host-b');
+console.log('WORKER_DO_LOCK_OK');
+""",
+                encoding="utf-8",
+            )
+            r_node = subprocess.run([node_bin, str(driver)], capture_output=True, text=True, check=False)
+            self.assertEqual(r_node.returncode, 0, r_node.stdout + "\n" + r_node.stderr)
+            self.assertIn("WORKER_DO_LOCK_OK", r_node.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

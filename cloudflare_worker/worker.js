@@ -266,10 +266,15 @@ export class ClusterLockDO extends DurableObject {
       if (!nodeId || !manifestSha) {
         return jsonResp({ ok: false, msg: "node_id and manifest_sha256 required" }, 400);
       }
-      if (state.epoch > 0 && state.owner_id && state.owner_id !== nodeId && state.mc_state === "running") {
+      if (
+        state.epoch > 0 &&
+        state.owner_id &&
+        state.owner_id !== nodeId &&
+        (state.mc_state === "running" || state.sync_state !== "synced")
+      ) {
         return jsonResp({
           ok: false,
-          msg: `Refused mark-synced: active owner is ${state.owner_id}`,
+          msg: `Refused mark-synced: ${state.owner_id} owns ${state.mc_state === "running" ? "running" : `unsynced (${state.sync_state || "dirty"})`} state`,
           state,
         }, 409);
       }
