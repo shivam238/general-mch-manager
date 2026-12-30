@@ -281,14 +281,30 @@ class RemainingCoverageTests(unittest.TestCase):
             dirs = backup_manager.get_world_dirs(srv)
             self.assertEqual(dirs[:3], ["my_custom_world", "my_custom_world_nether", "my_custom_world_the_end"])
 
-            # Legacy zip backup & restore
+            # Legacy zip backup & atomic staged restore (preserves extra world dims & intact on failure)
+            (srv / "my_custom_world_nether").mkdir()
+            (srv / "my_custom_world_nether" / "nether.dat").write_bytes(b"KEEP_NETHER")
             zpath = backup_manager.create_timestamped_backup(srv, bkp, keep=2)
             self.assertIsNotNone(zpath)
             assert zpath is not None
             self.assertTrue(zipfile.is_zipfile(zpath))
+
+            # Build a zip containing ONLY my_custom_world/ so my_custom_world_nether/ MUST survive restore
+            only_overworld_zip = bkp / "overworld-only.zip"
+            with zipfile.ZipFile(only_overworld_zip, "w") as zf:
+                zf.write(srv / "my_custom_world" / "level.dat", arcname="my_custom_world/level.dat")
+
             (srv / "my_custom_world" / "level.dat").write_bytes(b"BROKEN")
-            self.assertTrue(backup_manager.restore_backup(zpath, srv))
+            self.assertTrue(backup_manager.restore_backup(only_overworld_zip, srv))
             self.assertEqual((srv / "my_custom_world" / "level.dat").read_bytes(), b"CUSTOM_WORLD")
+            self.assertEqual((srv / "my_custom_world_nether" / "nether.dat").read_bytes(), b"KEEP_NETHER")
+
+            # Simulated extraction failure mid-restore MUST leave existing world untouched & clean staging
+            (srv / "my_custom_world" / "level.dat").write_bytes(b"PRE_FAIL_STATE")
+            with mock.patch("zipfile.ZipFile.extractall", side_effect=OSError("No space left")):
+                self.assertFalse(backup_manager.restore_backup(zpath, srv))
+            self.assertEqual((srv / "my_custom_world" / "level.dat").read_bytes(), b"PRE_FAIL_STATE")
+            self.assertEqual(list(srv.glob(".zip-restore-*")), [])
 
             # Missing/malformed checksum refusal
             arc = backup_manager.create_verified_tar_backup(srv, bkp, keep=2)

@@ -1403,26 +1403,81 @@ def restore_backup(
     server_path = Path(server_dir).expanduser().resolve()
     if not p.exists() or not p.is_file():
         return False
+    stage_root: Path | None = None
+    rollback_root: Path | None = None
     try:
         cb = progress_cb if progress_cb is not None else (lambda *_: None)
         cb(10, "Reading backup archive...")
         world_dirs = get_world_dirs(server_path)
+        server_path.mkdir(parents=True, exist_ok=True)
+        stamp = f"{os.getpid()}-{int(time.time() * 1000)}"
+        stage_root = server_path / f".zip-restore-stage-{stamp}"
+        rollback_root = server_path / f".zip-restore-rollback-{stamp}"
+        if stage_root.exists():
+            safe_rmtree(stage_root)
+        if rollback_root.exists():
+            safe_rmtree(rollback_root)
+
         with zipfile.ZipFile(p, "r") as zf:
-            members = zf.namelist()
-            world_members = [m for m in members if any(m.startswith(w + "/") for w in world_dirs)]
-            if not world_members:
+            infos = zf.infolist()
+            world_infos = [
+                info for info in infos
+                if any(info.filename.startswith(w + "/") for w in world_dirs)
+            ]
+            if not world_infos:
                 return False
-            for m in world_members:
-                dest = (server_path / m).resolve()
-                if dest != server_path and server_path not in dest.parents:
+            stage_resolved = stage_root.resolve()
+            for info in world_infos:
+                rel_name = info.filename
+                if rel_name.startswith("/") or "\\" in rel_name or ".." in Path(rel_name).parts:
                     return False
-            for w in world_dirs:
-                target = server_path / w
-                if target.exists():
-                    safe_rmtree(target)
-            cb(40, "Extracting backup...")
-            zf.extractall(server_path, members=world_members)
+                # Reject Unix symlinks inside zip archives (external_attr upper 16 bits == S_IFLNK 0120000)
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    return False
+                dest = (stage_resolved / rel_name).resolve()
+                if dest != stage_resolved and stage_resolved not in dest.parents:
+                    return False
+
+            stage_root.mkdir(parents=True, exist_ok=True)
+            cb(40, "Extracting backup to staging...")
+            zf.extractall(stage_root, members=[info.filename for info in world_infos])
+
+        present_worlds = [w for w in world_dirs if (stage_root / w).is_dir()]
+        if not present_worlds:
+            return False
+
+        cb(80, "Swapping verified world directories...")
+        rollback_root.mkdir(parents=True, exist_ok=True)
+        swapped: list[str] = []
+        moved_old: list[str] = []
+        try:
+            for w in present_worlds:
+                src_w = stage_root / w
+                dst_w = server_path / w
+                bak_w = rollback_root / w
+                if dst_w.exists():
+                    os.replace(dst_w, bak_w)
+                    moved_old.append(w)
+                os.replace(src_w, dst_w)
+                swapped.append(w)
+        except Exception:
+            for w in reversed(swapped):
+                dst_w = server_path / w
+                if dst_w.exists():
+                    safe_rmtree(dst_w)
+            for w in moved_old:
+                bak_w = rollback_root / w
+                dst_w = server_path / w
+                if bak_w.exists() and not dst_w.exists():
+                    os.replace(bak_w, dst_w)
+            raise
+
         cb(100, "Backup restored.")
         return True
     except Exception:
         return False
+    finally:
+        if stage_root is not None and stage_root.exists():
+            safe_rmtree(stage_root)
+        if rollback_root is not None and rollback_root.exists():
+            safe_rmtree(rollback_root)

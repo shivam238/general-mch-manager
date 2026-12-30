@@ -67,6 +67,7 @@ flowchart LR
   - Local agent control routes (`/v1/local/*`) require a user-only local token (`X-MC-Local-Token`), reject browser `Origin` headers, and validate loopback `Host` headers to prevent browser CSRF and DNS rebinding attacks.
   - Invited Windows friends have `mcserver console` disabled by default (`allow_console: false`) unless explicitly enabled (`--allow-friends-console`).
   - `mcserver kick <node_id>` revokes peer access and rotates `cluster_secret` across remaining online peers; `mcserver leave` cleanly disconnects a host without deleting local worlds.
+  - **Treat Invite Tokens Like Passwords:** `MCHOST-PAIR-v1:...` tokens contain your shared `cluster_secret` (and Azure Blob SAS link if Cloud Mode is enabled). Anyone with the token can join and access cluster files—share only over private DM and never post publicly. If leaked, run `mcserver kick <id>` (to rotate `cluster_secret`) and rotate your Cloud SAS/secret.
   - **Only invite people you fully trust:** Synced `mods/` and `plugins/` contain executable JVM code run automatically on every host that starts the server.
 
 ---
@@ -101,7 +102,7 @@ You don't need to clone or extract the whole repository. Just download **one fil
 
 ### Next: Create or Join a Cluster
 
-- **Primary Host:** Pick **`[1] Create a NEW shared Minecraft server cluster`** in `mcserver wizard`, confirm your server directory/JAR/ports, and send the generated command to your friends:
+- **Primary Host:** Pick **`[1] Create a NEW shared Minecraft server cluster`** in `mcserver wizard`, confirm your server directory/JAR/ports, and send the generated command **via private DM only** *(the token holds your cluster secret & Cloud SAS URL — treat it like a password)*:
   ```bash
   mcserver pair-join "MCHOST-PAIR-v1:..."
   ```
