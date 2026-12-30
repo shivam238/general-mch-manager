@@ -1,0 +1,500 @@
+"""Pairing, peer management, kick/secret rotation, and cluster leave commands."""
+from __future__ import annotations
+
+import base64
+import getpass
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _cli():
+    mod = sys.modules.get("mc_cli")
+    if mod is None:
+        import mc_cli as mod  # pragma: no cover
+    return mod
+
+
+def _detect_local_endpoints(port: int) -> list[str]:
+    eps: list[str] = []
+    if os.environ.get("MC_PAIR_SKIP_AUTO_IP", "") == "1":
+        return eps
+    c = _cli()
+    ts = c.collect_tailscale_info()
+    if ts.get("ipv4") and f"{ts['ipv4']}:{port}" not in eps:
+        eps.append(f"{ts['ipv4']}:{port}")
+    lan = c.get_lan_ipv4()
+    if lan and lan != "127.0.0.1" and f"{lan}:{port}" not in eps:
+        eps.append(f"{lan}:{port}")
+    return eps
+
+
+def cmd_pair_init(cfg: dict[str, Any], args) -> int:
+    c = _cli()
+    default_user = getpass.getuser() or socket.gethostname()
+    my_name = args.my_name or cfg.get("node_name") or default_user
+    my_id = args.my_id or cfg.get("node_id") or f"{my_name.lower()}-{'win11' if os.name == 'nt' else 'linux'}"
+    port = int(args.port or cfg.get("agent_port") or 7842)
+    secret = cfg.get("cluster_secret") or c.generate_cluster_secret()
+
+    append_mode = bool(getattr(args, "append", False) or getattr(args, "invite", False))
+    universal_invite = bool(getattr(args, "invite", False)) or (
+        not args.peer_id and not args.peer_name and not args.peer_ip
+    )
+
+    my_endpoints: list[str] = []
+    if args.my_ip:
+        my_endpoints.append(f"{args.my_ip}:{port}")
+    for ep in c._detect_local_endpoints(port):
+        if ep not in my_endpoints:
+            my_endpoints.append(ep)
+
+    existing_peers = dict(cfg.get("peers") or {}) if (append_mode and isinstance(cfg.get("peers"), dict)) else {}
+
+    peer_id = ""
+    peer_name = ""
+    peer_endpoints: list[str] = []
+    if not universal_invite:
+        peer_name = args.peer_name or args.peer_id or "peer"
+        peer_id = args.peer_id or f"{peer_name.lower()}-peer"
+        if args.peer_ip:
+            peer_endpoints.append(f"{args.peer_ip}:{port}")
+        if peer_id != my_id:
+            prev_p = existing_peers.get(peer_id) if isinstance(existing_peers.get(peer_id), dict) else {}
+            merged_p_eps = list(peer_endpoints)
+            for old_ep in prev_p.get("endpoints") or []:
+                if old_ep not in merged_p_eps:
+                    merged_p_eps.append(old_ep)
+            existing_peers[peer_id] = {
+                "name": peer_name,
+                "endpoints": merged_p_eps,
+                "tailscale_ip": args.peer_ip or prev_p.get("tailscale_ip", ""),
+                "port": port,
+            }
+
+    cfg["enabled"] = True
+    cfg["node_id"] = my_id
+    cfg["node_name"] = my_name
+    cfg["agent_port"] = port
+    cfg["cluster_secret"] = secret
+    cfg["peers"] = existing_peers
+    if args.coordinator_url is not None:
+        cfg["coordinator_url"] = args.coordinator_url
+    c.save_cluster_config(cfg)
+
+    own = c.load_ownership(cfg)
+    if not append_mode:
+        own["owner_id"] = my_id
+        own["owner_name"] = my_name
+        own["transfer_state"] = "idle"
+        c.save_ownership(own)
+
+    c.ensure_local_agent(cfg)
+
+    if c.cloud_configured(cfg):
+        c.register_cloud_peer(cfg, node_id=my_id, node_name=my_name, endpoints=my_endpoints, port=port, os_name=cfg.get("os", ""))
+        for pid, pinfo in existing_peers.items():
+            if isinstance(pinfo, dict) and pinfo.get("endpoints"):
+                c.register_cloud_peer(
+                    cfg,
+                    node_id=pid,
+                    node_name=str(pinfo.get("name") or pid),
+                    endpoints=list(pinfo.get("endpoints") or []),
+                    port=int(pinfo.get("port") or port),
+                    os_name=str(pinfo.get("os") or ""),
+                )
+
+    all_peers = dict(existing_peers)
+    all_peers[my_id] = {
+        "node_id": my_id,
+        "name": my_name,
+        "endpoints": my_endpoints,
+        "port": port,
+        "os": cfg.get("os", ""),
+    }
+
+    token_payload = {
+        "v": 2,
+        "cluster_id": cfg["cluster_id"],
+        "cluster_secret": secret,
+        "coordinator_url": cfg.get("coordinator_url", ""),
+        "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
+        "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
+        "cloud_prefix": cfg.get("cloud_prefix", ""),
+        "default_allow_console": bool(cfg.get("invite_allow_console", False)),
+        "server_jar": cfg.get("server_jar", ""),
+        "mc_port": int(cfg.get("mc_port") or 25565),
+        "voicechat_port": int(cfg.get("voicechat_port") or 24454),
+        "initial_owner_id": own.get("owner_id") or my_id,
+        "initial_owner_name": own.get("owner_name") or my_name,
+        "epoch": int(own.get("epoch") or 1),
+        "peer": {
+            "node_id": my_id,
+            "name": my_name,
+            "endpoints": my_endpoints,
+            "port": port,
+        },
+        "all_peers": all_peers,
+        "target": {} if universal_invite else {
+            "node_id": peer_id,
+            "name": peer_name,
+            "endpoints": peer_endpoints,
+            "port": port,
+        },
+    }
+    b64 = base64.urlsafe_b64encode(json.dumps(token_payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    token = f"MCHOST-PAIR-v1:{b64}"
+
+    print("\n========== MULTI-HOST PAIRING READY ==========")
+    print(f"This Host:   {my_name} ({my_id})")
+    if universal_invite:
+        print(f"Invite Type: Universal multi-host invite ({len(all_peers)} known host(s))")
+    else:
+        print(f"Added Peer:  {peer_name} ({peer_id}) | Total peers: {len(existing_peers)}")
+    print(f"Endpoints:   {', '.join(my_endpoints) or 'None detected'}")
+    print(f"Owner:       {own.get('owner_name') or my_name} (epoch {own['epoch']})")
+    print("\nRun this command on the friend's computer:\n")
+    print(f'  mcserver pair-join "{token}"')
+    print()
+    return 0
+
+
+def cmd_pair_join(cfg: dict[str, Any], args) -> int:
+    c = _cli()
+    raw = str(args.token or "").strip()
+    if raw.startswith("MCHOST-PAIR-v1:"):
+        raw = raw[len("MCHOST-PAIR-v1:"):]
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+    except Exception as e:
+        print(f"[FAIL] Invalid pairing token: {e}", file=sys.stderr)
+        return 1
+
+    token_cid = str(payload.get("cluster_id") or cfg["cluster_id"])
+    existing_profs = c.list_server_profiles()
+    if (
+        existing_profs
+        and cfg.get("enabled")
+        and str(cfg.get("cluster_id") or "")
+        and str(cfg.get("cluster_id") or "") != token_cid
+        and not os.environ.get("MC_SERVER_PROFILE", "").strip()
+    ):
+        c.migrate_legacy_root_profile()
+        new_slug = c.set_active_profile_name(token_cid)
+        os.environ["MC_SERVER_PROFILE"] = new_slug
+        old_name, old_id = cfg.get("node_name"), cfg.get("node_id")
+        cfg = c.load_cluster_config()
+        cfg["peers"] = {}
+        cfg["profile_name"] = new_slug
+        if not args.my_name and old_name:
+            cfg["node_name"] = old_name
+        if not args.my_id and old_id:
+            cfg["node_id"] = old_id
+        if not args.port:
+            cfg["agent_port"] = c.allocate_next_agent_port()
+        print(f"[INFO] Preserved existing server(s); joining '{token_cid}' as profile '{new_slug}' (agent port {cfg['agent_port']}).")
+
+    target = payload.get("target") or {}
+    peer = payload.get("peer") or {}
+    port = int(args.port or target.get("port") or cfg.get("agent_port") or 7842)
+    my_id = str(args.my_id or target.get("node_id") or cfg["node_id"]).strip()
+    my_name = str(args.my_name or target.get("name") or cfg["node_name"]).strip()
+
+    cfg["enabled"] = True
+    cfg["cluster_id"] = token_cid
+    if not cfg.get("profile_name"):
+        cfg["profile_name"] = c.get_active_profile_name() or c._slugify_profile(token_cid)
+    cfg["cluster_secret"] = payload["cluster_secret"]
+    cfg["coordinator_url"] = payload.get("coordinator_url") or ""
+    cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
+    cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+    cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
+    cfg["node_id"] = my_id
+    cfg["node_name"] = my_name
+    cfg["agent_port"] = port
+    if args.smp_root:
+        root = Path(args.smp_root).expanduser()
+        cfg["smp_root"] = str(root)
+        cfg["server_dir"] = str(root / "server")
+        cfg["backups_dir"] = str(root / "backups")
+    if "default_allow_console" in payload:
+        cfg["allow_console"] = bool(payload["default_allow_console"])
+    if payload.get("server_jar"):
+        cfg["server_jar"] = str(payload["server_jar"])
+    if payload.get("mc_port") is not None:
+        cfg["mc_port"] = int(payload["mc_port"])
+    if payload.get("voicechat_port") is not None:
+        cfg["voicechat_port"] = int(payload["voicechat_port"])
+
+    cfg["peers"] = dict(cfg.get("peers") or {})
+    if peer.get("node_id") and peer["node_id"] != my_id:
+        c.merge_remote_peers(cfg, {peer["node_id"]: peer}, persist=False)
+    if isinstance(payload.get("all_peers"), dict):
+        c.merge_remote_peers(cfg, payload["all_peers"], persist=False)
+    cfg["peers"].pop(my_id, None)
+    c.save_cluster_config(cfg)
+    if os.environ.get("MC_SERVER_PROFILE", "").strip() and cfg.get("profile_name"):
+        c.set_active_profile_name(str(cfg["profile_name"]))
+
+    own = c.load_ownership(cfg)
+    own["cluster_id"] = cfg["cluster_id"]
+    own["epoch"] = int(payload.get("epoch") or 1)
+    own["owner_id"] = payload["initial_owner_id"]
+    own["owner_name"] = payload.get("initial_owner_name") or payload["initial_owner_id"]
+    own["mc_state"] = "stopped"
+    own["transfer_state"] = "idle"
+    c.save_ownership(own)
+
+    c.ensure_local_agent(cfg)
+
+    my_endpoints = c._detect_local_endpoints(port)
+    if c.cloud_configured(cfg):
+        ok_reg, _, cstate = c.register_cloud_peer(
+            cfg,
+            node_id=my_id,
+            node_name=my_name,
+            endpoints=my_endpoints,
+            port=port,
+            os_name=cfg.get("os", ""),
+        )
+        if ok_reg and cstate:
+            own = c.load_ownership(cfg)
+            own["epoch"] = int(cstate.get("epoch") or own["epoch"])
+            if cstate.get("owner_id"):
+                own["owner_id"] = cstate["owner_id"]
+                own["owner_name"] = cstate.get("owner_name") or cstate["owner_id"]
+            c.save_ownership(own)
+            cfg = c.load_cluster_config()
+
+    print("\n========== MULTI-HOST PAIRING COMPLETE ==========")
+    print(f"This Host:   {my_name} ({my_id})")
+    print(f"Known Peers: {', '.join(sorted((cfg.get('peers') or {}).keys())) or 'None'}")
+    print(f"Owner:       {own['owner_name']} ({own['owner_id']}, epoch {own['epoch']})")
+    for pid in sorted((cfg.get('peers') or {}).keys()):
+        ok_p, msg_p, _ = c.query_peer_status(cfg, pid, timeout=4.0)
+        print(f"Peer Check ({pid}): {'ONLINE (' + msg_p + ')' if ok_p else 'OFFLINE/UNREACHABLE (' + msg_p + ')'}")
+    print("\nNext: run 'mcserver on crossplay' (or 'mcserver on local') whenever you want to host.")
+    return 0
+
+
+def cmd_peers(cfg: dict[str, Any]) -> int:
+    c = _cli()
+    if c.cloud_configured(cfg):
+        c.fetch_cloud_state(cfg)
+        cfg = c.load_cluster_config()
+    print("========== CLUSTER HOSTS ==========")
+    print(f"  [SELF] {cfg['node_id']} ({cfg['node_name']}, {cfg['os']})")
+    peers = cfg.get("peers") or {}
+    if not peers:
+        print("  (no peers configured yet)")
+        return 0
+    for pid, pinfo in sorted(peers.items()):
+        eps = ", ".join(pinfo.get("endpoints") or []) or "none"
+        print(f"  [PEER] {pid} ({pinfo.get('name') or pid}) -> {eps}")
+    return 0
+
+
+def cmd_peer_add(cfg: dict[str, Any], args) -> int:
+    c = _cli()
+    pid = str(args.id).strip()
+    if not pid or pid == cfg["node_id"]:
+        print("[FAIL] Provide a valid peer --id different from this node_id.", file=sys.stderr)
+        return 1
+    port = int(args.port or cfg.get("agent_port") or 7842)
+    name = str(args.name or pid).strip()
+    eps: list[str] = []
+    for raw_ip in (args.ip or []):
+        ep = str(raw_ip).strip()
+        if ep:
+            eps.append(ep if ":" in ep else f"{ep}:{port}")
+    c.merge_remote_peers(cfg, {pid: {"name": name, "endpoints": eps, "port": port}}, persist=True)
+    if c.cloud_configured(cfg):
+        c.register_cloud_peer(cfg, node_id=pid, node_name=name, endpoints=eps, port=port)
+    print(f"[ OK ] Added/updated peer '{pid}' ({name}): {', '.join(eps) or 'no endpoints'}")
+    return 0
+
+
+def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
+    c = _cli()
+    pid = str(node_id or "").strip()
+    if not pid:
+        print("[FAIL] Usage: mcserver peer-remove <node_id>", file=sys.stderr)
+        return 1
+    peers = dict(cfg.get("peers") or {})
+    existed = pid in peers
+    peers.pop(pid, None)
+    cfg["peers"] = peers
+    c.save_cluster_config(cfg)
+    if c.cloud_configured(cfg):
+        c.remove_cloud_peer(cfg, pid)
+    print(f"[ OK ] Removed peer '{pid}' (local={'removed' if existed else 'not present'}).")
+    return 0
+
+
+def _post_signed_to_peer(cfg: dict[str, Any], secret: str, peer_id: str, path: str, payload: dict[str, Any], timeout: float = 5.0) -> tuple[bool, str]:
+    c = _cli()
+    if c.requests is None:
+        return False, "requests missing"
+    eps = c.peer_endpoints(cfg, peer_id)
+    if not eps:
+        return False, "no endpoints"
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    last_err = "unreachable"
+    for ep in eps:
+        try:
+            hdrs = c.sign_cluster_headers(secret, "POST", path, body, sender_id=cfg["node_id"])
+            hdrs["Content-Type"] = "application/json"
+            r = c.requests.post(f"http://{ep}{path}", data=body, headers=hdrs, timeout=timeout)
+            if r.status_code == 200:
+                return True, ep
+            last_err = f"HTTP {r.status_code}"
+        except Exception as e:
+            last_err = str(e)
+    return False, last_err
+
+
+def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int:
+    c = _cli()
+    pid = str(target_id or "").strip()
+    if not pid:
+        print("[FAIL] Usage: mcserver kick <node_id> [--force]", file=sys.stderr)
+        return 1
+    if pid == cfg["node_id"]:
+        print("[FAIL] Cannot kick yourself. Use 'mcserver leave' to leave the cluster.", file=sys.stderr)
+        return 1
+    if not cfg.get("enabled") or not cfg.get("cluster_secret"):
+        print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+
+    own = c.load_ownership(cfg)
+    active_owner = str(own.get("owner_id") or "")
+    active_epoch = own.get("epoch")
+    if c.cloud_configured(cfg):
+        ok_cs, _, cs = c.fetch_cloud_state(cfg)
+        if ok_cs and cs.get("owner_id"):
+            active_owner = str(cs.get("owner_id") or "")
+            active_epoch = cs.get("epoch") or active_epoch
+    if active_owner == pid and not force:
+        print(
+            f"[FAIL] '{pid}' currently holds active ownership (epoch {active_epoch}).\n"
+            "Take hosting back first ('mcserver on' or 'mcserver recover --confirm-peer-offline'), or pass --force.",
+            file=sys.stderr,
+        )
+        return 1
+
+    old_secret = str(cfg.get("cluster_secret") or "")
+    new_secret = c.generate_cluster_secret()
+    peers = dict(cfg.get("peers") or {})
+    existed = pid in peers
+    peers.pop(pid, None)
+
+    rotated_ok: list[str] = []
+    rotate_offline: list[str] = []
+    for other_id in sorted(peers.keys()):
+        ok_r, msg_r = c._post_signed_to_peer(
+            cfg,
+            old_secret,
+            other_id,
+            "/v1/cluster/rotate-secret",
+            {"new_secret": new_secret, "revoked_node_id": pid},
+        )
+        if ok_r:
+            rotated_ok.append(other_id)
+        else:
+            rotate_offline.append(f"{other_id} ({msg_r})")
+
+    rev = list(cfg.get("revoked_peers") or [])
+    if pid not in rev:
+        rev.append(pid)
+
+    with c.cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = c.load_cluster_config()
+        cur_peers = dict(cur_cfg.get("peers") or {})
+        cur_peers.pop(pid, None)
+        cur_cfg["peers"] = cur_peers
+        cur_cfg["revoked_peers"] = rev
+        cur_cfg["cluster_secret"] = new_secret
+        c.save_cluster_config(cur_cfg)
+
+    if c.cloud_configured(cfg):
+        c.remove_cloud_peer(cfg, pid)
+
+    print(f"\n[ OK ] Kicked '{pid}' (removed={'yes' if existed else 'not in local peers'}, added to revoked_peers).")
+    print("  - Rotated cluster_secret (old tokens/requests from that peer are now rejected!).")
+    if rotated_ok:
+        print(f"  - Synced new secret to online peers: {', '.join(rotated_ok)}")
+    if rotate_offline:
+        print(f"  [WARN] Offline trusted peers still hold old secret: {', '.join(rotate_offline)}")
+        print("         Run 'mcserver pair-init --invite' and share the new token with those offline friends.")
+    if c.cloud_configured(cfg):
+        print("  [ACTION REQUIRED FOR CLOUD MODE]:")
+        print("    1. Update Worker secret: cd cloudflare_worker && npx wrangler secret put CLUSTER_SECRET")
+        print("       (new secret saved in cluster_config.json -> 'cluster_secret')")
+        print("    2. Rotate Azure Container SAS URL so the kicked user's old SAS link expires.")
+    print("  - Tailscale: unshare/remove their machine in Tailscale Admin if shared across accounts.")
+    return 0
+
+
+def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
+    c = _cli()
+    rt = c.inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+    if rt["running"]:
+        print("[FAIL] Stop Minecraft first ('mcserver off') before leaving the cluster.", file=sys.stderr)
+        return 1
+
+    my_id = cfg["node_id"]
+    own = c.load_ownership(cfg)
+    peers = dict(cfg.get("peers") or {})
+    still_sole_unsynced_owner = bool(cfg.get("enabled") and own.get("owner_id") == my_id and peers)
+    if still_sole_unsynced_owner and c.cloud_configured(cfg):
+        ok_cs, _, cs = c.fetch_cloud_state(cfg)
+        if ok_cs:
+            c_owner = str(cs.get("owner_id") or "")
+            c_mc = str(cs.get("mc_state") or "stopped")
+            c_sync = str(cs.get("sync_state") or "")
+            if (c_owner and c_owner != my_id) or (c_mc == "stopped" and c_sync == "synced"):
+                still_sole_unsynced_owner = False
+    if still_sole_unsynced_owner and not force_abandon:
+        print(
+            "[FAIL] You currently hold active server ownership.\n"
+            "Have another friend run 'mcserver on' / 'mcserver handover' first so they have the latest world,\n"
+            "or pass --force-abandon if the cluster is shutting down.",
+            file=sys.stderr,
+        )
+        return 1
+
+    secret = str(cfg.get("cluster_secret") or "")
+    notified: list[str] = []
+    if secret:
+        for pid in sorted(peers.keys()):
+            ok_l, _ = c._post_signed_to_peer(cfg, secret, pid, "/v1/cluster/peer-leave", {"node_id": my_id})
+            if ok_l:
+                notified.append(pid)
+    if c.cloud_configured(cfg):
+        c.remove_cloud_peer(cfg, my_id)
+
+    with c.cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = c.load_cluster_config()
+        cur_cfg["enabled"] = False
+        cur_cfg["cluster_secret"] = ""
+        cur_cfg["cloud_coordinator_url"] = ""
+        cur_cfg["cloud_blob_sas_url"] = ""
+        cur_cfg["coordinator_url"] = ""
+        cur_cfg["peers"] = {}
+        cur_cfg["revoked_peers"] = []
+        c.save_cluster_config(cur_cfg)
+
+    print(f"\n[ OK ] Left cluster '{cfg.get('cluster_id')}' cleanly.")
+    if notified:
+        print(f"  - Unregistered from peers: {', '.join(notified)}")
+    print("  - Cleared cluster secret & cloud tokens locally (Minecraft world/backups preserved).")
+    print("  - Run 'uninstall.sh' (Linux) or 'uninstall.bat' (Windows) anytime if you also want to uninstall mcserver.")
+    return 0

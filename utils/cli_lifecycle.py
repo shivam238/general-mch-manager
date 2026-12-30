@@ -1,0 +1,743 @@
+"""Native server start/stop/restart, backup/restore, and console command handlers."""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+
+def _cli():
+    mod = sys.modules.get("mc_cli")
+    if mod is None:
+        import mc_cli as mod  # pragma: no cover
+    return mod
+
+
+def _normalize_providers(args_list: list[str]) -> list[str]:
+    if not args_list:
+        return []
+    out: list[str] = []
+    for raw in args_list:
+        tok = raw.strip().lower()
+        if tok in ("playit", "playit.gg"):
+            if "playit" not in out:
+                out.append("playit")
+        elif tok == "tailscale":
+            if "tailscale" not in out:
+                out.append("tailscale")
+        elif tok in ("azure", "relay"):
+            if "azure" not in out:
+                out.append("azure")
+        elif tok == "full":
+            for p in ("playit", "tailscale", "azure"):
+                if p not in out:
+                    out.append(p)
+        else:
+            raise ValueError(f"Unknown provider '{raw}'. Valid: playit, tailscale, azure, full")
+    return out
+
+
+def _prompt_providers() -> list[str] | None:
+    if _cli().ui_is_live():
+        return _cli().prompt_providers_tui()
+    print("\nSelect crossplay providers:")
+    print("  [1] Playit.gg + Tailscale (Recommended default)")
+    print("  [2] Playit.gg only")
+    print("  [3] Tailscale only (Private friends + UDP Voice Chat)")
+    print("  [4] Azure / SSH Relay (requires local relay_ssh config)")
+    print("  [5] Full (playit, tailscale, azure)")
+    print("  Or type names comma-separated (e.g. playit,tailscale)")
+    raw = input("Providers [1 / playit,tailscale]: ").strip() or "1"
+    mapping = {
+        "1": ["playit", "tailscale"],
+        "2": ["playit"],
+        "3": ["tailscale"],
+        "4": ["azure"],
+        "5": ["playit", "tailscale", "azure"],
+    }
+    if raw in mapping:
+        return list(mapping[raw])
+    toks = [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]
+    return _normalize_providers(toks)
+
+
+def _prompt_mode_and_providers() -> tuple[str, list[str]] | None:
+    c = _cli()
+    if c.ui_is_live():
+        mode = c.prompt_mode_tui()
+        if mode is None:
+            return None
+        if mode == "local":
+            return "local", []
+        provs = c.prompt_providers_tui()
+        if provs is None:
+            return None
+        return "crossplay", provs
+    print("\nSelect hosting mode:")
+    print("  [1] Local (LAN / localhost)")
+    print("  [2] Crossplay (Public / Tailscale / Playit)")
+    choice = input("Choose [1/2] (default 1): ").strip() or "1"
+    if choice == "1":
+        return "local", []
+    provs = _prompt_providers()
+    if provs is None:
+        return None
+    return "crossplay", provs
+
+
+def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[str, Any]) -> None:
+    c = _cli()
+    mc_port = int(cfg.get("mc_port") or 25565)
+    vc_port = int(cfg.get("voicechat_port") or 24454)
+    lan = c.get_lan_ipv4()
+    addrs = (prov_res or {}).get("addresses") or {}
+    print("\n========== JOINING ADDRESSES ==========")
+    print(f"  Local (This PC):   localhost:{mc_port}")
+    if lan and lan != "127.0.0.1":
+        print(f"  Local LAN:         {lan}:{mc_port}")
+    if "playit" in providers:
+        playit_ok = bool(((prov_res or {}).get("results") or {}).get("playit", {}).get("ok"))
+        pl_disp = (addrs.get("playit") or "Running (check Playit dashboard)") if playit_ok else "Not running (start failed)"
+        print(f"  Playit.gg:         {pl_disp}")
+    if "tailscale" in providers:
+        ts = c.collect_tailscale_info()
+        if ts.get("ipv4"):
+            print(f"  Tailscale:         {ts['ipv4']}:{mc_port}")
+            print(f"  Voice Chat (TS):   {ts['ipv4']}:{vc_port} (UDP)")
+    if "azure" in providers and addrs.get("azure"):
+        print(f"  Relay/Azure:       {addrs['azure']}")
+    print()
+
+
+def _rollback_failed_cloud_start(cfg: dict[str, Any]) -> None:
+    """Release Cloud 'running' lock cleanly if local Minecraft failed immediately to boot."""
+    c = _cli()
+    if not (cfg.get("enabled") and c.cloud_configured(cfg)):
+        return
+    try:
+        c.mark_cloud_stopped(cfg)
+    except Exception:
+        pass
+    try:
+        with c.cluster_mutex(timeout_seconds=5.0):
+            own = c.load_ownership(cfg)
+            own["mc_state"] = "stopped"
+            own["transfer_state"] = "idle"
+            c.save_ownership(own)
+    except Exception:
+        pass
+
+
+def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
+    c = _cli()
+    skip_backup = False
+    clean_args: list[str] = []
+    for a in args:
+        if a in ("--no-backup", "--skip-backup"):
+            skip_backup = True
+        else:
+            clean_args.append(a)
+    args = clean_args
+
+    if not args:
+        if not c.sys.stdin.isatty():
+            print("Usage: mcserver on [local|public|crossplay <providers...>]", file=sys.stderr)
+            return 2
+        picked = _prompt_mode_and_providers()
+        if picked is None:
+            print("Cancelled.")
+            return 130
+        mode, providers = picked
+    else:
+        first = args[0].lower()
+        rest = args[1:]
+        if first == "local":
+            if rest:
+                print("Usage: mcserver on local", file=sys.stderr)
+                return 2
+            mode, providers = "local", []
+        elif first == "public":
+            if rest:
+                print("Usage: mcserver on public", file=sys.stderr)
+                return 2
+            mode, providers = "crossplay", ["playit", "tailscale"]
+        elif first == "crossplay":
+            if not rest:
+                if not c.sys.stdin.isatty():
+                    providers = ["playit", "tailscale"]
+                else:
+                    picked_p = _prompt_providers()
+                    if picked_p is None:
+                        print("Cancelled.")
+                        return 130
+                    providers = picked_p
+            else:
+                try:
+                    providers = _normalize_providers(rest)
+                except ValueError as e:
+                    print(f"[FAIL] {e}", file=sys.stderr)
+                    return 2
+            mode = "crossplay"
+        else:
+            print(f"Unknown mode '{args[0]}'. Use local, crossplay, or public.", file=sys.stderr)
+            return 2
+
+    if "playit" in providers and c.has_systemd_playit() and not c._systemd_playit_active():
+        r_ns = c.subprocess.run(["sudo", "-n", "systemctl", "start", "playit.service"], capture_output=True, timeout=10, check=False)
+        if r_ns.returncode != 0 and c.sys.stdin.isatty():
+            print("[INFO] playit.service requires sudo authentication to start...")
+            r_int = c.subprocess.run(["sudo", "systemctl", "start", "playit.service"], check=False)
+            if r_int.returncode == 0:
+                for _ in range(10):
+                    if c._systemd_playit_active():
+                        break
+                    c.time.sleep(0.3)
+
+    ok_ag, msg_ag = c.ensure_local_agent(cfg)
+    if not ok_ag:
+        print(f"[FAIL] {msg_ag}", file=sys.stderr)
+        return 1
+
+    try:
+        code_pre, st_pre = c._local_get(cfg, "/v1/local/status")
+        if code_pre == 200:
+            rt_pre = st_pre.get("runtime") or {}
+            if rt_pre.get("running") and not st_pre.get("managed_running"):
+                mc_port = int(cfg.get("mc_port") or 25565)
+                prof_lbl = cfg.get("profile_name") or cfg.get("cluster_id") or "default"
+                print(
+                    f"[FAIL] Port {mc_port} or Minecraft process is already running outside profile '{prof_lbl}'. "
+                    "Stop the other server or use a different mc_port first.",
+                    file=sys.stderr,
+                )
+                return 1
+    except Exception:
+        pass
+
+    started_ok = False
+    c._set_local_operation(cfg, "starting", "Checking cluster lock & peers...")
+    try:
+        rc_pre = c.cmd_pre_start(cfg, skip_backup=skip_backup)
+        if rc_pre != 0:
+            return rc_pre
+
+        c._set_local_operation(cfg, "booting", "Starting Minecraft server...")
+        if c.ui_is_live():
+            def _start_call() -> tuple[int, dict[str, Any]]:
+                return c._local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
+
+            def _start_rows(el: float, tick: int) -> list[str]:
+                rows = [
+                    c.format_status_row("spin", "Minecraft Server", c.detect_mc_log_stage(cfg["server_dir"], el), tick=tick),
+                ]
+                for pname, label in (("playit", "Playit.gg"), ("tailscale", "Tailscale"), ("azure", "Azure Relay")):
+                    if pname in providers:
+                        rows.append(c.format_status_row("spin", label, "Connecting...", tick=tick))
+                    else:
+                        rows.append(c.format_status_row("skip", label, "Not selected"))
+                return rows
+
+            (code, resp), elapsed_s = c.run_with_live_box(
+                f"MC SERVER • STARTING ({cfg['node_name']})",
+                _start_call,
+                _start_rows,
+            )
+            if code != 200 or not resp.get("ok"):
+                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                _rollback_failed_cloud_start(cfg)
+                return 1
+            started_ok = True
+            prov_res = resp.get("providers") or {}
+            c.print_startup_summary(
+                cfg,
+                mode,
+                providers,
+                prov_res,
+                resp.get("pid"),
+                elapsed_s,
+                c.get_lan_ipv4(),
+                c.collect_tailscale_info() if "tailscale" in providers else {},
+            )
+            return 0
+
+        print(f"\n========== MCSERVER STARTUP ({cfg['node_name']}) ==========")
+        print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
+        print("Starting Minecraft server...")
+        code, resp = c._local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
+        if code != 200 or not resp.get("ok"):
+            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            _rollback_failed_cloud_start(cfg)
+            return 1
+        started_ok = True
+
+        prov_res = resp.get("providers") or {}
+        for pname, pres in (prov_res.get("results") or {}).items():
+            tag = "[ OK ]" if pres.get("ok") else "[WARN]"
+            print(f"  {tag} {pname}: {pres.get('msg')}")
+
+        print(f"[ OK ] Minecraft running (PID {resp.get('pid')})")
+        _print_addresses(cfg, providers, prov_res)
+        return 0
+    finally:
+        c._set_local_operation(cfg, "idle")
+        if not started_ok:
+            c.release_cloud_reservation(cfg)
+
+
+def _stop_systemd_playit_if_needed() -> bool:
+    """Stop active Linux playit.service on the user's TTY when agent's non-interactive sudo couldn't.
+
+    Returns True when no orphaned playit.service remains active.
+    """
+    c = _cli()
+    if not (c.has_systemd_playit() and c._systemd_playit_active()):
+        return True
+    r_ns = c.subprocess.run(["sudo", "-n", "systemctl", "stop", "playit.service"], capture_output=True, timeout=10, check=False)
+    if r_ns.returncode != 0 and c.sys.stdin.isatty():
+        print("[INFO] Stopping playit.service requires sudo authentication...")
+        c.subprocess.run(["sudo", "systemctl", "stop", "playit.service"], check=False)
+    return not c._systemd_playit_active()
+
+
+def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int:
+    c = _cli()
+    ok_ag, msg_ag = c.ensure_local_agent(cfg)
+    if not ok_ag:
+        print(f"[FAIL] {msg_ag}", file=sys.stderr)
+        return 1
+
+    code_st, st = c._local_get(cfg, "/v1/local/status")
+    was_running = bool(code_st == 200 and (st.get("managed_running") or (st.get("runtime") or {}).get("running")))
+
+    c._set_local_operation(cfg, "stopping", "Stopping Minecraft server...")
+    try:
+        if was_running and c.ui_is_live():
+            def _stop_call() -> tuple[int, dict[str, Any]]:
+                return c._local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+
+            def _stop_rows(el: float, tick: int) -> list[str]:
+                st_kind = "warn_spin" if el > 20 else "spin"
+                msg = "Saving chunks & stopping..." if el <= 20 else "Saving worlds (slow)..."
+                return [
+                    c.format_status_row(st_kind, "Minecraft Server", msg, tick=tick),
+                    c.format_status_row("spin", "Providers", "Stopping providers (TS preserved)...", tick=tick),
+                ]
+
+            (code, resp), elapsed_stop = c.run_with_live_box("MC SERVER • SHUTDOWN", _stop_call, _stop_rows)
+            if code != 200 or not resp.get("ok"):
+                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                _rollback_failed_cloud_start(cfg)
+                return 1
+            playit_clean = c._stop_systemd_playit_if_needed()
+            print()
+            print(c.format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s", msg_width=0))
+            if playit_clean:
+                print(c.format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)", msg_width=0))
+            else:
+                print(c.format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
+        else:
+            if not was_running:
+                code, resp = c._local_post(cfg, "/v1/local/stop", {}, timeout=60.0)
+                if code != 200 or not resp.get("ok"):
+                    print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                    return 1
+                playit_clean = c._stop_systemd_playit_if_needed()
+                if c.ui_is_live():
+                    print()
+                    print(c.format_status_row("skip", "Minecraft Server", "Already stopped", msg_width=0))
+                    if playit_clean:
+                        print(c.format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)", msg_width=0))
+                    else:
+                        print(c.format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
+                    print()
+                else:
+                    if playit_clean:
+                        print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
+                    else:
+                        print("\n[WARN] Minecraft is already stopped, but playit.service is still running.")
+                if cfg.get("enabled") and c.cloud_configured(cfg):
+                    ok_cs, _msg_cs, cs = c.fetch_cloud_state(cfg)
+                    if (
+                        ok_cs
+                        and str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
+                        and (str(cs.get("mc_state") or "") == "running" or str(cs.get("sync_state") or "") != "synced")
+                    ):
+                        print("[INFO] Cloud still marks your session as running/dirty — syncing & releasing Cloud lock...")
+                        return c.cmd_post_stop(cfg)
+                return 0
+
+            print("\n========== SHUTDOWN ==========")
+            print("Sending graceful save-all + stop to Minecraft...")
+            code, resp = c._local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+            if code != 200 or not resp.get("ok"):
+                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                _rollback_failed_cloud_start(cfg)
+                return 1
+            playit_clean = c._stop_systemd_playit_if_needed()
+            if playit_clean:
+                print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+            else:
+                print("[WARN] Minecraft stopped safely, but playit.service is still running (personal Tailscale preserved).")
+
+        if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and c.sys.stdin.isatty():
+            ans = input("Create verified local backup (changes-only)? [y/N] (default N): ").strip().upper() or "N"
+            if ans == "Y":
+                print("Creating verified backup...")
+                b_code, b_resp = c._local_post(cfg, "/v1/local/backup", {"mode": "diff"}, timeout=600.0)
+                if b_code == 200 and b_resp.get("ok"):
+                    backup_name = str(b_resp.get("name") or "")
+                    if backup_name:
+                        print(f"[ OK ] Verified backup created: {backup_name}")
+                    else:
+                        print(f"[ OK ] {b_resp.get('msg') or 'No changes since last Full backup.'}")
+                else:
+                    print(f"[WARN] Backup failed: {b_resp.get('msg')}")
+
+        if was_running:
+            rc_post = c.cmd_post_stop(cfg)
+            if rc_post != 0:
+                return rc_post
+        return 0
+    finally:
+        c._set_local_operation(cfg, "idle")
+
+
+def cmd_restart(cfg: dict[str, Any]) -> int:
+    """Stop Minecraft cleanly and bring it back up with previously active providers."""
+    c = _cli()
+    code_st, st = c._local_get(cfg, "/v1/local/status") if c._agent_alive(cfg) else (500, {})
+    provs = ((st.get("ownership") or {}).get("active_providers")) or []
+    rc = c.cmd_win_off(cfg, skip_backup_prompt=True)
+    if rc != 0:
+        return rc
+    return c.cmd_win_on(cfg, ["crossplay"] + provs if provs else ["local"])
+
+
+def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
+    c = _cli()
+    args_list = list(rest or [])
+    mode = "diff"
+    if len(args_list) == 1 and args_list[0].lower() in ("all", "--all", "full", "--full"):
+        mode = "full"
+    elif args_list:
+        print("[FAIL] Usage: mcserver backup [all]", file=sys.stderr)
+        return 2
+
+    rt = c.inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+    if rt["running"]:
+        print("[FAIL] Minecraft is currently running. Run 'mcserver off' first for a consistent backup.", file=sys.stderr)
+        return 1
+    if not c.ui_is_live():
+        lbl_hdr = "FULL BACKUP" if mode == "full" else "INCREMENTAL BACKUP"
+        print(f"\n========== {lbl_hdr} ==========")
+    res, bkp_s = c.run_with_progress_box(
+        "MC SERVER • FULL BACKUP" if mode == "full" else "MC SERVER • BACKUP",
+        lambda cb: c.backup_manager.create_smart_backup(
+            cfg["server_dir"],
+            cfg["backups_dir"],
+            mode=mode,
+            keep=int(cfg.get("backup_retention", 10)),
+            progress_cb=cb,
+        ),
+        label="Full Archive" if mode == "full" else "Diff Archive",
+    )
+    kind = str(res.get("kind") or "")
+    arc = res.get("archive")
+    if kind == "unchanged":
+        msg = str(res.get("msg") or "No changes since last Full backup.")
+        print(c.format_status_row("skip", "Backup Skipped", msg, f"{bkp_s:.2f}s", msg_width=0) if c.ui_is_live() else f"[ OK ] {msg}")
+        return 0
+    arc_name = Path(arc).name if arc else "-"
+    detail = res.get("msg") or arc_name
+    print(c.format_status_row("ok", "Backup Verified", detail, f"{bkp_s:.2f}s", msg_width=0) if c.ui_is_live() else f"[ OK ] Verified backup: {detail}")
+    return 0
+
+
+def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
+    c = _cli()
+    rt = c.inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "server.jar"),
+        tmux_session=cfg.get("tmux_session", ""),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+    if rt["running"]:
+        print("[FAIL] Stop Minecraft first ('mcserver off') before restoring a backup.", file=sys.stderr)
+        return 1
+
+    archives = c.backup_manager.list_tar_backups(cfg["backups_dir"], include_delta=True)
+    if not archives:
+        print(f"[FAIL] No verified backups found in {cfg['backups_dir']}", file=sys.stderr)
+        return 1
+
+    target: Path | None = None
+    if rest:
+        sel = rest[0].strip()
+        if sel.isdigit() and 1 <= int(sel) <= len(archives):
+            target = Path(archives[int(sel) - 1]["path"])
+        else:
+            cand = Path(sel).expanduser()
+            target = cand if cand.is_file() else (Path(cfg["backups_dir"]).expanduser() / sel)
+    else:
+        if not c.sys.stdin.isatty():
+            print("Usage: mcserver restore <backup.tar.gz | index>", file=sys.stderr)
+            return 2
+        print("\n========== AVAILABLE BACKUPS ==========")
+        for idx, arc in enumerate(archives[:15], 1):
+            badge = "verified" if arc.get("verified") else "unverified"
+            kind = arc.get("kind")
+            if kind == "delta":
+                kind_lbl = "Delta Pre-Sync"
+                extra = ""
+            elif kind == "diff":
+                kind_lbl = "Diff"
+                base_n = arc.get("base_archive") or "?"
+                extra = f", base={base_n}" if arc.get("base_verified") else f", MISSING BASE={base_n}"
+            else:
+                kind_lbl = "Full"
+                extra = ""
+            print(f"  [{idx:2d}] [{kind_lbl}] {arc['name']} ({arc['size_mb']} MB, {badge}{extra})")
+        pick = input("Choose backup number to restore (or Enter to cancel): ").strip()
+        if not pick:
+            print("Restore cancelled.")
+            return 0
+        if not pick.isdigit() or not (1 <= int(pick) <= len(archives)):
+            print("[FAIL] Invalid backup selection.", file=sys.stderr)
+            return 1
+        target = Path(archives[int(pick) - 1]["path"])
+
+    if not target or not target.is_file():
+        print(f"[FAIL] Backup file not found: {target}", file=sys.stderr)
+        return 1
+
+    if not c.ui_is_live():
+        print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
+    try:
+        (ok_res, res_msg), rst_s = c.run_with_progress_box(
+            "MC SERVER • RESTORE",
+            lambda cb: c.backup_manager.restore_tar_backup(target, cfg["server_dir"], progress_cb=cb),
+            label="Verify & Restore",
+        )
+    except Exception as e:
+        print(f"[FAIL] Restore aborted safely (previous files preserved): {e}", file=sys.stderr)
+        return 1
+    if not ok_res:
+        print(f"[FAIL] Restore aborted safely: {res_msg}", file=sys.stderr)
+        return 1
+    print(c.format_status_row("ok", "Restore Complete", target.name, f"{rst_s:.2f}s", msg_width=0) if c.ui_is_live() else f"[ OK ] Restored backup '{target.name}'.")
+    return 0
+
+
+def _build_console_child_cmd(cfg: dict[str, Any], *, server_override: str = "") -> tuple[list[str], dict[str, str]]:
+    c = _cli()
+    py_exe = c.sys.executable
+    if c.os.name == "nt" and py_exe.lower().endswith("pythonw.exe"):
+        pe = Path(py_exe).with_name("python.exe")
+        if pe.is_file():
+            py_exe = str(pe)
+    cli_path = Path(c.__file__).resolve()
+    cmd = [py_exe, str(cli_path)]
+    prof_name = str(server_override or cfg.get("profile_name") or "").strip()
+    if prof_name and c.find_profile(prof_name):
+        cmd.extend(["--server", prof_name])
+    cmd.extend(["console", "--inline", "--pause-on-stop"])
+    env = c.os.environ.copy()
+    env["MC_CLUSTER_STATE_DIR"] = str(c.get_cluster_state_dir().resolve())
+    return cmd, env
+
+
+def _open_console_window(cfg: dict[str, Any], *, server_override: str = "") -> tuple[bool, str]:
+    c = _cli()
+    title = f"Minecraft Console ({cfg.get('cluster_id') or cfg.get('profile_name') or 'mcserver'})"
+    child_cmd, child_env = _build_console_child_cmd(cfg, server_override=server_override)
+    repo_dir = str(Path(c.__file__).resolve().parent)
+
+    if c.os.name == "nt":
+        try:
+            cflags = getattr(c.subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+            c.subprocess.Popen(
+                child_cmd,
+                cwd=repo_dir,
+                env=child_env,
+                creationflags=cflags,
+            )
+            return True, "Windows console window launched"
+        except Exception as e:
+            return False, str(e)
+
+    candidates: list[tuple[str, list[str]]] = [
+        ("ptyxis", ["--new-window", "-T", title, "--", *child_cmd]),
+        ("gnome-terminal", [f"--title={title}", "--", *child_cmd]),
+        ("kgx", ["--title", title, "-e", *child_cmd]),
+        ("konsole", ["-p", f"tabtitle={title}", "-e", *child_cmd]),
+        ("xfce4-terminal", ["--title", title, "-x", *child_cmd]),
+        ("mate-terminal", ["--title", title, "-x", *child_cmd]),
+        ("kitty", ["--title", title, *child_cmd]),
+        ("alacritty", ["--title", title, "-e", *child_cmd]),
+        ("xterm", ["-T", title, "-e", *child_cmd]),
+    ]
+    for bin_name, extra_args in candidates:
+        exe = c.shutil.which(bin_name)
+        if not exe:
+            continue
+        try:
+            proc = c.subprocess.Popen(
+                [exe, *extra_args],
+                cwd=repo_dir,
+                env=child_env,
+                stdin=c.subprocess.DEVNULL,
+                stdout=c.subprocess.DEVNULL,
+                stderr=c.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            c.time.sleep(0.2)
+            rc = proc.poll()
+            if rc is not None and rc != 0:
+                continue
+            return True, f"Opened in {bin_name}"
+        except Exception:
+            continue
+    return False, "No supported GUI terminal emulator found"
+
+
+def cmd_win_console(
+    cfg: dict[str, Any],
+    *,
+    inline: bool = False,
+    force_window: bool = False,
+    pause_on_stop: bool = False,
+    server_override: str = "",
+) -> int:
+    c = _cli()
+    if not c.is_console_allowed(cfg):
+        print("[FAIL] Console access is disabled on this host.", file=sys.stderr)
+        return 1
+    if not c._agent_alive(cfg):
+        print("[FAIL] Minecraft server agent is not running.", file=sys.stderr)
+        return 1
+    code, st = c._local_get(cfg, "/v1/local/console/logs?n=150")
+    if code != 200 or not st.get("running"):
+        print("[FAIL] Minecraft server is not running.", file=sys.stderr)
+        return 1
+
+    has_gui = (c.os.name == "nt") or bool(c.os.environ.get("DISPLAY") or c.os.environ.get("WAYLAND_DISPLAY"))
+    want_window = (not inline) and (force_window or (has_gui and c.sys.stdin.isatty() and c.sys.stdout.isatty()))
+    if want_window:
+        ok_win, msg_win = _open_console_window(cfg, server_override=server_override)
+        if ok_win:
+            print("[ OK ] Opened Minecraft console in a new window (close or '.detach' anytime — server stays running).")
+            return 0
+        print(f"[WARN] Could not open separate console window ({msg_win}); attaching inline.")
+
+    if c.os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(
+                f"Minecraft Console ({cfg.get('cluster_id') or cfg.get('profile_name') or 'mcserver'})"
+            )
+        except Exception:
+            pass
+
+    print("========== MINECRAFT CONSOLE (type commands; Ctrl+C or '.detach' to exit console) ==========")
+    seen = list(st.get("logs") or [])
+    for line in seen:
+        print(line)
+
+    stop_evt = threading.Event()
+    server_stopped_evt = threading.Event()
+    io_lock = threading.Lock()
+    rl: Any = None
+    hist_path: Path | None = None
+    if c.sys.stdin.isatty() and c.sys.stdout.isatty():
+        try:
+            import readline as _rl
+
+            rl = _rl
+            rl.set_history_length(500)
+            hist_path = c.get_cluster_state_dir() / "console_history.txt"
+            if hist_path.is_file():
+                rl.read_history_file(str(hist_path))
+        except Exception:
+            rl = None
+
+    def _emit_lines(lines: list[str]) -> None:
+        if not lines:
+            return
+        with io_lock:
+            if rl is not None:
+                buf = rl.get_line_buffer()
+                c.sys.stdout.write("\r\x1b[2K")
+                for ln in lines:
+                    c.sys.stdout.write(ln + "\n")
+                c.sys.stdout.write(f"> {buf}")
+                c.sys.stdout.flush()
+            else:
+                for ln in lines:
+                    print(ln, flush=True)
+
+    def _poll() -> None:
+        nonlocal seen
+        while not stop_evt.is_set():
+            try:
+                rc_log, d = c._local_get(cfg, "/v1/local/console/logs?n=150", timeout=2.5)
+                if rc_log != 200 or not d.get("running"):
+                    _emit_lines(["", "[INFO] Minecraft server stopped."])
+                    server_stopped_evt.set()
+                    stop_evt.set()
+                    break
+                cur = list(d.get("logs") or [])
+                overlap = 0
+                for k in range(min(len(seen), len(cur)), 0, -1):
+                    if seen[-k:] == cur[:k]:
+                        overlap = k
+                        break
+                new_lines = cur[overlap:]
+                _emit_lines(new_lines)
+                seen = cur
+            except Exception:
+                pass
+            stop_evt.wait(0.35)
+
+    t = threading.Thread(target=_poll, daemon=True)
+    t.start()
+    try:
+        while not stop_evt.is_set():
+            if rl is not None:
+                try:
+                    line = input("> ")
+                except EOFError:
+                    break
+            else:
+                line = c.sys.stdin.readline()
+                if not line:
+                    break
+            cmd = line.strip()
+            if cmd == ".detach":
+                break
+            if cmd:
+                c._local_post(cfg, "/v1/local/console/send", {"cmd": cmd}, timeout=5.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_evt.set()
+        if rl is not None and hist_path is not None:
+            try:
+                hist_path.parent.mkdir(parents=True, exist_ok=True)
+                rl.write_history_file(str(hist_path))
+            except Exception:
+                pass
+    if pause_on_stop and server_stopped_evt.is_set() and c.sys.stdin.isatty():
+        try:
+            input("\nPress Enter to close console window...")
+        except Exception:
+            pass
+    else:
+        print("\nDetached from console (server continues running).")
+    return 0
