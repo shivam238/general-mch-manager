@@ -348,7 +348,7 @@ class RemainingCoverageTests(unittest.TestCase):
             rb_dirs = list(srv.glob(".zip-restore-rollback-*"))
             self.assertEqual(len(rb_dirs), 1)
             self.assertEqual((rb_dirs[0] / "my_custom_world" / "level.dat").read_bytes(), b"PRE_FAIL_STATE")
-            self.assertIn(str(rb_dirs[0]), err_buf.getvalue())
+            self.assertIn(str(rb_dirs[0].resolve()), err_buf.getvalue())
             # Restore world for downstream checks
             if not (srv / "my_custom_world").exists():
                 real_replace(rb_dirs[0] / "my_custom_world", srv / "my_custom_world")
