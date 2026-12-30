@@ -501,6 +501,7 @@ class RemainingCoverageTests(unittest.TestCase):
 
     def test_console_separate_window_launch_and_fallback(self):
         import mc_cli
+        from utils import cli_lifecycle
 
         cfg = {
             "node_id": "shivam-fedora",
@@ -526,7 +527,7 @@ class RemainingCoverageTests(unittest.TestCase):
         with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
              mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
              mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Done!"]})), \
-             mock.patch.object(mc_cli, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
+             mock.patch.object(cli_lifecycle, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
              mock.patch.object(mc_cli.os, "name", "posix"), \
              mock.patch.object(mc_cli.shutil, "which", side_effect=lambda b: "/usr/bin/ptyxis" if b == "ptyxis" else None), \
              mock.patch.object(mc_cli.subprocess, "Popen", side_effect=fake_popen), \
@@ -544,7 +545,7 @@ class RemainingCoverageTests(unittest.TestCase):
         with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
              mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
              mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Server ready"]})), \
-             mock.patch.object(mc_cli, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
+             mock.patch.object(cli_lifecycle, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
              mock.patch.object(mc_cli.os, "name", "posix"), \
              mock.patch.object(mc_cli.shutil, "which", return_value=None), \
              mock.patch("sys.stdin", io.StringIO(".detach\n")), \
