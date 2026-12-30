@@ -31,7 +31,9 @@ from utils.cloud_sync import (
     pull_server_from_cloud,
     push_server_to_cloud,
     register_cloud_peer,
+    release_cloud_reservation,
     remove_cloud_peer,
+    reserve_cloud_start,
 )
 from utils.cluster_state import (
     _slugify_profile,
@@ -205,10 +207,46 @@ def _local_post(cfg: dict[str, Any], path: str, body: dict[str, Any] | None = No
 # Cluster Hooks (used by both Fedora Bash mcserver & Windows CLI)
 # ---------------------------------------------------------------------------
 
+def _format_op_elapsed(elapsed_s: Any) -> str:
+    sec = max(0, int(elapsed_s or 0))
+    return f"{sec // 60}m {sec % 60}s" if sec >= 60 else f"{sec}s"
+
+
+def _set_local_operation(cfg: dict[str, Any], state: str, detail: str = "", ttl_s: int = 1800) -> None:
+    try:
+        _local_post(cfg, "/v1/local/operation", {"state": state, "detail": detail, "ttl_s": ttl_s}, timeout=2.5)
+    except Exception:
+        pass
+
+
+def _check_peer_active_operations(cfg: dict[str, Any], *, skip_peer_poll: str = "") -> tuple[bool, str]:
+    peers = cfg.get("peers") or {}
+    if not peers:
+        return True, ""
+    for pid, ok_p, _msg_p, pdata in query_peers_parallel(cfg, timeout=(1.5, 3.0)):
+        if not ok_p or (skip_peer_poll and pid == skip_peer_poll):
+            continue
+        op = pdata.get("active_operation") or {}
+        op_state = str(op.get("state") or "idle").lower()
+        if op_state not in ("", "idle"):
+            pname = str((peers.get(pid) or {}).get("name") or pid)
+            det = str(op.get("detail") or op_state)
+            el = _format_op_elapsed(op.get("elapsed_s"))
+            return (
+                False,
+                f"Cannot start: {pname} ({pid}) is already {op_state} ({det}, {el} ago). Wait until they finish instead of racing.",
+            )
+    return True, ""
+
+
 def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup: bool = False) -> int:
     if not cfg.get("enabled"):
         return 0
     ensure_local_agent(cfg)
+    ok_busy, msg_busy = _check_peer_active_operations(cfg)
+    if not ok_busy:
+        print(f"[FAIL] {msg_busy}", file=sys.stderr)
+        return 1
     own = load_ownership(cfg)
     rt = inspect_minecraft_runtime(
         cfg["server_dir"],
@@ -230,12 +268,23 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
         c_mc_state = str(cstate.get("mc_state") or "stopped")
         c_sync_state = str(cstate.get("sync_state") or "uninitialized")
         c_manifest = str(cstate.get("manifest_sha256") or "")
+        c_pending = cstate.get("pending_start")
+        if isinstance(c_pending, dict) and c_pending.get("node_id") and c_pending.get("node_id") != my_id:
+            p_who = str(c_pending.get("node_name") or c_pending.get("node_id"))
+            p_what = str(c_pending.get("detail") or c_pending.get("phase") or "starting")
+            print(f"[FAIL] Fail-closed: {p_who} is already syncing/starting in Cloud ({p_what}). Wait until they finish.", file=sys.stderr)
+            return 1
         skip_peer_poll = ""
 
         if c_epoch > 0 and c_owner and c_owner != my_id:
             if c_mc_state == "running":
                 if no_handover:
                     print(f"[FAIL] Minecraft is running on {c_owner_name} ({c_owner}).", file=sys.stderr)
+                    return 1
+                _set_local_operation(cfg, "handover", f"Handover from {c_owner_name}")
+                ok_rsv, msg_rsv, _ = reserve_cloud_start(cfg, phase="handover", detail=f"Live handover from {c_owner_name}")
+                if not ok_rsv:
+                    print(f"[FAIL] {msg_rsv}", file=sys.stderr)
                     return 1
                 print(f"[INFO] Minecraft is currently running on {c_owner_name} ({c_owner}). Starting safe live handover...")
                 ok_h, msg_h, new_own = perform_handover_to_me(
@@ -255,6 +304,11 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                 # Previous owner stopped without finishing cloud upload; try P2P handover if reachable
                 ok_p, _, _ = query_peer_status(cfg, c_owner, timeout=4.0)
                 if ok_p and not no_handover:
+                    _set_local_operation(cfg, "handover", f"Direct handover from {c_owner_name}")
+                    ok_rsv, msg_rsv, _ = reserve_cloud_start(cfg, phase="handover", detail=f"Direct handover from {c_owner_name}")
+                    if not ok_rsv:
+                        print(f"[FAIL] {msg_rsv}", file=sys.stderr)
+                        return 1
                     if not ui_is_live():
                         print(f"[INFO] {c_owner_name} has unsynced local state and is online. Pulling via direct handover...")
                     (ok_h, msg_h, new_own), _ = run_with_progress_box(
@@ -288,6 +342,11 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     if ok_p:
                         skip_peer_poll = c_owner
                         if (pdata.get("runtime") or {}).get("running") or pdata.get("local_offline_changes"):
+                            _set_local_operation(cfg, "handover", f"Live peer sync from {c_owner_name}")
+                            ok_rsv, msg_rsv, _ = reserve_cloud_start(cfg, phase="handover", detail=f"Peer sync from {c_owner_name}")
+                            if not ok_rsv:
+                                print(f"[FAIL] {msg_rsv}", file=sys.stderr)
+                                return 1
                             if not ui_is_live():
                                 print(f"[INFO] {c_owner_name} is online with newer local changes. Syncing via direct handover...")
                             (ok_h, msg_h, new_own), _ = run_with_progress_box(
@@ -310,6 +369,11 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
 
                 # Other PC is stopped & cloud is synced -> pull directly from cloud even if other PC is OFF!
                 if not handled_via_p2p and (own.get("last_manifest_sha256") != c_manifest or not (Path(cfg["server_dir"]).expanduser() / "world").is_dir()):
+                    _set_local_operation(cfg, "pulling_cloud", f"Cloud Download ({c_owner_name})")
+                    ok_rsv, msg_rsv, _ = reserve_cloud_start(cfg, phase="pulling_cloud", detail=f"Cloud Download ({c_owner_name})")
+                    if not ok_rsv:
+                        print(f"[FAIL] {msg_rsv}", file=sys.stderr)
+                        return 1
                     if not ui_is_live():
                         print(f"[INFO] Latest world is in cloud from {c_owner_name} (even if their PC is OFF). Syncing delta...")
                     (ok_pull, msg_pull), _ = run_with_progress_box(
@@ -332,6 +396,11 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
             jar_name = str(cfg.get("server_jar") or "").strip()
             missing_jar = bool(jar_name and not (srv_p / jar_name).is_file())
             if not (srv_p / "world").is_dir() or missing_jar:
+                _set_local_operation(cfg, "pulling_cloud", "Cloud Restore")
+                ok_rsv, msg_rsv, _ = reserve_cloud_start(cfg, phase="pulling_cloud", detail="Cloud Restore")
+                if not ok_rsv:
+                    print(f"[FAIL] {msg_rsv}", file=sys.stderr)
+                    return 1
                 if not ui_is_live():
                     print("[INFO] Restoring world from cloud...")
                 (ok_pull, msg_pull), _ = run_with_progress_box(
@@ -384,6 +453,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
         return 0
 
     if safety.get("needs_handover") and not no_handover:
+        _set_local_operation(cfg, "handover", "P2P Peer Handover")
         if not ui_is_live():
             print(f"[INFO] {safety['reason']}")
             print("[INFO] Initiating safe two-computer hosting handover...")
@@ -1141,65 +1211,75 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     except Exception:
         pass
 
-    # Enforce single-active-host safety + automatic safe handover if needed
-    rc_pre = cmd_pre_start(cfg, skip_backup=skip_backup)
-    if rc_pre != 0:
-        return rc_pre
+    # Enforce single-active-host safety + automatic safe handover if needed, broadcasting busy state during sync/boot
+    started_ok = False
+    _set_local_operation(cfg, "starting", "Checking cluster lock & peers...")
+    try:
+        rc_pre = cmd_pre_start(cfg, skip_backup=skip_backup)
+        if rc_pre != 0:
+            return rc_pre
 
-    if ui_is_live():
-        def _start_call() -> tuple[int, dict[str, Any]]:
-            return _local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
+        _set_local_operation(cfg, "booting", "Starting Minecraft server...")
+        if ui_is_live():
+            def _start_call() -> tuple[int, dict[str, Any]]:
+                return _local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
 
-        def _start_rows(el: float, tick: int) -> list[str]:
-            rows = [
-                format_status_row("spin", "Minecraft Server", detect_mc_log_stage(cfg["server_dir"], el), tick=tick),
-            ]
-            for pname, label in (("playit", "Playit.gg"), ("tailscale", "Tailscale"), ("azure", "Azure Relay")):
-                if pname in providers:
-                    rows.append(format_status_row("spin", label, "Connecting...", tick=tick))
-                else:
-                    rows.append(format_status_row("skip", label, "Not selected"))
-            return rows
+            def _start_rows(el: float, tick: int) -> list[str]:
+                rows = [
+                    format_status_row("spin", "Minecraft Server", detect_mc_log_stage(cfg["server_dir"], el), tick=tick),
+                ]
+                for pname, label in (("playit", "Playit.gg"), ("tailscale", "Tailscale"), ("azure", "Azure Relay")):
+                    if pname in providers:
+                        rows.append(format_status_row("spin", label, "Connecting...", tick=tick))
+                    else:
+                        rows.append(format_status_row("skip", label, "Not selected"))
+                return rows
 
-        (code, resp), elapsed_s = run_with_live_box(
-            f"MC SERVER • STARTING ({cfg['node_name']})",
-            _start_call,
-            _start_rows,
-        )
+            (code, resp), elapsed_s = run_with_live_box(
+                f"MC SERVER • STARTING ({cfg['node_name']})",
+                _start_call,
+                _start_rows,
+            )
+            if code != 200 or not resp.get("ok"):
+                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                _rollback_failed_cloud_start(cfg)
+                return 1
+            started_ok = True
+            prov_res = resp.get("providers") or {}
+            print_startup_summary(
+                cfg,
+                mode,
+                providers,
+                prov_res,
+                resp.get("pid"),
+                elapsed_s,
+                get_lan_ipv4(),
+                collect_tailscale_info() if "tailscale" in providers else {},
+            )
+            return 0
+
+        print(f"\n========== MCSERVER STARTUP ({cfg['node_name']}) ==========")
+        print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
+        print("Starting Minecraft server...")
+        code, resp = _local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
         if code != 200 or not resp.get("ok"):
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
             _rollback_failed_cloud_start(cfg)
             return 1
+        started_ok = True
+
         prov_res = resp.get("providers") or {}
-        print_startup_summary(
-            cfg,
-            mode,
-            providers,
-            prov_res,
-            resp.get("pid"),
-            elapsed_s,
-            get_lan_ipv4(),
-            collect_tailscale_info() if "tailscale" in providers else {},
-        )
+        for pname, pres in (prov_res.get("results") or {}).items():
+            tag = "[ OK ]" if pres.get("ok") else "[WARN]"
+            print(f"  {tag} {pname}: {pres.get('msg')}")
+
+        print(f"[ OK ] Minecraft running (PID {resp.get('pid')})")
+        _print_addresses(cfg, providers, prov_res)
         return 0
-
-    print(f"\n========== MCSERVER STARTUP ({cfg['node_name']}) ==========")
-    print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
-    print("Starting Minecraft server...")
-    code, resp = _local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
-    if code != 200 or not resp.get("ok"):
-        print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-        _rollback_failed_cloud_start(cfg)
-        return 1
-
-    prov_res = resp.get("providers") or {}
-    for pname, pres in (prov_res.get("results") or {}).items():
-        tag = "[ OK ]" if pres.get("ok") else "[WARN]"
-        print(f"  {tag} {pname}: {pres.get('msg')}")
-
-    print(f"[ OK ] Minecraft running (PID {resp.get('pid')})")
-    _print_addresses(cfg, providers, prov_res)
-    return 0
+    finally:
+        _set_local_operation(cfg, "idle")
+        if not started_ok:
+            release_cloud_reservation(cfg)
 
 
 def _stop_systemd_playit_if_needed() -> bool:
@@ -1680,13 +1760,19 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
             ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
             if ok_cs:
                 print(f"  Cloud Lock (CF DO):  owner={cstate.get('owner_id') or '-'}, mc={cstate.get('mc_state')}, sync={cstate.get('sync_state')}, epoch={cstate.get('epoch')}")
+                pstart = cstate.get("pending_start")
+                if isinstance(pstart, dict) and pstart.get("node_id"):
+                    print(f"  Cloud Lease:         {pstart.get('node_name') or pstart.get('node_id')} ({pstart.get('detail') or pstart.get('phase')})")
             else:
                 print(f"  Cloud Lock (CF DO):  UNREACHABLE ({msg_cs})")
         for pid, ok_p, msg_p, pdata in query_peers_parallel(cfg, timeout=(1.5, 4.0)):
             if ok_p:
                 pr = pdata.get("runtime") or {}
                 po = pdata.get("ownership") or {}
-                print(f"  Peer ({pid}):   ONLINE (mc_running={pr.get('running')}, owner={po.get('owner_id')}, epoch={po.get('epoch')})")
+                op = pdata.get("active_operation") or {}
+                op_s = str(op.get("state") or "idle").lower()
+                extra_op = f", op={op_s}:{op.get('detail') or op_s} ({_format_op_elapsed(op.get('elapsed_s'))})" if op_s not in ("", "idle") else ""
+                print(f"  Peer ({pid}):   ONLINE (mc_running={pr.get('running')}, owner={po.get('owner_id')}, epoch={po.get('epoch')}{extra_op})")
             else:
                 print(f"  Peer ({pid}):   UNREACHABLE ({msg_p})")
         return 0
@@ -1729,6 +1815,9 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
             if ok_cs:
                 print(f"  Cloud Owner:         {cstate.get('owner_name') or cstate.get('owner_id') or '-'} (epoch {cstate.get('epoch')})")
                 print(f"  Cloud MC State:      {cstate.get('mc_state')} | Sync State: {cstate.get('sync_state')}")
+                pstart = cstate.get("pending_start")
+                if isinstance(pstart, dict) and pstart.get("node_id"):
+                    print(f"  Cloud Lease:         {pstart.get('node_name') or pstart.get('node_id')} ({pstart.get('detail') or pstart.get('phase')})")
             else:
                 print(f"  Cloud Status:        UNREACHABLE ({msg_cs})")
         print()
@@ -1737,7 +1826,13 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
             if ok_p:
                 pr = pdata.get("runtime") or {}
                 po = pdata.get("ownership") or {}
-                print(f"  {pid}: ONLINE | MC={'running' if pr.get('running') else 'stopped'} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
+                op = pdata.get("active_operation") or {}
+                op_s = str(op.get("state") or "idle").lower()
+                if op_s not in ("", "idle") and not pr.get("running"):
+                    op_lbl = f"SYNCING/STARTING ({op.get('detail') or op_s}, {_format_op_elapsed(op.get('elapsed_s'))})"
+                    print(f"  {pid}: {op_lbl} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
+                else:
+                    print(f"  {pid}: ONLINE | MC={'running' if pr.get('running') else 'stopped'} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
                 addrs = po.get("joining_addresses") or {}
                 if addrs:
                     print(f"    Active addresses: {addrs}")

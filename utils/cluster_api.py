@@ -39,6 +39,55 @@ from utils.sync_manifest import (
 
 win_providers = WindowsProviderManager()
 _local_op_lock = threading.Lock()
+_active_ops_lock = threading.Lock()
+_active_ops: dict[str, dict[str, Any]] = {}
+
+
+def set_active_operation(
+    state_dir: str | Path,
+    *,
+    state: str = "idle",
+    detail: str = "",
+    ttl_s: float = 1800.0,
+) -> dict[str, Any]:
+    key = str(Path(state_dir).expanduser().resolve())
+    norm_state = str(state or "idle").strip().lower() or "idle"
+    now = time.time()
+    with _active_ops_lock:
+        if norm_state == "idle":
+            _active_ops.pop(key, None)
+            return {"state": "idle", "detail": "", "elapsed_s": 0}
+        prev = _active_ops.get(key)
+        started_at = float(prev["started_at"]) if (prev and prev.get("started_at")) else now
+        entry = {
+            "state": norm_state,
+            "detail": str(detail or "").strip()[:140],
+            "started_at": started_at,
+            "expires_at": now + max(10.0, min(3600.0, float(ttl_s or 1800.0))),
+        }
+        _active_ops[key] = entry
+        return {
+            "state": entry["state"],
+            "detail": entry["detail"],
+            "elapsed_s": max(0, int(now - started_at)),
+        }
+
+
+def get_active_operation(state_dir: str | Path) -> dict[str, Any]:
+    key = str(Path(state_dir).expanduser().resolve())
+    now = time.time()
+    with _active_ops_lock:
+        entry = _active_ops.get(key)
+        if not entry:
+            return {"state": "idle", "detail": "", "elapsed_s": 0}
+        if now > float(entry.get("expires_at") or 0):
+            _active_ops.pop(key, None)
+            return {"state": "idle", "detail": "", "elapsed_s": 0}
+        return {
+            "state": str(entry.get("state") or "idle"),
+            "detail": str(entry.get("detail") or ""),
+            "elapsed_s": max(0, int(now - float(entry.get("started_at") or now))),
+        }
 
 
 def _is_loopback(client_address: Any) -> bool:
@@ -264,6 +313,7 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
             "os": cfg["os"],
             "ownership": own,
             "runtime": rt,
+            "active_operation": get_active_operation(get_cluster_state_dir()),
             "local_offline_changes": peer_has_unsynced_local_changes(cfg, own, rt),
         })
         return True
@@ -288,6 +338,7 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
                 "config": {k: v for k, v in cfg.items() if k != "cluster_secret"},
                 "ownership": own,
                 "runtime": rt,
+                "active_operation": get_active_operation(get_cluster_state_dir()),
                 "providers": prov,
                 "managed_running": mc_server.is_running(),
                 "managed_ready": mc_server.is_ready(),
@@ -503,6 +554,7 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 own["joining_addresses"] = prov_res.get("addresses", {})
                 append_history(own, "server_started", f"providers={','.join(providers) or 'local'}")
                 save_ownership(own)
+                set_active_operation(get_cluster_state_dir(), state="idle")
 
                 _send_json(handler, {
                     "ok": True,
@@ -511,6 +563,19 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     "ownership": own,
                 })
                 return True
+
+        if path == "/v1/local/operation":
+            op_state = str(body.get("state") or "idle").strip().lower()
+            op_detail = str(body.get("detail") or "").strip()
+            op_ttl = float(body.get("ttl_s") or 1800.0)
+            res_op = set_active_operation(
+                get_cluster_state_dir(),
+                state=op_state,
+                detail=op_detail,
+                ttl_s=op_ttl,
+            )
+            _send_json(handler, {"ok": True, "active_operation": res_op})
+            return True
 
         if path == "/v1/local/stop":
             with _local_op_lock, cluster_mutex(timeout_seconds=15.0):
@@ -537,6 +602,7 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 own["joining_addresses"] = {}
                 append_history(own, "server_stopped", "graceful")
                 save_ownership(own)
+                set_active_operation(get_cluster_state_dir(), state="idle")
 
                 _send_json(handler, {"ok": True, "providers": prov_stop, "ownership": own})
                 return True

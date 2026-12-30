@@ -94,10 +94,21 @@ export class ClusterLockDO extends DurableObject {
       last_backup_file: "",
       active_providers: [],
       joining_addresses: {},
+      pending_start: null,
       peers: {},
       updated_at_utc: new Date().toISOString(),
       history: [],
     };
+  }
+
+  _activePendingStart(state) {
+    const p = state.pending_start;
+    if (!p || typeof p !== "object") return null;
+    if (Number(p.expires_at_ms || 0) <= Date.now()) {
+      state.pending_start = null;
+      return null;
+    }
+    return p;
   }
 
   _upsertPeer(state, nodeId, nodeName, endpoints, port = 7842, osName = "") {
@@ -155,7 +166,9 @@ export class ClusterLockDO extends DurableObject {
     const action = parts[1] || "state";
 
     if (request.method === "GET" && action === "state") {
-      return jsonResp({ ok: true, state: this._loadState(clusterId) });
+      const s = this._loadState(clusterId);
+      this._activePendingStart(s);
+      return jsonResp({ ok: true, state: s });
     }
 
     if (request.method !== "POST") {
@@ -185,6 +198,15 @@ export class ClusterLockDO extends DurableObject {
         }, 409);
       }
 
+      const pending = this._activePendingStart(state);
+      if (pending && pending.node_id !== reqId) {
+        return jsonResp({
+          ok: false,
+          msg: `${pending.node_name || pending.node_id} is currently ${pending.phase || "starting"} (${pending.detail || "sync in progress"}). Wait until they finish.`,
+          state,
+        }, 409);
+      }
+
       if (state.epoch > 0 && state.owner_id && state.owner_id !== reqId) {
         if (state.mc_state === "running") {
           return jsonResp({
@@ -209,6 +231,7 @@ export class ClusterLockDO extends DurableObject {
       state.sync_state = "dirty";
       state.active_providers = Array.isArray(body.active_providers) ? body.active_providers : [];
       state.joining_addresses = body.joining_addresses && typeof body.joining_addresses === "object" ? body.joining_addresses : {};
+      state.pending_start = null;
       if (Array.isArray(body.endpoints)) {
         this._upsertPeer(state, reqId, reqName, body.endpoints, body.port, body.os);
       }
@@ -239,6 +262,7 @@ export class ClusterLockDO extends DurableObject {
       if (body.backup_file) state.last_backup_file = String(body.backup_file);
       state.active_providers = [];
       state.joining_addresses = {};
+      state.pending_start = null;
       if (Array.isArray(body.endpoints)) {
         this._upsertPeer(state, nodeId, nodeName, body.endpoints, body.port, body.os);
       }
@@ -275,6 +299,7 @@ export class ClusterLockDO extends DurableObject {
       if (body.manifest_sha256) state.manifest_sha256 = String(body.manifest_sha256);
       state.active_providers = [];
       state.joining_addresses = {};
+      state.pending_start = null;
       if (Array.isArray(body.endpoints)) {
         this._upsertPeer(state, newId, newName, body.endpoints, body.port, body.os);
       }
@@ -315,8 +340,52 @@ export class ClusterLockDO extends DurableObject {
       if (body.manifest_sha256) state.manifest_sha256 = String(body.manifest_sha256);
       state.active_providers = [];
       state.joining_addresses = {};
+      state.pending_start = null;
       const saved = this._saveState(state, "break_glass_recover", `to=${reqId}`);
       return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "reserve") {
+      const reqId = String(body.requester_id || "").trim();
+      const reqName = String(body.requester_name || reqId).trim();
+      const phase = String(body.phase || "starting").trim();
+      const detail = String(body.detail || "").trim().slice(0, 140);
+      const ttlMs = Math.max(15000, Math.min(1800000, Number(body.ttl_s || 1200) * 1000));
+      if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+
+      if (state.mc_state === "running" && state.owner_id && state.owner_id !== reqId) {
+        return jsonResp({ ok: false, msg: `Minecraft is currently running on ${state.owner_name || state.owner_id}`, state }, 409);
+      }
+      const pending = this._activePendingStart(state);
+      if (pending && pending.node_id !== reqId) {
+        return jsonResp({
+          ok: false,
+          msg: `${pending.node_name || pending.node_id} is already ${pending.phase || "starting"} (${pending.detail || "sync in progress"}).`,
+          state,
+        }, 409);
+      }
+      const nowMs = Date.now();
+      state.pending_start = {
+        node_id: reqId,
+        node_name: reqName,
+        phase,
+        detail,
+        started_at_utc: (pending && pending.node_id === reqId && pending.started_at_utc) ? pending.started_at_utc : new Date(nowMs).toISOString(),
+        expires_at_ms: nowMs + ttlMs,
+      };
+      const saved = this._saveState(state, "", "");
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "release-reserve") {
+      const nodeId = String(body.node_id || "").trim();
+      const pending = this._activePendingStart(state);
+      if (pending && (!nodeId || pending.node_id === nodeId)) {
+        state.pending_start = null;
+        const saved = this._saveState(state, "", "");
+        return jsonResp({ ok: true, state: saved });
+      }
+      return jsonResp({ ok: true, state });
     }
 
     return jsonResp({ ok: false, msg: `Unknown action: ${action}` }, 404);

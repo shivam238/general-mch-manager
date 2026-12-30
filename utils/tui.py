@@ -718,6 +718,11 @@ def print_status_box(
                 label_col=lbl_w,
             )
             c_rows.append(f"  {DIM}{'Cloud State:':<{lbl_w}}{RESET}{cs.get('mc_state')} | {sync_col}{sync_s}{RESET}")
+            pstart = cs.get("pending_start")
+            if isinstance(pstart, dict) and pstart.get("node_id"):
+                p_lbl = pstart.get("node_name") or pstart.get("node_id")
+                p_det = pstart.get("detail") or pstart.get("phase") or "starting"
+                c_rows.extend(_kv_wrapped_rows("Cloud Lease:", f"{p_lbl} ({p_det})", inner_width=inner, label_col=lbl_w, value_prefix=YELLOW, value_suffix=RESET))
         else:
             c_rows = _kv_wrapped_rows("Cloud Status:", f"UNREACHABLE ({msg_cs})", inner_width=inner, label_col=lbl_w, value_prefix=RED, value_suffix=RESET)
         sections.append(c_rows)
@@ -728,15 +733,25 @@ def print_status_box(
             if ok_p:
                 pr = pdata.get("runtime") or {}
                 po = pdata.get("ownership") or {}
+                op = pdata.get("active_operation") or {}
+                op_state = str(op.get("state") or "idle").lower()
                 p_mc = "running" if pr.get("running") else "stopped"
                 ep_raw = str(pdata.get("_endpoint") or "")
                 ep_host = ep_raw.rsplit(":", 1)[0] if ":" in ep_raw else ep_raw
                 via = f" ({ep_host})" if ep_host else ""
-                summary = f"Agent ONLINE{via} | MC={p_mc} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}"
+                if op_state not in ("", "idle") and not pr.get("running"):
+                    el_s = int(op.get("elapsed_s") or 0)
+                    el_str = f"{el_s // 60}m {el_s % 60}s" if el_s >= 60 else f"{el_s}s"
+                    op_det = str(op.get("detail") or op_state)
+                    badge_col = YELLOW
+                    summary = f"SYNCING/STARTING ({op_det}, {el_str}){via} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}"
+                else:
+                    badge_col = GREEN
+                    summary = f"Agent ONLINE{via} | MC={p_mc} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}"
                 prefix_plain = f"  {ch['dot']} {pid}: "
                 max_tail = max(20, inner - len(prefix_plain) - 2)
                 chunks = _wrap_plain(summary, max_tail)
-                p_rows.append(f"  {GREEN}{ch['dot']} {pid}:{RESET} {chunks[0]}")
+                p_rows.append(f"  {badge_col}{ch['dot']} {pid}:{RESET} {chunks[0]}")
                 for extra in chunks[1:]:
                     p_rows.append(f"{' ' * len(prefix_plain)}{extra}")
             else:

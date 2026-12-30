@@ -952,6 +952,98 @@ class RemainingCoverageTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             mock_stop.assert_called_once_with(cfg)
 
+    def test_active_operation_lease_prevents_race_and_shows_in_status(self):
+        import os as _os
+        import time
+        import mc_cli
+        from utils import cloud_sync, cluster_api, tui
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp) / "state"
+            st.mkdir()
+
+            # 1. set_active_operation tracks operation + auto-expires cleanly when TTL passes
+            op = cluster_api.set_active_operation(st, state="pulling_cloud", detail="Cloud Download (Shivam)", ttl_s=120)
+            self.assertEqual(op["state"], "pulling_cloud")
+            self.assertEqual(cluster_api.get_active_operation(st)["state"], "pulling_cloud")
+
+            with cluster_api._active_ops_lock:
+                key = str(st.resolve())
+                cluster_api._active_ops[key]["expires_at"] = time.time() - 1.0
+            self.assertEqual(cluster_api.get_active_operation(st)["state"], "idle")
+
+            # 2. Online peer reporting `pulling_cloud` MUST block concurrent `cmd_pre_start` / `mcserver on`
+            cfg = {
+                "enabled": True,
+                "node_id": "shivam-fedora",
+                "node_name": "Shivam",
+                "os": "linux",
+                "server_dir": tmp,
+                "backups_dir": str(Path(tmp) / "bkp"),
+                "server_jar": "fabric-server-launch.jar",
+                "cluster_id": "darkeeidea-smp",
+                "mc_port": 25565,
+                "voicechat_port": 24454,
+                "peers": {"samyank-win11": {"name": "Samyank", "endpoints": ["100.105.88.41:7842"]}},
+            }
+            peer_busy = [(
+                "samyank-win11",
+                True,
+                "OK",
+                {
+                    "_endpoint": "100.105.88.41:7842",
+                    "runtime": {"running": False},
+                    "ownership": {"owner_id": "samyank-win11", "epoch": 44},
+                    "active_operation": {"state": "pulling_cloud", "detail": "Cloud Download (Shivam)", "elapsed_s": 568},
+                },
+            )]
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                 mock.patch.object(mc_cli, "query_peers_parallel", return_value=peer_busy), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf:
+                rc = mc_cli.cmd_pre_start(cfg)
+            self.assertEqual(rc, 1)
+            self.assertIn("samyank-win11", err_buf.getvalue().lower())
+            self.assertIn("pulling_cloud", err_buf.getvalue().lower())
+
+            # 3. `cmd_win_on` always clears local operation back to `idle` even if `cmd_pre_start` fails
+            op_calls = []
+            with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                 mock.patch.object(mc_cli, "_local_get", return_value=(500, {})), \
+                 mock.patch.object(mc_cli, "_set_local_operation", side_effect=lambda _c, s, *a, **k: op_calls.append(s)), \
+                 mock.patch.object(mc_cli, "cmd_pre_start", return_value=1), \
+                 mock.patch.object(mc_cli, "release_cloud_reservation"):
+                rc_on = mc_cli.cmd_win_on(cfg, ["local"])
+            self.assertEqual(rc_on, 1)
+            self.assertEqual(op_calls[0], "starting")
+            self.assertEqual(op_calls[-1], "idle")
+
+            # 4. reserve_cloud_start allows 404 (legacy worker) and blocks 409 (active peer lease)
+            c_cfg = dict(cfg, cloud_coordinator_url="https://w.example", cloud_blob_sas_url="https://b.example/c?s=1", cluster_secret="f" * 64)
+            with mock.patch.object(cloud_sync, "_do_request", return_value=(False, 404, {"ok": False})):
+                ok404, _, _ = cloud_sync.reserve_cloud_start(c_cfg)
+            self.assertTrue(ok404)
+            with mock.patch.object(cloud_sync, "_do_request", return_value=(False, 409, {"ok": False, "msg": "Samyank is already pulling_cloud"})):
+                ok409, msg409, _ = cloud_sync.reserve_cloud_start(c_cfg)
+            self.assertFalse(ok409)
+            self.assertIn("samyank", msg409.lower())
+
+            # 5. print_status_box shows SYNCING/STARTING + elapsed AND Cloud Lease without box overflow
+            own = {"owner_name": "Shivam", "owner_id": "shivam-fedora", "epoch": 45, "transfer_state": "idle", "last_backup_file": "b.tar.gz"}
+            rt = {"running": False, "tcp_port_open": False, "udp_voicechat_open": False}
+            cs = (True, "OK", {
+                "owner_name": "Shivam", "epoch": 45, "mc_state": "stopped", "sync_state": "synced",
+                "pending_start": {"node_id": "samyank-win11", "node_name": "Samyank", "phase": "pulling_cloud", "detail": "Cloud Download (Shivam)"},
+            })
+            with mock.patch("shutil.get_terminal_size", return_value=_os.terminal_size((98, 35))), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as buf_st:
+                tui.print_status_box(cfg, own, rt, {"connected": True, "ipv4": "100.72.65.38"}, cs, peer_busy)
+                plain_st = tui._ANSI_RE.sub("", buf_st.getvalue())
+            st_lines = [ln for ln in plain_st.strip().splitlines() if ln]
+            self.assertEqual(len({len(ln) for ln in st_lines}), 1)
+            self.assertIn("SYNCING/STARTING (Cloud Download (Shivam), 9m 28s)", "".join(st_lines))
+            self.assertIn("Cloud Lease:", plain_st)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

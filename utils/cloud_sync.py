@@ -179,6 +179,52 @@ def acquire_cloud_lock(
     return True, "Acquired cloud lock", st
 
 
+def reserve_cloud_start(
+    cfg: dict[str, Any],
+    *,
+    phase: str = "starting",
+    detail: str = "",
+    ttl_s: int = 1200,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Reserve a short-lived pending_start lease in Cloud DO; degrades gracefully on legacy workers (404)."""
+    if not cloud_configured(cfg):
+        return True, "Cloud not configured", {}
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "reserve",
+        payload={
+            "requester_id": cfg["node_id"],
+            "requester_name": cfg["node_name"],
+            "phase": phase,
+            "detail": detail,
+            "ttl_s": int(ttl_s),
+        },
+        timeout=8.0,
+    )
+    st = dict(data.get("state") or {})
+    if code == 404:
+        return True, "Legacy coordinator without reserve endpoint", st
+    if not ok:
+        return False, str(data.get("msg") or f"Reserve rejected (HTTP {code})"), st
+    return True, "Reserved start lease", st
+
+
+def release_cloud_reservation(cfg: dict[str, Any]) -> None:
+    if not cloud_configured(cfg):
+        return
+    try:
+        _do_request(
+            cfg,
+            "POST",
+            "release-reserve",
+            payload={"node_id": cfg["node_id"]},
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
 def mark_cloud_stopped(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     ok, code, data = _do_request(
         cfg,
