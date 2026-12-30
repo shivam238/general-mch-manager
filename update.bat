@@ -134,6 +134,8 @@ New-Item -ItemType Directory -Force -Path $tmpStage | Out-Null
 $stagedSrc = ''
 $commitLabel = ''
 $agentStoppedForUpdate = $false
+$swapPendingBackup = $false
+$runningExtraProfiles = New-Object System.Collections.Generic.List[string]
 $pythonExe = ''
 
 function Get-LocalPythonPath {
@@ -236,9 +238,27 @@ try {
         exit $instRc
     }
 
-    # 3B. Existing install update mode: stop agent, atomic repo.new -> repo swap, verify deps, restart agent
+    # 3B. Existing install update mode: snapshot extra running profile agents, stop, pre-check, atomic swap, keep .bak until agent restarts
     $pythonExe = Get-LocalPythonPath
     if (-not $noRestart) {
+        $activeFile = Join-Path $installBase 'active_profile.txt'
+        $activeSlug = if (Test-Path -LiteralPath $activeFile) { (Get-Content -Raw -Encoding UTF8 -LiteralPath $activeFile).Trim() } else { '' }
+        if (Test-Path -LiteralPath $profRoot) {
+            Get-ChildItem -LiteralPath $profRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $pSlug = $_.Name
+                $pCfgPath = Join-Path $_.FullName 'cluster_config.json'
+                if ($pSlug -and ($pSlug -ne $activeSlug) -and (Test-Path -LiteralPath $pCfgPath)) {
+                    try {
+                        $pCfg = Get-Content -Raw -Encoding UTF8 -LiteralPath $pCfgPath | ConvertFrom-Json
+                        $pPort = [int]$pCfg.agent_port
+                        if ($pPort -gt 0) {
+                            $rPing = Invoke-WebRequest -Uri "http://127.0.0.1:$pPort/v1/cluster/ping" -TimeoutSec 1 -UseBasicParsing -ErrorAction Stop
+                            if ($rPing.StatusCode -eq 200) { $runningExtraProfiles.Add($pSlug) }
+                        }
+                    } catch {}
+                }
+            }
+        }
         Write-Step 'Stopping local background agent for file swap...'
         $agentStoppedForUpdate = $true
         try {
@@ -251,6 +271,28 @@ try {
 
     $normStaged = [System.IO.Path]::GetFullPath($stagedSrc).TrimEnd('\')
     $normRepo   = [System.IO.Path]::GetFullPath($repoLink).TrimEnd('\')
+
+    function Test-StagedPython([string]$dirPath) {
+        if (-not $pythonExe) { return $true }
+        $pyCheck = @"
+import py_compile, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+targets = [root / 'mc_cli.py', root / 'mc_agent.py']
+u = root / 'utils'
+if u.is_dir():
+    targets.extend(sorted(u.glob('*.py')))
+for t in targets:
+    if t.is_file():
+        py_compile.compile(str(t), doraise=True)
+"@
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        & $pythonExe -c $pyCheck $dirPath
+        $ok = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = $prevPref
+        return $ok
+    }
 
     function Invoke-AtomicRepoSwap([string]$srcPath) {
         $repoNew = "$repoLink.new"
@@ -265,8 +307,13 @@ try {
             Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue
             throw 'Staged repo copy failed verification; existing installation untouched.'
         }
+        if (-not (Test-StagedPython $repoNew)) {
+            Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue
+            throw 'Staged Python syntax check failed; existing installation untouched.'
+        }
         if (Test-Path -LiteralPath $repoLink) {
             Move-Item -LiteralPath $repoLink -Destination $repoBak -Force
+            $script:swapPendingBackup = $true
         }
         try {
             Move-Item -LiteralPath $repoNew -Destination $repoLink -Force
@@ -274,10 +321,8 @@ try {
             if ((Test-Path -LiteralPath $repoBak) -and -not (Test-Path -LiteralPath $repoLink)) {
                 Move-Item -LiteralPath $repoBak -Destination $repoLink -Force -ErrorAction SilentlyContinue
             }
+            $script:swapPendingBackup = $false
             throw
-        }
-        if (Test-Path -LiteralPath $repoBak) {
-            Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue
         }
     }
 
@@ -329,20 +374,22 @@ try {
         }
     }
 
-    $agentPort = 7842
+    $agentPorts = New-Object System.Collections.Generic.HashSet[int]
     foreach ($cp in $cfgCandidates) {
         if (Test-Path -LiteralPath $cp) {
             try {
                 $cj = Get-Content -Raw -Encoding UTF8 -LiteralPath $cp | ConvertFrom-Json
-                if ($cj.agent_port) { $agentPort = [int]$cj.agent_port; break }
+                if ($cj.agent_port) { [void]$agentPorts.Add([int]$cj.agent_port) }
             } catch {}
         }
     }
+    if ($agentPorts.Count -eq 0) { [void]$agentPorts.Add(7842) }
+    $agentPortStrings = @($agentPorts | Sort-Object | ForEach-Object { "$_" })
     if ($isAdmin) {
         try {
             Remove-NetFirewallRule -DisplayName 'MC-Host-Manager-Agent-TCP' -ErrorAction SilentlyContinue
-            New-NetFirewallRule -DisplayName 'MC-Host-Manager-Agent-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $agentPort -RemoteAddress 100.64.0.0/10 -Profile Private,Public | Out-Null
-            Write-Ok 'Updated MC-Host-Manager-Agent-TCP firewall rule (Tailscale 100.64.0.0/10).'
+            New-NetFirewallRule -DisplayName 'MC-Host-Manager-Agent-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $agentPortStrings -RemoteAddress 100.64.0.0/10 -Profile Private,Public | Out-Null
+            Write-Ok ("Updated MC-Host-Manager-Agent-TCP firewall rule (Tailscale 100.64.0.0/10, ports: " + ($agentPortStrings -join ', ') + ").")
         } catch {}
     }
 
@@ -359,7 +406,17 @@ try {
         if ($agentRc -ne 0) {
             throw "Files updated, but local agent failed to start (exit code $agentRc). Run 'mcserver agent start'."
         }
+        foreach ($pSlug in $runningExtraProfiles) {
+            try {
+                & $pythonExe (Join-Path $repoLink 'mc_cli.py') --server $pSlug agent start 2>$null | Out-Null
+            } catch {}
+        }
         $agentStoppedForUpdate = $false
+    }
+
+    $swapPendingBackup = $false
+    if (Test-Path -LiteralPath "$repoLink.bak") {
+        Remove-Item -LiteralPath "$repoLink.bak" -Force -Recurse -ErrorAction SilentlyContinue
     }
 
     Write-Host ''
@@ -372,10 +429,26 @@ try {
     Write-Host "        Run 'mcserver status' anytime to verify." -ForegroundColor Cyan
 }
 finally {
+    if ($swapPendingBackup -and (Test-Path -LiteralPath "$repoLink.bak")) {
+        try {
+            Write-Warn 'Update failed after swap; rolling back to previous version...'
+            if (Test-Path -LiteralPath $repoLink) { Remove-Item -LiteralPath $repoLink -Force -Recurse -ErrorAction SilentlyContinue }
+            Move-Item -LiteralPath "$repoLink.bak" -Destination $repoLink -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath (Join-Path $repoLink 'windows\mcserver.ps1')) {
+                Copy-Item -LiteralPath (Join-Path $repoLink 'windows\mcserver.ps1') -Destination (Join-Path $scriptsDir 'mcserver.ps1') -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath (Join-Path $repoLink 'windows\mcserver.cmd')) {
+                Copy-Item -LiteralPath (Join-Path $repoLink 'windows\mcserver.cmd') -Destination (Join-Path $binDir 'mcserver.cmd') -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
     if ($agentStoppedForUpdate -and -not $noRestart -and $pythonExe -and (Test-Path -LiteralPath (Join-Path $repoLink 'mc_cli.py'))) {
         try {
             Write-Warn 'Restoring local agent after interruption...'
             & $pythonExe (Join-Path $repoLink 'mc_cli.py') agent start 2>$null | Out-Null
+            foreach ($pSlug in $runningExtraProfiles) {
+                & $pythonExe (Join-Path $repoLink 'mc_cli.py') --server $pSlug agent start 2>$null | Out-Null
+            }
         } catch {}
     }
     if (Test-Path -LiteralPath "$repoLink.new") {

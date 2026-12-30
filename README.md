@@ -67,7 +67,7 @@ flowchart LR
   - Local agent control routes (`/v1/local/*`) require a user-only local token (`X-MC-Local-Token`), reject browser `Origin` headers, and validate loopback `Host` headers to prevent browser CSRF and DNS rebinding attacks.
   - Invited Windows friends have `mcserver console` disabled by default (`allow_console: false`) unless explicitly enabled (`--allow-friends-console`).
   - `mcserver kick <node_id>` revokes peer access and rotates `cluster_secret` across remaining online peers; `mcserver leave` cleanly disconnects a host without deleting local worlds.
-  - **Treat Invite Tokens Like Passwords:** `MCHOST-PAIR-v1:...` tokens contain your shared `cluster_secret` (and Azure Blob SAS link if Cloud Mode is enabled). Anyone with the token can join and access cluster files—share only over private DM and never post publicly. If leaked, run `mcserver kick <id>` (to rotate `cluster_secret`) and rotate your Cloud SAS/secret.
+  - **Treat Invite Tokens Like Passwords:** `MCHOST-PAIR-v1:...` tokens contain your shared `cluster_secret` (and Azure Blob SAS link if Cloud Mode is enabled). Anyone with the token can join and access cluster files—share only over private DM and never post publicly. If leaked, run `mcserver rotate-secret` (or `mcserver kick <id>` to revoke a member) and rotate your Cloud SAS/secret.
   - **Only invite people you fully trust:** Synced `mods/` and `plugins/` contain executable JVM code run automatically on every host that starts the server.
 
 ---
@@ -128,7 +128,7 @@ You don't need to clone or extract the whole repository. Just download **one fil
 | `mcserver pair-init [--invite\|--append]` | Generate a multi-host invite token |
 | `mcserver pair-join "<token>"` | Join a cluster (auto-creates a separate profile if you already host another) |
 | `mcserver peers` / `peer-add` / `peer-remove` | Inspect or edit cluster peer list |
-| `mcserver kick <id>` / `leave` | Revoke peer + rotate cluster secret, or leave cleanly |
+| `mcserver kick <id>` / `rotate-secret` / `leave` | Revoke peer + rotate secret, rotate leaked token secret, or leave cleanly |
 | `mcserver sync-push` / `cloud-cleanup` | Manually push stopped state or prune old Azure snapshots (`--dry-run` ok) |
 | `mcserver recover --confirm-peer-offline` | Break-glass ownership recovery if previous owner hardware died |
 | `mcserver help` | Show categorized in-terminal command reference |

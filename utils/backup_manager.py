@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 import time
@@ -1405,6 +1406,7 @@ def restore_backup(
         return False
     stage_root: Path | None = None
     rollback_root: Path | None = None
+    preserve_rollback = False
     try:
         cb = progress_cb if progress_cb is not None else (lambda *_: None)
         cb(10, "Reading backup archive...")
@@ -1464,12 +1466,26 @@ def restore_backup(
             for w in reversed(swapped):
                 dst_w = server_path / w
                 if dst_w.exists():
-                    safe_rmtree(dst_w)
+                    try:
+                        safe_rmtree(dst_w)
+                    except Exception:
+                        preserve_rollback = True
             for w in moved_old:
                 bak_w = rollback_root / w
                 dst_w = server_path / w
-                if bak_w.exists() and not dst_w.exists():
-                    os.replace(bak_w, dst_w)
+                if bak_w.exists():
+                    if not dst_w.exists():
+                        try:
+                            os.replace(bak_w, dst_w)
+                        except Exception:
+                            preserve_rollback = True
+                    else:
+                        preserve_rollback = True
+            if preserve_rollback:
+                print(
+                    f"[WARN] Incomplete rollback after zip restore error; previous world preserved at: {rollback_root}",
+                    file=sys.stderr,
+                )
             raise
 
         cb(100, "Backup restored.")
@@ -1479,5 +1495,5 @@ def restore_backup(
     finally:
         if stage_root is not None and stage_root.exists():
             safe_rmtree(stage_root)
-        if rollback_root is not None and rollback_root.exists():
+        if rollback_root is not None and rollback_root.exists() and not preserve_rollback:
             safe_rmtree(rollback_root)

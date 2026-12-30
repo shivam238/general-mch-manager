@@ -134,16 +134,36 @@ restart_agent() {
     return 1
 }
 
+restart_extra_profiles() {
+    local slug
+    command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/mc_cli.py" ]] || return 0
+    for slug in "${RUNNING_EXTRA_PROFILES[@]:-}"; do
+        [[ -n "$slug" ]] || continue
+        python3 "$REPO_INSTALL/mc_cli.py" --server "$slug" agent start >/dev/null 2>&1 || true
+    done
+}
+
 # 2. Fetch or locate latest source into verified staging directory
 TMP_STAGE="$(mktemp -d /tmp/mch-update-XXXXXX)"
 AGENT_STOPPED_FOR_UPDATE=0
+SWAP_PENDING_BACKUP=0
+RUNNING_EXTRA_PROFILES=()
 
 cleanup() {
     local rc=$?
+    if (( rc != 0 && SWAP_PENDING_BACKUP == 1 )) && [[ -d "${REPO_INSTALL}.bak" ]]; then
+        echo "[WARN ] Update failed after swap; rolling back to previous version..." >&2
+        rm -rf "$REPO_INSTALL" 2>/dev/null || true
+        mv "${REPO_INSTALL}.bak" "$REPO_INSTALL" 2>/dev/null || true
+        if [[ -f "$REPO_INSTALL/linux/mcserver" ]]; then
+            install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver" 2>/dev/null || true
+        fi
+    fi
     rm -rf "$TMP_STAGE" "${REPO_INSTALL}.new" 2>/dev/null || true
     if (( AGENT_STOPPED_FOR_UPDATE == 1 && NO_RESTART == 0 )) && [[ -f "$REPO_INSTALL/mc_cli.py" ]]; then
         echo "[WARN ] Attempting to restore mc-host-agent after interruption..." >&2
-        restart_agent
+        restart_agent || true
+        restart_extra_profiles || true
     fi
     return "$rc"
 }
@@ -233,8 +253,33 @@ if (( ALREADY_INSTALLED == 0 )); then
     exit 0
 fi
 
-# 3B. Existing install path: stop agent, atomically stage -> swap repo, verify deps, restart agent
+# 3B. Existing install path: snapshot active profile agents, stop, pre-check, atomic swap, keep .bak until agent restarts
 if (( NO_RESTART == 0 )); then
+    if command -v python3 >/dev/null 2>&1 && [[ -d "$STATE_BASE/profiles" ]]; then
+        while IFS= read -r ps_slug; do
+            [[ -n "$ps_slug" ]] && RUNNING_EXTRA_PROFILES+=("$ps_slug")
+        done < <(python3 - "$STATE_BASE" <<'PY' 2>/dev/null || true
+import json, sys, urllib.request
+from pathlib import Path
+base = Path(sys.argv[1])
+active_f = base / "active_profile.txt"
+active = active_f.read_text(encoding="utf-8", errors="replace").strip() if active_f.is_file() else ""
+for p in sorted((base / "profiles").glob("*/cluster_config.json")):
+    slug = p.parent.name
+    if slug == active:
+        continue
+    try:
+        port = int(json.loads(p.read_text(encoding="utf-8")).get("agent_port") or 0)
+        if not port:
+            continue
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/cluster/ping", timeout=0.6) as resp:
+            if resp.status == 200:
+                print(slug)
+    except Exception:
+        pass
+PY
+)
+    fi
     AGENT_STOPPED_FOR_UPDATE=1
     if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files mc-host-agent.service >/dev/null 2>&1; then
         systemctl --user stop mc-host-agent.service 2>/dev/null || true
@@ -249,6 +294,24 @@ if [[ -d "$REPO_INSTALL" ]] && [[ "$(cd "$STAGED_SRC" && pwd)" == "$(cd "$REPO_I
     SAME_DIR=1
 fi
 
+verify_staged_python() {
+    local dir="$1"
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$dir" <<'PY'
+import py_compile, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+targets = [root / "mc_cli.py", root / "mc_agent.py"]
+for sub in ("utils",):
+    d = root / sub
+    if d.is_dir():
+        targets.extend(sorted(d.glob("*.py")))
+for t in targets:
+    if t.is_file():
+        py_compile.compile(str(t), doraise=True)
+PY
+}
+
 atomic_swap_repo() {
     local src_dir="$1"
     local new_dir="${REPO_INSTALL}.new"
@@ -262,16 +325,22 @@ atomic_swap_repo() {
         echo "[FAIL] Staged copy verification failed; existing install untouched." >&2
         return 1
     fi
+    if ! verify_staged_python "$new_dir"; then
+        rm -rf "$new_dir"
+        echo "[FAIL] Staged Python syntax check failed; existing install untouched." >&2
+        return 1
+    fi
     if [[ -d "$REPO_INSTALL" ]]; then
         mv "$REPO_INSTALL" "$bak_dir"
+        SWAP_PENDING_BACKUP=1
     fi
     if ! mv "$new_dir" "$REPO_INSTALL"; then
         [[ -d "$bak_dir" && ! -e "$REPO_INSTALL" ]] && mv "$bak_dir" "$REPO_INSTALL" || true
+        SWAP_PENDING_BACKUP=0
         rm -rf "$new_dir" 2>/dev/null || true
         echo "[FAIL] Atomic repo swap failed; restored previous install." >&2
         return 1
     fi
-    rm -rf "$bak_dir" 2>/dev/null || true
 }
 
 if (( SAME_DIR == 0 )); then
@@ -312,6 +381,7 @@ if (( NO_RESTART == 0 )); then
         echo "[FAIL] Files updated, but mc-host-agent failed to restart. Check 'mcserver agent start'." >&2
         exit 1
     fi
+    restart_extra_profiles || true
     AGENT_STOPPED_FOR_UPDATE=0
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
         echo "[ OK  ] Restarted systemd user service: mc-host-agent.service"
@@ -319,6 +389,9 @@ if (( NO_RESTART == 0 )); then
         echo "[ OK  ] Restarted background mc-host-agent."
     fi
 fi
+
+SWAP_PENDING_BACKUP=0
+rm -rf "${REPO_INSTALL}.bak" 2>/dev/null || true
 
 echo
 if [[ -n "$COMMIT_LABEL" ]]; then

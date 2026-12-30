@@ -56,6 +56,7 @@ from utils.cli_pairing import (
     cmd_peer_add,
     cmd_peer_remove,
     cmd_peers,
+    cmd_rotate_secret,
 )
 from utils.cli_status import (
     _agent_alive_dir,
@@ -439,6 +440,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     if cmd == "kick":
         target = next((a for a in rest if not a.startswith("-")), "")
         return cmd_kick(cfg, target, force=("--force" in rest))
+    if cmd == "rotate-secret":
+        return cmd_rotate_secret(cfg)
     if cmd == "leave":
         return cmd_leave(cfg, force_abandon=("--force-abandon" in rest))
     if cmd == "pair-join":

@@ -326,6 +326,34 @@ class RemainingCoverageTests(unittest.TestCase):
             self.assertEqual((srv / "my_custom_world" / "level.dat").read_bytes(), b"PRE_FAIL_STATE")
             self.assertEqual(list(srv.glob(".zip-restore-*")), [])
 
+            # If swap fails AND rollback move back fails (e.g. file lock), rollback_root MUST NOT be deleted
+            real_replace = backup_manager.os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(src, dst):
+                calls["n"] += 1
+                src_s = str(src)
+                dst_s = str(dst)
+                # 1st call moves old world -> .zip-restore-rollback-* (let succeed)
+                # 2nd call moves staged new world -> dst (fail!)
+                # 3rd call attempts rollback .zip-restore-rollback-* -> dst (fail too!)
+                if calls["n"] >= 2 and (".zip-restore-" in src_s or ".zip-restore-" in dst_s):
+                    raise PermissionError("Simulated lock during swap/rollback")
+                return real_replace(src, dst)
+
+            err_buf = io.StringIO()
+            with mock.patch("utils.backup_manager.os.replace", side_effect=flaky_replace), \
+                 mock.patch("sys.stderr", err_buf):
+                self.assertFalse(backup_manager.restore_backup(only_overworld_zip, srv))
+            rb_dirs = list(srv.glob(".zip-restore-rollback-*"))
+            self.assertEqual(len(rb_dirs), 1)
+            self.assertEqual((rb_dirs[0] / "my_custom_world" / "level.dat").read_bytes(), b"PRE_FAIL_STATE")
+            self.assertIn(str(rb_dirs[0]), err_buf.getvalue())
+            # Restore world for downstream checks
+            if not (srv / "my_custom_world").exists():
+                real_replace(rb_dirs[0] / "my_custom_world", srv / "my_custom_world")
+            backup_manager.safe_rmtree(rb_dirs[0])
+
             # Missing/malformed checksum refusal
             arc = backup_manager.create_verified_tar_backup(srv, bkp, keep=2)
             sha_file = Path(f"{arc}.sha256")
@@ -1618,6 +1646,9 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertIn("ErrorActionPreference = 'Continue'", bat_txt)
         self.assertIn('"/c `"`"$env:SELF`"', bat_txt)
         self.assertIn("local agent failed to start", bat_txt)
+        self.assertIn("swapPendingBackup", bat_txt)
+        self.assertIn("runningExtraProfiles", bat_txt)
+        self.assertIn("Test-StagedPython", bat_txt)
 
         real_bash = _find_working_bash()
         if real_bash:
@@ -1685,6 +1716,45 @@ class RemainingCoverageTests(unittest.TestCase):
                 self.assertTrue((lbin / "mcserver").is_file())
                 self.assertEqual(json.loads((state_dir / "cluster_config.json").read_text(encoding="utf-8"))["node_id"], "keep-me")
                 self.assertEqual((state_dir / ".mc-local-token").read_text(encoding="utf-8").strip(), "keep-secret-token")
+
+                # Pre-swap Python syntax gate MUST reject broken Python package BEFORE touching existing repo
+                bad_pkg = root / "bad-py-src"
+                shutil.copytree(pkg_src, bad_pkg)
+                (bad_pkg / "mc_agent.py").write_text("def broken(:\n", encoding="utf-8")
+                r_badpy = subprocess.run(
+                    ["bash", str(up_sh), "--source", str(bad_pkg), "--no-restart"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r_badpy.returncode, 0)
+                self.assertIn("syntax check failed", (r_badpy.stdout + r_badpy.stderr).lower())
+                self.assertTrue((installed_repo / "marker.txt").is_file())
+
+                # Post-swap failure (e.g. broken mc_cli agent start) MUST roll back to previous repo.bak
+                home_clean = root / "clean_home"
+                home_clean.mkdir()
+                env_rb = dict(env)
+                env_rb["HOME"] = str(home_clean)
+                env_rb["XDG_CONFIG_HOME"] = str(home_clean / ".config")
+                env_rb.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                env_rb.pop("XDG_RUNTIME_DIR", None)
+                (installed_repo / "good_sentinel.txt").write_text("OLD_WORKING_VERSION\n", encoding="utf-8")
+                bad_runtime_pkg = root / "bad-runtime-src"
+                shutil.copytree(pkg_src, bad_runtime_pkg)
+                (bad_runtime_pkg / "mc_cli.py").write_text("import sys\nsys.exit(42)\n", encoding="utf-8")
+                r_rb = subprocess.run(
+                    ["bash", str(up_sh), "--source", str(bad_runtime_pkg)],
+                    env=env_rb,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r_rb.returncode, 0)
+                self.assertIn("rolling back", (r_rb.stdout + r_rb.stderr).lower())
+                self.assertTrue((installed_repo / "good_sentinel.txt").is_file())
+                self.assertFalse(Path(str(installed_repo) + ".bak").exists())
 
                 # When configured mc_port is listening on loopback, BOTH normal and --install MUST refuse safely
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_mc:
@@ -1758,6 +1828,47 @@ class RemainingCoverageTests(unittest.TestCase):
                             )
                         except Exception:
                             pass
+
+    def test_rotate_secret_syncs_peer_without_revoking(self):
+        import io
+        import mc_cli
+        from utils.cluster_state import load_cluster_config, save_cluster_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp) / "state"
+            old_sec = "a" * 64
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "demo-smp",
+                    "cluster_secret": old_sec,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "peers": {"friend-b": {"name": "FriendB", "endpoints": ["100.64.0.2:7842"], "port": 7842}},
+                    "revoked_peers": [],
+                })
+                cfg = load_cluster_config()
+                seen_posts = []
+
+                def fake_post(_cfg, secret, peer_id, path, payload, **_kw):
+                    seen_posts.append((secret, peer_id, path, payload))
+                    return True, "100.64.0.2:7842"
+
+                with mock.patch.object(mc_cli, "_post_signed_to_peer", side_effect=fake_post), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO) as out_buf:
+                    rc = mc_cli.main(["rotate-secret"])
+
+                self.assertEqual(rc, 0)
+                new_cfg = load_cluster_config()
+                self.assertNotEqual(new_cfg["cluster_secret"], old_sec)
+                self.assertEqual(len(new_cfg["cluster_secret"]), 64)
+                self.assertEqual(new_cfg["revoked_peers"], [])
+                self.assertIn("friend-b", new_cfg["peers"])
+                self.assertEqual(len(seen_posts), 1)
+                self.assertEqual(seen_posts[0][0], old_sec)
+                self.assertEqual(seen_posts[0][2], "/v1/cluster/rotate-secret")
+                self.assertEqual(seen_posts[0][3], {"new_secret": new_cfg["cluster_secret"]})
+                self.assertIn("Rotated shared cluster_secret", out_buf.getvalue())
 
 
 if __name__ == "__main__":

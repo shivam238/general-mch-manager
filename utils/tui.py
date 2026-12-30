@@ -935,6 +935,7 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
         ("mcserver peer-add --id <id> --ip <ip>", "Manually add or update a peer host entry"),
         ("mcserver peer-remove <node_id>", "Remove a peer host entry (no secret rotation)"),
         ("mcserver kick <node_id> [--force]", "Revoke peer access & rotate cluster secret"),
+        ("mcserver rotate-secret", "Rotate shared cluster secret (invalidate leaked tokens)"),
         ("mcserver leave [--force-abandon]", "Leave this cluster cleanly and notify peers"),
         ("mcserver recover --confirm-peer-offline", "Break-glass ownership recovery when peer PC is dead"),
         ("mcserver agent [start|status]", "Start or check background cluster agent daemon"),

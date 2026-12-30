@@ -356,6 +356,74 @@ def _post_signed_to_peer(cfg: dict[str, Any], secret: str, peer_id: str, path: s
     return False, last_err
 
 
+def _rotate_cluster_secret_and_sync(cfg: dict[str, Any], *, revoked_node_id: str = "") -> tuple[list[str], list[str]]:
+    """Generate a new cluster_secret, push to online trusted peers, and persist locally."""
+    c = _cli()
+    old_secret = str(cfg.get("cluster_secret") or "")
+    new_secret = c.generate_cluster_secret()
+    peers = dict(cfg.get("peers") or {})
+    if revoked_node_id:
+        peers.pop(revoked_node_id, None)
+
+    rotated_ok: list[str] = []
+    rotate_offline: list[str] = []
+    for other_id in sorted(peers.keys()):
+        payload: dict[str, Any] = {"new_secret": new_secret}
+        if revoked_node_id:
+            payload["revoked_node_id"] = revoked_node_id
+        ok_r, msg_r = c._post_signed_to_peer(
+            cfg,
+            old_secret,
+            other_id,
+            "/v1/cluster/rotate-secret",
+            payload,
+        )
+        if ok_r:
+            rotated_ok.append(other_id)
+        else:
+            rotate_offline.append(f"{other_id} ({msg_r})")
+
+    with c.cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = c.load_cluster_config()
+        if revoked_node_id:
+            cur_peers = dict(cur_cfg.get("peers") or {})
+            cur_peers.pop(revoked_node_id, None)
+            cur_cfg["peers"] = cur_peers
+            rev = list(cur_cfg.get("revoked_peers") or [])
+            if revoked_node_id not in rev:
+                rev.append(revoked_node_id)
+            cur_cfg["revoked_peers"] = rev
+        cur_cfg["cluster_secret"] = new_secret
+        c.save_cluster_config(cur_cfg)
+    return rotated_ok, rotate_offline
+
+
+def _print_post_rotation_steps(cfg: dict[str, Any], rotated_ok: list[str], rotate_offline: list[str]) -> None:
+    c = _cli()
+    if rotated_ok:
+        print(f"  - Synced new secret to online peers: {', '.join(rotated_ok)}")
+    if rotate_offline:
+        print(f"  [WARN] Offline trusted peers still hold old secret: {', '.join(rotate_offline)}")
+        print("         Run 'mcserver pair-init --invite' and share the new token with those offline friends.")
+    if c.cloud_configured(cfg):
+        print("  [ACTION REQUIRED FOR CLOUD MODE]:")
+        print("    1. Update Worker secret: cd cloudflare_worker && npx wrangler secret put CLUSTER_SECRET")
+        print("       (new secret saved in cluster_config.json -> 'cluster_secret')")
+        print("    2. Rotate Azure Container SAS URL so any leaked invite link expires.")
+
+
+def cmd_rotate_secret(cfg: dict[str, Any]) -> int:
+    """Rotate shared cluster_secret across online peers without kicking any peer ID."""
+    if not cfg.get("enabled") or not cfg.get("cluster_secret"):
+        print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+    rotated_ok, rotate_offline = _rotate_cluster_secret_and_sync(cfg)
+    print("\n[ OK ] Rotated shared cluster_secret.")
+    print("  - Previously generated invite tokens are now invalid.")
+    _print_post_rotation_steps(cfg, rotated_ok, rotate_offline)
+    return 0
+
+
 def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int:
     c = _cli()
     pid = str(target_id or "").strip()
@@ -385,55 +453,15 @@ def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int
         )
         return 1
 
-    old_secret = str(cfg.get("cluster_secret") or "")
-    new_secret = c.generate_cluster_secret()
-    peers = dict(cfg.get("peers") or {})
-    existed = pid in peers
-    peers.pop(pid, None)
-
-    rotated_ok: list[str] = []
-    rotate_offline: list[str] = []
-    for other_id in sorted(peers.keys()):
-        ok_r, msg_r = c._post_signed_to_peer(
-            cfg,
-            old_secret,
-            other_id,
-            "/v1/cluster/rotate-secret",
-            {"new_secret": new_secret, "revoked_node_id": pid},
-        )
-        if ok_r:
-            rotated_ok.append(other_id)
-        else:
-            rotate_offline.append(f"{other_id} ({msg_r})")
-
-    rev = list(cfg.get("revoked_peers") or [])
-    if pid not in rev:
-        rev.append(pid)
-
-    with c.cluster_mutex(timeout_seconds=10.0):
-        cur_cfg = c.load_cluster_config()
-        cur_peers = dict(cur_cfg.get("peers") or {})
-        cur_peers.pop(pid, None)
-        cur_cfg["peers"] = cur_peers
-        cur_cfg["revoked_peers"] = rev
-        cur_cfg["cluster_secret"] = new_secret
-        c.save_cluster_config(cur_cfg)
+    existed = pid in (cfg.get("peers") or {})
+    rotated_ok, rotate_offline = _rotate_cluster_secret_and_sync(cfg, revoked_node_id=pid)
 
     if c.cloud_configured(cfg):
         c.remove_cloud_peer(cfg, pid)
 
     print(f"\n[ OK ] Kicked '{pid}' (removed={'yes' if existed else 'not in local peers'}, added to revoked_peers).")
     print("  - Rotated cluster_secret (old tokens/requests from that peer are now rejected!).")
-    if rotated_ok:
-        print(f"  - Synced new secret to online peers: {', '.join(rotated_ok)}")
-    if rotate_offline:
-        print(f"  [WARN] Offline trusted peers still hold old secret: {', '.join(rotate_offline)}")
-        print("         Run 'mcserver pair-init --invite' and share the new token with those offline friends.")
-    if c.cloud_configured(cfg):
-        print("  [ACTION REQUIRED FOR CLOUD MODE]:")
-        print("    1. Update Worker secret: cd cloudflare_worker && npx wrangler secret put CLUSTER_SECRET")
-        print("       (new secret saved in cluster_config.json -> 'cluster_secret')")
-        print("    2. Rotate Azure Container SAS URL so the kicked user's old SAS link expires.")
+    _print_post_rotation_steps(cfg, rotated_ok, rotate_offline)
     print("  - Tailscale: unshare/remove their machine in Tailscale Admin if shared across accounts.")
     return 0
 
