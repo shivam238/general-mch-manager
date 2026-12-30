@@ -1600,15 +1600,25 @@ class RemainingCoverageTests(unittest.TestCase):
                 tgz = root / "release.tar.gz"
                 with tarfile.open(tgz, "w:gz") as tf:
                     tf.add(pkg_src, arcname="passmyworld-cli-main")
+                txz = root / "release.tar.xz"
+                with tarfile.open(txz, "w:xz") as tf:
+                    tf.add(pkg_src, arcname="passmyworld-cli-main")
 
                 env = os.environ.copy()
                 env["XDG_DATA_HOME"] = str(xdg_data)
                 env["XDG_STATE_HOME"] = str(xdg_state)
                 env["MCH_LOCAL_BIN"] = str(lbin)
 
-                # Update succeeds from archive, removes stale code file, installs wrapper, preserves state/token
+                # Help text uses current script filename (e.g. passmyworld-linux.sh)
+                alias_sh = root / "passmyworld-linux.sh"
+                shutil.copy2(up_sh, alias_sh)
+                r_help = subprocess.run(["bash", str(alias_sh), "--help"], capture_output=True, text=True, check=False)
+                self.assertEqual(r_help.returncode, 0)
+                self.assertIn("passmyworld-linux.sh", r_help.stdout)
+
+                # Update succeeds from .tar.xz AND atomic swap leaves zero .new/.bak dirs and preserves state/token
                 r_ok = subprocess.run(
-                    ["bash", str(up_sh), "--source", str(tgz), "--no-restart"],
+                    ["bash", str(up_sh), "--source", str(txz), "--no-restart"],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -1617,25 +1627,28 @@ class RemainingCoverageTests(unittest.TestCase):
                 self.assertEqual(r_ok.returncode, 0, r_ok.stdout + "\n" + r_ok.stderr)
                 self.assertTrue((installed_repo / "marker.txt").is_file())
                 self.assertFalse((installed_repo / "stale.py").exists())
+                self.assertFalse(Path(str(installed_repo) + ".new").exists())
+                self.assertFalse(Path(str(installed_repo) + ".bak").exists())
                 self.assertTrue((lbin / "mcserver").is_file())
                 self.assertEqual(json.loads((state_dir / "cluster_config.json").read_text(encoding="utf-8"))["node_id"], "keep-me")
                 self.assertEqual((state_dir / ".mc-local-token").read_text(encoding="utf-8").strip(), "keep-secret-token")
 
-                # When configured mc_port is listening on loopback, updater MUST refuse safely
+                # When configured mc_port is listening on loopback, BOTH normal and --install MUST refuse safely
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_mc:
                     s_mc.bind(("127.0.0.1", 0))
                     s_mc.listen(1)
                     busy_port = s_mc.getsockname()[1]
                     (state_dir / "cluster_config.json").write_text(json.dumps({"mc_port": busy_port}), encoding="utf-8")
-                    r_busy = subprocess.run(
-                        ["bash", str(up_sh), "--source", str(tgz), "--no-restart"],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertNotEqual(r_busy.returncode, 0)
-                    self.assertIn("running", (r_busy.stdout + r_busy.stderr).lower())
+                    for extra_flags in ([], ["--install"]):
+                        r_busy = subprocess.run(
+                            ["bash", str(up_sh), "--source", str(tgz), "--no-restart", *extra_flags],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertNotEqual(r_busy.returncode, 0)
+                        self.assertIn("running", (r_busy.stdout + r_busy.stderr).lower())
 
                 # Fresh system (no cluster_config.json / profiles/) MUST auto-route into install-linux.sh
                 fresh_data = root / "fresh_share"

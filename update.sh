@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Unified 1-click Linux Installer & Auto-Updater for passmyworld-cli.
 # - First run on a new PC: downloads latest repo, runs setup + wizard automatically.
-# - Any later run: updates code & CLI cleanly while preserving configs, tokens, worlds, and backups.
+# - Any later run: updates code & CLI atomically while preserving configs, tokens, worlds, and backups.
 
 BRANCH="${MCH_UPDATE_BRANCH:-main}"
 GITHUB_REPO="${MCH_GITHUB_REPO:-shivam238/passmyworld-cli}"
@@ -11,6 +11,9 @@ SOURCE_OVERRIDE=""
 NO_RESTART=0
 FORCE_INSTALL=0
 INSTALL_ARGS=()
+SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
+SCRIPT_NAME="$(basename "${SCRIPT_PATH:-passmyworld-linux.sh}")"
+[[ -z "$SCRIPT_NAME" || "$SCRIPT_NAME" == "bash" || "$SCRIPT_NAME" == "-bash" ]] && SCRIPT_NAME="passmyworld-linux.sh"
 
 while (( $# > 0 )); do
     case "$1" in
@@ -19,7 +22,7 @@ while (( $# > 0 )); do
         --no-restart) NO_RESTART=1; shift ;;
         --install) FORCE_INSTALL=1; shift ;;
         -h|--help)
-            echo "Usage: bash update.sh [--branch main] [--source <dir-or-tarball>] [--install] [--no-restart]"
+            echo "Usage: bash $SCRIPT_NAME [--branch main] [--source <dir-or-archive>] [--install] [--no-restart]"
             echo "First run installs passmyworld-cli + runs Setup Wizard. Subsequent runs update in-place."
             exit 0
             ;;
@@ -27,7 +30,6 @@ while (( $# > 0 )); do
     esac
 done
 
-SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 SCRIPT_DIR=""
 if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
     SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
@@ -53,53 +55,116 @@ else
 fi
 echo "=========================================================="
 
-# 1. Safety guard: refuse while Minecraft is running locally
+# 1. Safety guard: ALWAYS refuse if a Minecraft server or configured MC port is active (even with --install)
 check_ports_and_java() {
-    if pgrep -f 'fabric-server-launch\.jar|cardboard-server' >/dev/null 2>&1; then
-        return 1
-    fi
-    local ports="25565"
+    local meta_out="25565|||"
     if command -v python3 >/dev/null 2>&1 && [[ -d "$STATE_BASE" ]]; then
-        ports=$(python3 - "$STATE_BASE" <<'PY' 2>/dev/null || echo "25565"
-import json, sys
+        meta_out=$(python3 - "$STATE_BASE" <<'PY' 2>/dev/null || echo "25565|||"
+import json, re, sys
 from pathlib import Path
 base = Path(sys.argv[1])
-found = {"25565"}
+ports = {"25565"}
+jars = []
 for p in [base / "cluster_config.json", *base.glob("profiles/*/cluster_config.json")]:
     if p.is_file():
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
             if d.get("mc_port"):
-                found.add(str(int(d["mc_port"])))
+                ports.add(str(int(d["mc_port"])))
+            j = str(d.get("server_jar") or "").strip()
+            if j and j not in jars:
+                jars.append(re.escape(j))
         except Exception:
             pass
-print(" ".join(sorted(found)))
+print(" ".join(sorted(ports)) + "|||" + "|".join(jars))
 PY
 )
     fi
+
+    local ports="${meta_out%%|||*}"
+    local extra_jars="${meta_out#*|||}"
+    local jar_regex='fabric-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|forge.*\.jar|neoforge.*\.jar|minecraft_server.*\.jar'
+    [[ -n "$extra_jars" ]] && jar_regex="${jar_regex}|${extra_jars}"
+
+    if pgrep -f "$jar_regex" >/dev/null 2>&1; then
+        return 1
+    fi
+
+    local pt
     if command -v ss >/dev/null 2>&1; then
-        local pt
         for pt in $ports; do
             if ss -tuln 2>/dev/null | grep -qE "[:.]$pt[[:space:]]"; then
                 return 1
             fi
         done
+    elif command -v python3 >/dev/null 2>&1; then
+        if ! python3 - "$ports" <<'PY' 2>/dev/null; then
+import socket, sys
+for p in sys.argv[1].split():
+    try:
+        with socket.create_connection(("127.0.0.1", int(p)), timeout=0.25):
+            sys.exit(1)
+    except OSError:
+        pass
+sys.exit(0)
+PY
+            return 1
+        fi
     fi
     return 0
 }
 
-if (( ALREADY_INSTALLED == 1 )) && ! check_ports_and_java; then
+if ! check_ports_and_java; then
     echo "[FAIL] Minecraft server is currently RUNNING on this PC." >&2
-    echo "Run 'mcserver off' first so your world saves & syncs before updating." >&2
+    echo "Run 'mcserver off' first so your world saves & syncs before continuing." >&2
     exit 1
 fi
 
+restart_agent() {
+    if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
+        systemctl --user daemon-reload 2>/dev/null || true
+        systemctl --user restart mc-host-agent.service >/dev/null 2>&1 && return 0 || true
+    fi
+    if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/mc_cli.py" ]]; then
+        python3 "$REPO_INSTALL/mc_cli.py" agent start >/dev/null 2>&1 || true
+    fi
+}
+
 # 2. Fetch or locate latest source into verified staging directory
 TMP_STAGE="$(mktemp -d /tmp/mch-update-XXXXXX)"
+AGENT_STOPPED_FOR_UPDATE=0
+
 cleanup() {
-    rm -rf "$TMP_STAGE"
+    local rc=$?
+    rm -rf "$TMP_STAGE" "${REPO_INSTALL}.new" 2>/dev/null || true
+    if (( AGENT_STOPPED_FOR_UPDATE == 1 && NO_RESTART == 0 )) && [[ -f "$REPO_INSTALL/mc_cli.py" ]]; then
+        echo "[WARN ] Attempting to restore mc-host-agent after interruption..." >&2
+        restart_agent
+    fi
+    return "$rc"
 }
 trap cleanup EXIT
+
+extract_archive_to() {
+    local arc="$1"
+    local dest="$2"
+    mkdir -p "$dest"
+    case "${arc,,}" in
+        *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -q "$arc" -d "$dest"
+            elif command -v python3 >/dev/null 2>&1; then
+                python3 -m zipfile -e "$arc" "$dest"
+            else
+                echo "[FAIL] Need unzip or python3 to extract '$arc'." >&2
+                return 1
+            fi
+            ;;
+        *)
+            tar -xf "$arc" -C "$dest"
+            ;;
+    esac
+}
 
 STAGED_SRC=""
 COMMIT_LABEL=""
@@ -112,8 +177,7 @@ if [[ -n "$SOURCE_OVERRIDE" ]]; then
         cp -a "$SOURCE_OVERRIDE/." "$STAGED_SRC/"
     elif [[ -f "$SOURCE_OVERRIDE" ]]; then
         echo "[FETCH] Extracting archive: $SOURCE_OVERRIDE"
-        mkdir -p "$TMP_STAGE/ext"
-        tar -xzf "$SOURCE_OVERRIDE" -C "$TMP_STAGE/ext"
+        extract_archive_to "$SOURCE_OVERRIDE" "$TMP_STAGE/ext"
         if [[ -f "$TMP_STAGE/ext/mc_cli.py" ]]; then
             STAGED_SRC="$TMP_STAGE/ext"
         else
@@ -144,8 +208,7 @@ if [[ -z "$STAGED_SRC" ]]; then
         echo "[FAIL] Need curl, wget, or git to fetch passmyworld-cli from GitHub." >&2
         exit 1
     fi
-    mkdir -p "$TMP_STAGE/ext"
-    tar -xzf "$TMP_STAGE/main.tar.gz" -C "$TMP_STAGE/ext"
+    extract_archive_to "$TMP_STAGE/main.tar.gz" "$TMP_STAGE/ext"
     STAGED_SRC="$(find "$TMP_STAGE/ext" -mindepth 1 -maxdepth 2 -name mc_cli.py -exec dirname {} \; | head -n 1)"
 fi
 
@@ -166,8 +229,9 @@ if (( ALREADY_INSTALLED == 0 )); then
     exit 0
 fi
 
-# 3B. Existing install path: update code + CLI wrapper in-place, preserve all user state
+# 3B. Existing install path: stop agent, atomically stage -> swap repo, verify deps, restart agent
 if (( NO_RESTART == 0 )); then
+    AGENT_STOPPED_FOR_UPDATE=1
     if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files mc-host-agent.service >/dev/null 2>&1; then
         systemctl --user stop mc-host-agent.service 2>/dev/null || true
     fi
@@ -181,24 +245,43 @@ if [[ -d "$REPO_INSTALL" ]] && [[ "$(cd "$STAGED_SRC" && pwd)" == "$(cd "$REPO_I
     SAME_DIR=1
 fi
 
+atomic_swap_repo() {
+    local src_dir="$1"
+    local new_dir="${REPO_INSTALL}.new"
+    local bak_dir="${REPO_INSTALL}.bak"
+    rm -rf "$new_dir" "$bak_dir"
+    mkdir -p "$new_dir"
+    cp -a "$src_dir/." "$new_dir/"
+    rm -rf "$new_dir/.git" 2>/dev/null || true
+    if [[ ! -f "$new_dir/mc_cli.py" || ! -f "$new_dir/mc_agent.py" || ! -f "$new_dir/utils/cluster_state.py" ]]; then
+        rm -rf "$new_dir"
+        echo "[FAIL] Staged copy verification failed; existing install untouched." >&2
+        return 1
+    fi
+    if [[ -d "$REPO_INSTALL" ]]; then
+        mv "$REPO_INSTALL" "$bak_dir"
+    fi
+    if ! mv "$new_dir" "$REPO_INSTALL"; then
+        [[ -d "$bak_dir" && ! -e "$REPO_INSTALL" ]] && mv "$bak_dir" "$REPO_INSTALL" || true
+        rm -rf "$new_dir" 2>/dev/null || true
+        echo "[FAIL] Atomic repo swap failed; restored previous install." >&2
+        return 1
+    fi
+    rm -rf "$bak_dir" 2>/dev/null || true
+}
+
 if (( SAME_DIR == 0 )); then
     if [[ -d "$REPO_INSTALL/.git" ]] && command -v git >/dev/null 2>&1 && [[ -z "$SOURCE_OVERRIDE" ]]; then
         echo "[UPDATE] Fast-forwarding installed repo: $REPO_INSTALL"
         if git -C "$REPO_INSTALL" pull --ff-only origin "$BRANCH" 2>/dev/null; then
             [[ -z "$COMMIT_LABEL" ]] && COMMIT_LABEL="$(git -C "$REPO_INSTALL" rev-parse --short HEAD 2>/dev/null || true)"
         else
-            echo "[WARN ] Installed repo git pull skipped; refreshing code files from staged snapshot..."
-            for sub in utils windows linux cloudflare_worker tests; do
-                rm -rf "$REPO_INSTALL/$sub"
-            done
-            cp -a "$STAGED_SRC/." "$REPO_INSTALL/"
+            echo "[WARN ] Installed repo git pull skipped; replacing with clean staged snapshot..."
+            atomic_swap_repo "$STAGED_SRC"
         fi
     else
-        echo "[UPDATE] Installing updated files into: $REPO_INSTALL"
-        rm -rf "$REPO_INSTALL"
-        mkdir -p "$REPO_INSTALL"
-        cp -a "$STAGED_SRC/." "$REPO_INSTALL/"
-        rm -rf "$REPO_INSTALL/.git" 2>/dev/null || true
+        echo "[UPDATE] Updating installed files atomically: $REPO_INSTALL"
+        atomic_swap_repo "$STAGED_SRC"
     fi
 fi
 
@@ -208,19 +291,23 @@ echo "[ OK  ] Updated CLI wrapper: $LOCAL_BIN/mcserver"
 
 if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/requirements.txt" ]]; then
     if ! python3 -c "import requests, psutil" >/dev/null 2>&1; then
+        echo "[UPDATE] Installing Python dependencies..."
         python3 -m pip install --user -r "$REPO_INSTALL/requirements.txt" >/dev/null 2>&1 \
             || python3 -m pip install --user --break-system-packages -r "$REPO_INSTALL/requirements.txt" >/dev/null 2>&1 \
             || true
+        if ! python3 -c "import requests, psutil" >/dev/null 2>&1; then
+            echo "[FAIL] Missing required Python packages ('requests' and 'psutil') after update." >&2
+            echo "Install manually with: python3 -m pip install --user -r $REPO_INSTALL/requirements.txt" >&2
+            exit 1
+        fi
     fi
 fi
 
 if (( NO_RESTART == 0 )); then
+    restart_agent
+    AGENT_STOPPED_FOR_UPDATE=0
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
-        systemctl --user daemon-reload 2>/dev/null || true
-        systemctl --user restart mc-host-agent.service
         echo "[ OK  ] Restarted systemd user service: mc-host-agent.service"
-    else
-        python3 "$REPO_INSTALL/mc_cli.py" agent start || true
     fi
 fi
 

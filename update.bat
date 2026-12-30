@@ -81,9 +81,13 @@ if (-not $alreadyInstalled -and -not $isAdmin -and -not $noElevate -and [Environ
     }
 }
 
-# 1. Safety guard: refuse while Minecraft is running locally
+# 1. Safety guard: ALWAYS refuse while any configured Minecraft server or port is running (even with --install)
 $mcPorts = New-Object System.Collections.Generic.HashSet[int]
 [void]$mcPorts.Add(25565)
+$jarPatterns = New-Object System.Collections.Generic.List[string]
+foreach ($basePat in @('fabric-server-launch', 'cardboard-server', 'paper', 'purpur', 'forge', 'neoforge', 'server\.jar')) {
+    $jarPatterns.Add($basePat)
+}
 $cfgCandidates = @((Join-Path $installBase 'cluster_config.json'))
 $profRoot = Join-Path $installBase 'profiles'
 if (Test-Path -LiteralPath $profRoot) {
@@ -96,31 +100,31 @@ foreach ($cp in $cfgCandidates) {
         try {
             $cj = Get-Content -Raw -Encoding UTF8 -LiteralPath $cp | ConvertFrom-Json
             if ($cj.mc_port) { [void]$mcPorts.Add([int]$cj.mc_port) }
+            if ($cj.server_jar) { $jarPatterns.Add([regex]::Escape([string]$cj.server_jar)) }
         } catch {}
     }
 }
+$jarRegex = ($jarPatterns | Select-Object -Unique) -join '|'
 
-if ($alreadyInstalled) {
-    $portOpen = $false
-    foreach ($pt in $mcPorts) {
-        try {
-            if (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue) {
-                $portOpen = $true
-                break
-            }
-        } catch {}
-    }
-    $javaRunning = $false
+$portOpen = $false
+foreach ($pt in $mcPorts) {
     try {
-        $javaRunning = [bool](Get-CimInstance Win32_Process -Filter "Name LIKE 'java%'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and ($_.CommandLine -match 'fabric-server-launch|cardboard-server|server\.jar') })
+        if (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue) {
+            $portOpen = $true
+            break
+        }
     } catch {}
+}
+$javaRunning = $false
+try {
+    $javaRunning = [bool](Get-CimInstance Win32_Process -Filter "Name LIKE 'java%'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and ($_.CommandLine -match $jarRegex) })
+} catch {}
 
-    if ($portOpen -or $javaRunning) {
-        Write-Err 'Minecraft server is currently RUNNING on this PC!'
-        Write-Host "Run 'mcserver off' first so your world saves & syncs cleanly before updating." -ForegroundColor Yellow
-        exit 1
-    }
+if ($portOpen -or $javaRunning) {
+    Write-Err 'Minecraft server is currently RUNNING on this PC!'
+    Write-Host "Run 'mcserver off' first so your world saves & syncs cleanly before continuing." -ForegroundColor Yellow
+    exit 1
 }
 
 # 2. Fetch or locate latest source in verified temp staging dir
@@ -128,6 +132,18 @@ $tmpStage = Join-Path ([System.IO.Path]::GetTempPath()) ("mch-update-" + [guid]:
 New-Item -ItemType Directory -Force -Path $tmpStage | Out-Null
 $stagedSrc = ''
 $commitLabel = ''
+$agentStoppedForUpdate = $false
+$pythonExe = ''
+
+function Get-LocalPythonPath {
+    if (Test-Path -LiteralPath $pyPathFile) {
+        $cand = (Get-Content -Raw -Encoding UTF8 -LiteralPath $pyPathFile).Trim()
+        if ($cand -and (Test-Path -LiteralPath $cand)) { return $cand }
+    }
+    $cmdPy = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmdPy) { return $cmdPy.Source }
+    return ''
+}
 
 try {
     $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
@@ -141,7 +157,15 @@ try {
         } elseif (Test-Path -LiteralPath $sourceOverride -PathType Leaf) {
             Write-Step "Extracting local archive: $sourceOverride"
             $extDir = Join-Path $tmpStage 'ext'
-            Expand-Archive -LiteralPath $sourceOverride -DestinationPath $extDir -Force
+            New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+            if ($sourceOverride.ToLower().EndsWith('.zip')) {
+                Expand-Archive -LiteralPath $sourceOverride -DestinationPath $extDir -Force
+            } elseif (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+                & tar.exe -xf $sourceOverride -C $extDir
+                if ($LASTEXITCODE -ne 0) { throw "Failed to extract '$sourceOverride'." }
+            } else {
+                throw "Unsupported archive format for '$sourceOverride'."
+            }
             if (Test-Path -LiteralPath (Join-Path $extDir 'mc_cli.py')) {
                 $stagedSrc = $extDir
             } else {
@@ -204,9 +228,11 @@ try {
         exit $instRc
     }
 
-    # 3B. Existing install update mode: stop agent, swap code, preserve all user state
+    # 3B. Existing install update mode: stop agent, atomic repo.new -> repo swap, verify deps, restart agent
+    $pythonExe = Get-LocalPythonPath
     if (-not $noRestart) {
         Write-Step 'Stopping local background agent for file swap...'
+        $agentStoppedForUpdate = $true
         try {
             Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
                 Where-Object { $_.CommandLine -and $_.CommandLine -like '*mc_agent.py*' } |
@@ -217,27 +243,48 @@ try {
 
     $normStaged = [System.IO.Path]::GetFullPath($stagedSrc).TrimEnd('\')
     $normRepo   = [System.IO.Path]::GetFullPath($repoLink).TrimEnd('\')
+
+    function Invoke-AtomicRepoSwap([string]$srcPath) {
+        $repoNew = "$repoLink.new"
+        $repoBak = "$repoLink.bak"
+        if (Test-Path -LiteralPath $repoNew) { Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $repoBak) { Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Force -Path $repoNew | Out-Null
+        Get-ChildItem -LiteralPath $srcPath -Force | Where-Object { $_.Name -ne '.git' } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $repoNew -Recurse -Force
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $repoNew 'mc_cli.py')) -or -not (Test-Path -LiteralPath (Join-Path $repoNew 'utils\cluster_state.py'))) {
+            Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue
+            throw 'Staged repo copy failed verification; existing installation untouched.'
+        }
+        if (Test-Path -LiteralPath $repoLink) {
+            Move-Item -LiteralPath $repoLink -Destination $repoBak -Force
+        }
+        try {
+            Move-Item -LiteralPath $repoNew -Destination $repoLink -Force
+        } catch {
+            if ((Test-Path -LiteralPath $repoBak) -and -not (Test-Path -LiteralPath $repoLink)) {
+                Move-Item -LiteralPath $repoBak -Destination $repoLink -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        if (Test-Path -LiteralPath $repoBak) {
+            Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue
+        }
+    }
+
     if ($normStaged -ne $normRepo) {
-        Write-Step "Updating installed repo at '$repoLink'..."
+        Write-Step "Updating installed repo atomically at '$repoLink'..."
+        $pulledGit = $false
         if ((Test-Path -LiteralPath (Join-Path $repoLink '.git')) -and $hasGit -and -not $sourceOverride) {
             & git -C $repoLink pull --ff-only origin $branch 2>$null
             if ($LASTEXITCODE -eq 0) {
+                $pulledGit = $true
                 if (-not $commitLabel) { $commitLabel = (& git -C $repoLink rev-parse --short HEAD 2>$null).Trim() }
-            } else {
-                foreach ($sub in @('utils', 'windows', 'linux', 'cloudflare_worker', 'tests')) {
-                    $sp = Join-Path $repoLink $sub
-                    if (Test-Path -LiteralPath $sp) { Remove-Item -LiteralPath $sp -Force -Recurse -ErrorAction SilentlyContinue }
-                }
-                Copy-Item -Path (Join-Path $stagedSrc '*') -Destination $repoLink -Recurse -Force
             }
-        } else {
-            if (Test-Path -LiteralPath $repoLink) {
-                Remove-Item -LiteralPath $repoLink -Force -Recurse -ErrorAction SilentlyContinue
-            }
-            New-Item -ItemType Directory -Force -Path $repoLink | Out-Null
-            Get-ChildItem -LiteralPath $stagedSrc -Force | Where-Object { $_.Name -ne '.git' } | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination $repoLink -Recurse -Force
-            }
+        }
+        if (-not $pulledGit) {
+            Invoke-AtomicRepoSwap $stagedSrc
         }
     }
 
@@ -246,15 +293,6 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoLink 'windows\mcserver.cmd') -Destination (Join-Path $binDir 'mcserver.cmd') -Force
     Write-Ok 'Updated CLI files and mcserver wrapper.'
 
-    $pythonExe = ''
-    if (Test-Path -LiteralPath $pyPathFile) {
-        $cand = (Get-Content -Raw -Encoding UTF8 -LiteralPath $pyPathFile).Trim()
-        if ($cand -and (Test-Path -LiteralPath $cand)) { $pythonExe = $cand }
-    }
-    if (-not $pythonExe) {
-        $cmdPy = Get-Command python -ErrorAction SilentlyContinue
-        if ($cmdPy) { $pythonExe = $cmdPy.Source }
-    }
     if ($pythonExe) {
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -262,9 +300,14 @@ try {
         $depsOk = ($LASTEXITCODE -eq 0)
         if (-not $depsOk -and (Test-Path -LiteralPath (Join-Path $repoLink 'requirements.txt'))) {
             Write-Step 'Installing updated Python dependencies...'
-            & $pythonExe -m pip install -r (Join-Path $repoLink 'requirements.txt') --quiet 2>$null
+            & $pythonExe -m pip install -r (Join-Path $repoLink 'requirements.txt') --quiet
+            & $pythonExe -c "import requests, psutil" 2>$null
+            $depsOk = ($LASTEXITCODE -eq 0)
         }
         $ErrorActionPreference = $prevPref
+        if (-not $depsOk) {
+            throw "Required Python packages ('requests', 'psutil') are missing. Run: `"$pythonExe`" -m pip install -r `"$repoLink\requirements.txt`""
+        }
     }
 
     $agentPort = 7842
@@ -290,6 +333,7 @@ try {
         $ErrorActionPreference = 'Continue'
         & $pythonExe (Join-Path $repoLink 'mc_cli.py') agent start
         $ErrorActionPreference = $prevPref
+        $agentStoppedForUpdate = $false
     }
 
     Write-Host ''
@@ -302,6 +346,15 @@ try {
     Write-Host "        Run 'mcserver status' anytime to verify." -ForegroundColor Cyan
 }
 finally {
+    if ($agentStoppedForUpdate -and -not $noRestart -and $pythonExe -and (Test-Path -LiteralPath (Join-Path $repoLink 'mc_cli.py'))) {
+        try {
+            Write-Warn 'Restoring local agent after interruption...'
+            & $pythonExe (Join-Path $repoLink 'mc_cli.py') agent start 2>$null | Out-Null
+        } catch {}
+    }
+    if (Test-Path -LiteralPath "$repoLink.new") {
+        Remove-Item -LiteralPath "$repoLink.new" -Force -Recurse -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $tmpStage) {
         Remove-Item -LiteralPath $tmpStage -Force -Recurse -ErrorAction SilentlyContinue
     }
