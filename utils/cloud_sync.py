@@ -79,6 +79,21 @@ def _blob_url(sas_container_url: str, blob_name: str, extra_query: str = "") -> 
     return urlunparse((parsed.scheme, parsed.netloc, base_path, "", q, ""))
 
 
+def _short_network_error(exc: Exception) -> str:
+    s = str(exc or "").strip()
+    low = s.lower()
+    if any(k in low for k in ("nameresolutionerror", "failed to resolve", "getaddrinfo failed", "name or service not known")):
+        return "No internet / DNS lookup failed"
+    if "timed out" in low or "timeout" in low:
+        return "Connection timed out"
+    if "connectionrefusederror" in low or "actively refused" in low or "connection refused" in low:
+        return "Connection refused"
+    if "network is unreachable" in low or "errno 101" in low or "winerror 10051" in low:
+        return "Network unreachable (offline)"
+    first_line = s.splitlines()[0] if s else exc.__class__.__name__
+    return first_line[:140]
+
+
 def _do_request(
     cfg: dict[str, Any],
     method: str,
@@ -113,7 +128,7 @@ def _do_request(
             )
         return (200 <= r.status_code < 300 and bool(data.get("ok"))), r.status_code, data
     except Exception as e:
-        return False, 0, {"ok": False, "msg": f"Cloud coordinator unreachable: {e}"}
+        return False, 0, {"ok": False, "msg": _short_network_error(e)}
 
 
 def _local_node_meta(cfg: dict[str, Any]) -> dict[str, Any]:

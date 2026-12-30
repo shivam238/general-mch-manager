@@ -94,6 +94,7 @@ def collect_tailscale_info(*, max_age_s: float = _TS_CACHE_TTL_S) -> dict[str, A
         self_node = d.get("Self") or {}
         ips = [ip for ip in (d.get("TailscaleIPs") or self_node.get("TailscaleIPs") or []) if "." in ip]
         info["ipv4"] = ips[0] if ips else ""
+        info["online"] = bool(self_node.get("Online", True)) if self_node else (state == "Running")
         info["connected"] = (state == "Running" and bool(info["ipv4"]))
 
         direct_peers: list[str] = []

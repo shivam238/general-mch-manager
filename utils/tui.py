@@ -811,7 +811,13 @@ def print_status_box(
         f"  {DIM}{('Voice UDP ' + str(cfg['voicechat_port']) + ':'):<{lbl_w}}{RESET}" + (f"{GREEN}listening{RESET}" if udp_ok else f"{DIM}not listening{RESET}"),
     ]
     if ts is not None:
-        ts_str = f"{GREEN}Connected ({ts['ipv4']}){RESET}" if ts.get("connected") else f"{YELLOW}{ts.get('backend_state')}{RESET}"
+        if ts.get("connected"):
+            if ts.get("online") is False:
+                ts_str = f"{YELLOW}Connected ({ts['ipv4']}, offline){RESET}"
+            else:
+                ts_str = f"{GREEN}Connected ({ts['ipv4']}){RESET}"
+        else:
+            ts_str = f"{YELLOW}{ts.get('backend_state')}{RESET}"
         saved_pl = str(playit_address if playit_address is not None else ((cfg.get("providers") or {}).get("playit_address") or "")).strip()
         if playit_running is True:
             pl_str = f"{GREEN}Running ({saved_pl}){RESET}" if saved_pl else f"{GREEN}Running{RESET}"

@@ -1863,9 +1863,14 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
 
     if ts is not None:
         pl_lbl = (f"Running ({pl_addr})" if pl_addr else "Running") if pl_running else (f"Stopped ({pl_addr})" if pl_addr else "Stopped")
+        ts_lbl_p = (
+            (f"Connected ({ts['ipv4']}, offline)" if ts.get("online") is False else f"Connected ({ts['ipv4']})")
+            if ts["connected"]
+            else str(ts["backend_state"])
+        )
         print()
         print(f"THIS PC PROVIDERS ({platform.system()})")
-        print(f"  Local Tailscale:     {'Connected (' + ts['ipv4'] + ')' if ts['connected'] else ts['backend_state']}")
+        print(f"  Local Tailscale:     {ts_lbl_p}")
         print(f"  Local Playit.gg:     {pl_lbl}")
 
     if cfg.get("enabled"):

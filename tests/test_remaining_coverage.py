@@ -1353,6 +1353,40 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertIn("100.105.88.41:25565", p_out)
         self.assertIn("SAMYANK (samyank-win11)", p_out)
 
+    def test_offline_cloud_error_and_tailscale_offline_status_concise(self):
+        from utils import cloud_sync, tui
+
+        dns_exc = RuntimeError(
+            "HTTPSConnectionPool(host='mc-host-coordinator.example.workers.dev', port=443): "
+            "Max retries exceeded with url: /v1/cluster/x/state (Caused by NameResolutionError(\"Failed to resolve\"))"
+        )
+        cfg_c = {
+            "cluster_id": "darkeeidea-smp",
+            "node_id": "shivam-fedora",
+            "node_name": "Shivam",
+            "os": "linux",
+            "server_dir": "/tmp/srv",
+            "backups_dir": "/tmp/bkp",
+            "mc_port": 25565,
+            "voicechat_port": 24454,
+            "cloud_coordinator_url": "https://mc-host-coordinator.example.workers.dev",
+            "cloud_blob_sas_url": "https://blob.example/c?sig=1",
+            "cluster_secret": "z" * 64,
+        }
+        with mock.patch.object(cloud_sync.requests, "request", side_effect=dns_exc):
+            ok_s, msg_s, _ = cloud_sync.fetch_cloud_state(cfg_c)
+        self.assertFalse(ok_s)
+        self.assertEqual(msg_s, "No internet / DNS lookup failed")
+
+        ts_off = {"connected": True, "online": False, "ipv4": "100.72.65.38", "backend_state": "Running"}
+        own = {"owner_name": "Shivam", "owner_id": "shivam-fedora", "epoch": 48, "transfer_state": "idle"}
+        rt = {"running": False, "tcp_port_open": False, "udp_voicechat_open": False}
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+            tui.print_status_box(cfg_c, own, rt, ts_off, (ok_s, msg_s, {}), [])
+            out = tui._ANSI_RE.sub("", buf.getvalue())
+        self.assertIn("Connected (100.72.65.38, offline)", out)
+        self.assertIn("UNREACHABLE (No internet / DNS lookup failed)", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
