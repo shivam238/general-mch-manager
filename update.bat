@@ -1,5 +1,5 @@
 @echo off
-title passmyworld-cli - Quick Update
+title passmyworld-cli - 1-Click Installer & Updater
 set "SELF=%~f0"
 set "MCH_UPDATE_ARGS=%*"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -Encoding UTF8 -LiteralPath $env:SELF; $code = ($t -split ('#PS' + '_START'), 2)[1]; & ([scriptblock]::Create($code))"
@@ -12,10 +12,10 @@ exit /b %RC%
 #PS_START
 $ErrorActionPreference = 'Stop'
 
-function Write-Step([string]$msg) { Write-Host "[UPDATE] $msg" -ForegroundColor Cyan }
-function Write-Ok([string]$msg)   { Write-Host "[ OK  ] $msg" -ForegroundColor Green }
-function Write-Warn([string]$msg) { Write-Host "[WARN ] $msg" -ForegroundColor Yellow }
-function Write-Err([string]$msg)  { Write-Host "[FAIL ] $msg" -ForegroundColor Red }
+function Write-Step([string]$msg) { Write-Host "[STEP] $msg" -ForegroundColor Cyan }
+function Write-Ok([string]$msg)   { Write-Host "[ OK ] $msg" -ForegroundColor Green }
+function Write-Warn([string]$msg) { Write-Host "[WARN] $msg" -ForegroundColor Yellow }
+function Write-Err([string]$msg)  { Write-Host "[FAIL] $msg" -ForegroundColor Red }
 
 $rawArgs = @()
 if ($env:MCH_UPDATE_ARGS) {
@@ -26,13 +26,23 @@ $branch = if ($env:MCH_UPDATE_BRANCH) { $env:MCH_UPDATE_BRANCH } else { 'main' }
 $githubRepo = if ($env:MCH_GITHUB_REPO) { $env:MCH_GITHUB_REPO } else { 'shivam238/passmyworld-cli' }
 $sourceOverride = ''
 $noRestart = $false
+$forceInstall = $false
+$noElevate = $false
+$installArgs = New-Object System.Collections.Generic.List[string]
 
 for ($i = 0; $i -lt $rawArgs.Count; $i++) {
     switch -Regex ($rawArgs[$i]) {
         '^--branch$'     { if ($i + 1 -lt $rawArgs.Count) { $branch = $rawArgs[++$i] } }
         '^--source$'     { if ($i + 1 -lt $rawArgs.Count) { $sourceOverride = $rawArgs[++$i] } }
         '^--no-restart$' { $noRestart = $true }
+        '^--install$'    { $forceInstall = $true }
+        '^--no-elevate$' { $noElevate = $true }
         '^--no-pause$'   { $env:MCH_UPDATE_NOPAUSE = '1' }
+        '^(-SkipWizard|-NonInteractive|--skip-wizard|--non-interactive)$' {
+            $noElevate = $true
+            $installArgs.Add($rawArgs[$i])
+        }
+        default          { $installArgs.Add($rawArgs[$i]) }
     }
 }
 
@@ -43,19 +53,35 @@ $scriptsDir  = Join-Path $installBase 'scripts'
 $pyPathFile  = Join-Path $installBase 'python_path.txt'
 $scriptDir   = Split-Path -Parent $env:SELF
 
+$hasState = (Test-Path -LiteralPath (Join-Path $installBase 'cluster_config.json')) -or (Test-Path -LiteralPath (Join-Path $installBase 'profiles'))
+$alreadyInstalled = (-not $forceInstall) -and $hasState
+
 Write-Host ''
 Write-Host '==========================================================' -ForegroundColor White
-Write-Host '  passmyworld-cli — Windows Updater' -ForegroundColor White
+if ($alreadyInstalled) {
+    Write-Host '  passmyworld-cli — Windows Updater' -ForegroundColor White
+} else {
+    Write-Host '  passmyworld-cli — Windows 1-Click Installer' -ForegroundColor White
+}
 Write-Host '==========================================================' -ForegroundColor White
 Write-Host ''
 
-if (-not (Test-Path -LiteralPath $installBase)) {
-    Write-Err "passmyworld-cli is not installed at '$installBase' yet."
-    Write-Host 'Run setup.bat once first to complete initial installation.' -ForegroundColor Yellow
-    exit 1
+# On fresh install, offer one UAC elevation prompt so Firewall, Tailscale & Scheduled Task succeed cleanly
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $alreadyInstalled -and -not $isAdmin -and -not $noElevate -and [Environment]::UserInteractive) {
+    $ans = Read-Host 'Run first-time Windows setup as Administrator? [Y/n] (recommended for Firewall, Tailscale & clock sync)'
+    if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Yy]') {
+        try {
+            $elevArgs = "/c `"$env:SELF`" $($env:MCH_UPDATE_ARGS) --no-elevate"
+            $p = Start-Process -FilePath 'cmd.exe' -ArgumentList $elevArgs -Verb RunAs -Wait -PassThru
+            exit $p.ExitCode
+        } catch {
+            Write-Warn 'Continuing in standard user mode (some firewall/system steps may be skipped).'
+        }
+    }
 }
 
-# 1. Safety guard: refuse update while Minecraft is running locally
+# 1. Safety guard: refuse while Minecraft is running locally
 $mcPorts = New-Object System.Collections.Generic.HashSet[int]
 [void]$mcPorts.Add(25565)
 $cfgCandidates = @((Join-Path $installBase 'cluster_config.json'))
@@ -74,25 +100,27 @@ foreach ($cp in $cfgCandidates) {
     }
 }
 
-$portOpen = $false
-foreach ($pt in $mcPorts) {
+if ($alreadyInstalled) {
+    $portOpen = $false
+    foreach ($pt in $mcPorts) {
+        try {
+            if (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue) {
+                $portOpen = $true
+                break
+            }
+        } catch {}
+    }
+    $javaRunning = $false
     try {
-        if (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue) {
-            $portOpen = $true
-            break
-        }
+        $javaRunning = [bool](Get-CimInstance Win32_Process -Filter "Name LIKE 'java%'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and ($_.CommandLine -match 'fabric-server-launch|cardboard-server|server\.jar') })
     } catch {}
-}
-$javaRunning = $false
-try {
-    $javaRunning = [bool](Get-CimInstance Win32_Process -Filter "Name LIKE 'java%'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -match 'fabric-server-launch|cardboard-server|server\.jar') })
-} catch {}
 
-if ($portOpen -or $javaRunning) {
-    Write-Err 'Minecraft server is currently RUNNING on this PC!'
-    Write-Host "Run 'mcserver off' first so your world saves & syncs cleanly before updating." -ForegroundColor Yellow
-    exit 1
+    if ($portOpen -or $javaRunning) {
+        Write-Err 'Minecraft server is currently RUNNING on this PC!'
+        Write-Host "Run 'mcserver off' first so your world saves & syncs cleanly before updating." -ForegroundColor Yellow
+        exit 1
+    }
 }
 
 # 2. Fetch or locate latest source in verified temp staging dir
@@ -141,7 +169,7 @@ try {
         Write-Step "Downloading latest '$branch' from GitHub (no git required)..."
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
         Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
-        Write-Step 'Extracting update package...'
+        Write-Step 'Extracting package...'
         Expand-Archive -LiteralPath $zipPath -DestinationPath $extDir -Force
         if (Test-Path -LiteralPath (Join-Path $extDir 'mc_cli.py')) {
             $stagedSrc = $extDir
@@ -157,10 +185,26 @@ try {
         -not (Test-Path -LiteralPath (Join-Path $stagedSrc 'mc_agent.py')) -or
         -not (Test-Path -LiteralPath (Join-Path $stagedSrc 'utils\cluster_state.py'))
     ) {
-        throw 'Downloaded update package is missing required passmyworld-cli files.'
+        throw 'Downloaded package is missing required passmyworld-cli files.'
     }
 
-    # 3. Stop running mc_agent.py processes cleanly before refreshing repo files
+    # 3A. Fresh install mode: run windows\install-windows.ps1 interactively
+    if (-not $alreadyInstalled) {
+        $instPs1 = Join-Path $stagedSrc 'windows\install-windows.ps1'
+        if (-not (Test-Path -LiteralPath $instPs1)) {
+            throw 'Missing windows\install-windows.ps1 in downloaded package.'
+        }
+        Write-Step 'Fresh PC detected — launching Windows installer + Setup Wizard...'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instPs1 @installArgs
+        $instRc = $LASTEXITCODE
+        if ($instRc -eq 0) {
+            Write-Host ''
+            Write-Ok 'Keep this .bat file! Double-click it anytime later to update without re-installing.'
+        }
+        exit $instRc
+    }
+
+    # 3B. Existing install update mode: stop agent, swap code, preserve all user state
     if (-not $noRestart) {
         Write-Step 'Stopping local background agent for file swap...'
         try {
@@ -171,7 +215,6 @@ try {
         Start-Sleep -Milliseconds 400
     }
 
-    # 4. Copy verified update into %LOCALAPPDATA%\mc-host-manager\repo + wrappers
     $normStaged = [System.IO.Path]::GetFullPath($stagedSrc).TrimEnd('\')
     $normRepo   = [System.IO.Path]::GetFullPath($repoLink).TrimEnd('\')
     if ($normStaged -ne $normRepo) {
@@ -203,7 +246,6 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoLink 'windows\mcserver.cmd') -Destination (Join-Path $binDir 'mcserver.cmd') -Force
     Write-Ok 'Updated CLI files and mcserver wrapper.'
 
-    # 5. Locate Python executable and check dependencies
     $pythonExe = ''
     if (Test-Path -LiteralPath $pyPathFile) {
         $cand = (Get-Content -Raw -Encoding UTF8 -LiteralPath $pyPathFile).Trim()
@@ -225,8 +267,6 @@ try {
         $ErrorActionPreference = $prevPref
     }
 
-    # 6. Tighten MC-Host-Manager-Agent-TCP firewall rule to Tailscale range when elevated
-    $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $agentPort = 7842
     foreach ($cp in $cfgCandidates) {
         if (Test-Path -LiteralPath $cp) {
@@ -244,7 +284,6 @@ try {
         } catch {}
     }
 
-    # 7. Restart agent cleanly
     if (-not $noRestart -and $pythonExe) {
         Write-Step 'Starting updated local agent...'
         $prevPref = $ErrorActionPreference

@@ -41,7 +41,7 @@ fi
 
 SHARE_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/mc-host-manager"
 STATE_BASE="${XDG_STATE_HOME:-$HOME/.local/state}/mc-host-manager"
-LOCAL_BIN="$HOME/.local/bin"
+LOCAL_BIN="${MCH_LOCAL_BIN:-$HOME/.local/bin}"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 REPO_INSTALL="$SHARE_BASE/repo"
 PORTABLE_JAVA_DIR="$SHARE_BASE/java"

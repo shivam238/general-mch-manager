@@ -1,40 +1,59 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-updater for passmyworld-cli on Linux (works in a git clone OR ZIP install without re-running setup.sh).
-# Preserves cluster_config.json, profiles, tokens, worlds, backups, Java, and Playit.
+# Unified 1-click Linux Installer & Auto-Updater for passmyworld-cli.
+# - First run on a new PC: downloads latest repo, runs setup + wizard automatically.
+# - Any later run: updates code & CLI cleanly while preserving configs, tokens, worlds, and backups.
 
 BRANCH="${MCH_UPDATE_BRANCH:-main}"
 GITHUB_REPO="${MCH_GITHUB_REPO:-shivam238/passmyworld-cli}"
 SOURCE_OVERRIDE=""
 NO_RESTART=0
+FORCE_INSTALL=0
+INSTALL_ARGS=()
 
 while (( $# > 0 )); do
     case "$1" in
         --branch) BRANCH="$2"; shift 2 ;;
         --source) SOURCE_OVERRIDE="$2"; shift 2 ;;
         --no-restart) NO_RESTART=1; shift ;;
+        --install) FORCE_INSTALL=1; shift ;;
         -h|--help)
-            echo "Usage: bash update.sh [--branch main] [--source <dir-or-tarball>] [--no-restart]"
+            echo "Usage: bash update.sh [--branch main] [--source <dir-or-tarball>] [--install] [--no-restart]"
+            echo "First run installs passmyworld-cli + runs Setup Wizard. Subsequent runs update in-place."
             exit 0
             ;;
-        *) echo "Unknown option: $1" >&2; exit 2 ;;
+        *) INSTALL_ARGS+=("$1"); shift ;;
     esac
 done
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
+SCRIPT_DIR=""
+if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+fi
+
 SHARE_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/mc-host-manager"
 STATE_BASE="${XDG_STATE_HOME:-$HOME/.local/state}/mc-host-manager"
 LOCAL_BIN="${MCH_LOCAL_BIN:-$HOME/.local/bin}"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 REPO_INSTALL="$SHARE_BASE/repo"
 
+ALREADY_INSTALLED=0
+if (( FORCE_INSTALL == 0 )) && [[ -f "$STATE_BASE/cluster_config.json" || -d "$STATE_BASE/profiles" ]]; then
+    ALREADY_INSTALLED=1
+fi
+
 echo
 echo "=========================================================="
-echo "  passmyworld-cli — Linux Updater"
+if (( ALREADY_INSTALLED == 1 )); then
+    echo "  passmyworld-cli — Linux Updater"
+else
+    echo "  passmyworld-cli — Linux 1-Click Installer"
+fi
 echo "=========================================================="
 
-# 1. Safety guard: refuse update while Minecraft is running locally
+# 1. Safety guard: refuse while Minecraft is running locally
 check_ports_and_java() {
     if pgrep -f 'fabric-server-launch\.jar|cardboard-server' >/dev/null 2>&1; then
         return 1
@@ -69,7 +88,7 @@ PY
     return 0
 }
 
-if ! check_ports_and_java; then
+if (( ALREADY_INSTALLED == 1 )) && ! check_ports_and_java; then
     echo "[FAIL] Minecraft server is currently RUNNING on this PC." >&2
     echo "Run 'mcserver off' first so your world saves & syncs before updating." >&2
     exit 1
@@ -87,12 +106,12 @@ COMMIT_LABEL=""
 
 if [[ -n "$SOURCE_OVERRIDE" ]]; then
     if [[ -d "$SOURCE_OVERRIDE" ]]; then
-        echo "[UPDATE] Using local source directory: $SOURCE_OVERRIDE"
+        echo "[FETCH] Using local source directory: $SOURCE_OVERRIDE"
         STAGED_SRC="$TMP_STAGE/src"
         mkdir -p "$STAGED_SRC"
         cp -a "$SOURCE_OVERRIDE/." "$STAGED_SRC/"
     elif [[ -f "$SOURCE_OVERRIDE" ]]; then
-        echo "[UPDATE] Extracting archive: $SOURCE_OVERRIDE"
+        echo "[FETCH] Extracting archive: $SOURCE_OVERRIDE"
         mkdir -p "$TMP_STAGE/ext"
         tar -xzf "$SOURCE_OVERRIDE" -C "$TMP_STAGE/ext"
         if [[ -f "$TMP_STAGE/ext/mc_cli.py" ]]; then
@@ -104,8 +123,8 @@ if [[ -n "$SOURCE_OVERRIDE" ]]; then
         echo "[FAIL] Source path not found: $SOURCE_OVERRIDE" >&2
         exit 1
     fi
-elif [[ -d "$SCRIPT_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
-    echo "[UPDATE] Pulling latest '$BRANCH' in $SCRIPT_DIR..."
+elif [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
+    echo "[FETCH] Pulling latest '$BRANCH' in $SCRIPT_DIR..."
     if git -C "$SCRIPT_DIR" pull --ff-only origin "$BRANCH"; then
         COMMIT_LABEL="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
         STAGED_SRC="$SCRIPT_DIR"
@@ -116,13 +135,13 @@ fi
 
 if [[ -z "$STAGED_SRC" ]]; then
     TAR_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${BRANCH}.tar.gz"
-    echo "[UPDATE] Downloading latest '$BRANCH' from GitHub..."
+    echo "[FETCH] Downloading latest '$BRANCH' from GitHub..."
     if command -v curl >/dev/null 2>&1; then
         curl -fsSL "$TAR_URL" -o "$TMP_STAGE/main.tar.gz"
     elif command -v wget >/dev/null 2>&1; then
         wget -qO "$TMP_STAGE/main.tar.gz" "$TAR_URL"
     else
-        echo "[FAIL] Need curl, wget, or git to fetch updates from GitHub." >&2
+        echo "[FAIL] Need curl, wget, or git to fetch passmyworld-cli from GitHub." >&2
         exit 1
     fi
     mkdir -p "$TMP_STAGE/ext"
@@ -131,11 +150,23 @@ if [[ -z "$STAGED_SRC" ]]; then
 fi
 
 if [[ -z "$STAGED_SRC" || ! -f "$STAGED_SRC/mc_cli.py" || ! -f "$STAGED_SRC/mc_agent.py" || ! -f "$STAGED_SRC/utils/cluster_state.py" ]]; then
-    echo "[FAIL] Update verification failed: staged files missing mc_cli.py / mc_agent.py / utils/." >&2
+    echo "[FAIL] Package verification failed: staged files missing mc_cli.py / mc_agent.py / utils/." >&2
     exit 1
 fi
 
-# 3. Stop running agent cleanly before swapping installed files
+# 3A. Fresh install path: delegate to staged linux/install-linux.sh + wizard
+if (( ALREADY_INSTALLED == 0 )); then
+    if [[ ! -f "$STAGED_SRC/linux/install-linux.sh" ]]; then
+        echo "[FAIL] Missing linux/install-linux.sh in staged package." >&2
+        exit 1
+    fi
+    echo "[SETUP] Fresh system detected — launching installer..."
+    bash "$STAGED_SRC/linux/install-linux.sh" "${INSTALL_ARGS[@]}"
+    echo "[ OK  ] Keep this launcher script! Run it anytime later to update in one step."
+    exit 0
+fi
+
+# 3B. Existing install path: update code + CLI wrapper in-place, preserve all user state
 if (( NO_RESTART == 0 )); then
     if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files mc-host-agent.service >/dev/null 2>&1; then
         systemctl --user stop mc-host-agent.service 2>/dev/null || true
@@ -143,7 +174,6 @@ if (( NO_RESTART == 0 )); then
     pkill -f "mc_agent\.py" 2>/dev/null || true
 fi
 
-# 4. Update installed repo directory (preserving any local .git metadata if present)
 mkdir -p "$SHARE_BASE" "$LOCAL_BIN"
 
 SAME_DIR=0
@@ -176,7 +206,6 @@ install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
 chmod +x "$REPO_INSTALL/update.sh" "$REPO_INSTALL/setup.sh" "$REPO_INSTALL/uninstall.sh" 2>/dev/null || true
 echo "[ OK  ] Updated CLI wrapper: $LOCAL_BIN/mcserver"
 
-# Ensure required Python packages exist if a new dependency was added
 if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/requirements.txt" ]]; then
     if ! python3 -c "import requests, psutil" >/dev/null 2>&1; then
         python3 -m pip install --user -r "$REPO_INSTALL/requirements.txt" >/dev/null 2>&1 \
@@ -185,7 +214,6 @@ if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/requirements.txt" 
     fi
 fi
 
-# 5. Restart agent cleanly
 if (( NO_RESTART == 0 )); then
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
         systemctl --user daemon-reload 2>/dev/null || true

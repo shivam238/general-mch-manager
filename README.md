@@ -71,41 +71,35 @@ flowchart LR
 
 ---
 
-## Quick Start
+## Quick Start (1-File Download — Install + Auto-Update)
 
-### 1. Clone the Repository
+You don't need to clone or extract the whole repository. Just download **one file** for your OS — the **same file** handles first-time installation **and** all future updates (while keeping your tokens, profiles, worlds, and backups intact):
 
-```bash
-git clone https://github.com/shivam238/passmyworld-cli.git
-cd passmyworld-cli
-```
+- **Windows 10 / 11:**
+  1. Download **[`passmyworld-windows.bat`](https://github.com/shivam238/passmyworld-cli/releases/latest/download/passmyworld-windows.bat)** *(no `git` required)*.
+  2. Double-click it *(if Windows SmartScreen shows "Windows protected your PC", click **More info → Run anyway**)*.
+  3. Keep it anywhere (e.g. Desktop) — double-click the same file anytime to update later!
 
-### 2. Run the Installer + Friendly Setup Wizard
-
-- **On Linux (Fedora, Ubuntu, Debian, Arch, etc.):**
+- **Linux (Fedora, Ubuntu, Debian, Arch, etc.):**
   ```bash
-  bash setup.sh
+  curl -fsSL https://github.com/shivam238/passmyworld-cli/releases/latest/download/passmyworld-linux.sh -o passmyworld-linux.sh
+  bash passmyworld-linux.sh
   ```
-- **On Windows 10 / 11:**
-  Double-click **`setup.bat`** (prompts UAC once for Firewall rules, Scheduled Task, Tailscale & clock sync) *or run in PowerShell:*
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File windows\install-windows.ps1
-  ```
+  Run `bash passmyworld-linux.sh` (or `bash ~/.local/share/mc-host-manager/repo/update.sh`) anytime later to update without re-running the wizard.
 
-### 3. Updating Later (`update.sh` / `update.bat`)
+<details>
+<summary>Alternative: Manual git clone / ZIP install</summary>
 
-No need to re-download the ZIP or re-run `setup`:
-- **On Linux:**
-  ```bash
-  bash ~/.local/share/mc-host-manager/repo/update.sh
-  # or inside your cloned folder: bash update.sh
-  ```
-- **On Windows:**
-  Double-click **`update.bat`** (inside `%LOCALAPPDATA%\mc-host-manager\repo\update.bat` or your extracted folder). Works even without `git` installed.
+1. Clone or extract:
+   ```bash
+   git clone https://github.com/shivam238/passmyworld-cli.git
+   cd passmyworld-cli
+   ```
+2. Run `bash setup.sh` (Linux) or `setup.bat` (Windows), and `bash update.sh` / `update.bat` to update later.
 
-Your configs, profiles, tokens, worlds, and backups are preserved automatically (make sure Minecraft is stopped first with `mcserver off`).
+</details>
 
-### 4. Create or Join a Cluster
+### Next: Create or Join a Cluster
 
 - **Primary Host:** Pick **`[1] Create a NEW shared Minecraft server cluster`** in `mcserver wizard`, confirm your server directory/JAR/ports, and send the generated command to your friends:
   ```bash

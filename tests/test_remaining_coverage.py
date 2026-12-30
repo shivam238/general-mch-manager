@@ -1564,6 +1564,8 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertIn("#PS_START", bat_txt)
         self.assertIn("100.64.0.0/10", bat_txt)
         self.assertIn("archive/refs/heads", bat_txt)
+        self.assertIn("install-windows.ps1", bat_txt)
+        self.assertIn("alreadyInstalled", bat_txt)
 
         if shutil.which("bash"):
             r_bn = subprocess.run(["bash", "-n", str(up_sh)], capture_output=True, text=True, check=False)
@@ -1634,6 +1636,62 @@ class RemainingCoverageTests(unittest.TestCase):
                     )
                     self.assertNotEqual(r_busy.returncode, 0)
                     self.assertIn("running", (r_busy.stdout + r_busy.stderr).lower())
+
+                # Fresh system (no cluster_config.json / profiles/) MUST auto-route into install-linux.sh
+                fresh_data = root / "fresh_share"
+                fresh_state = root / "fresh_state"
+                fresh_bin = root / "fresh_bin"
+                fresh_home = root / "fresh_home"
+                fresh_home.mkdir()
+                fresh_env = os.environ.copy()
+                fresh_env["HOME"] = str(fresh_home)
+                fresh_env["XDG_DATA_HOME"] = str(fresh_data)
+                fresh_env["XDG_STATE_HOME"] = str(fresh_state)
+                fresh_env["XDG_CONFIG_HOME"] = str(fresh_home / ".config")
+                fresh_env["MCH_LOCAL_BIN"] = str(fresh_bin)
+                fresh_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                fresh_env.pop("XDG_RUNTIME_DIR", None)
+                fresh_pkg = root / "fresh-src"
+                shutil.copytree(REPO_ROOT, fresh_pkg, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+                try:
+                    r_fresh = subprocess.run(
+                        [
+                            "bash", str(up_sh),
+                            "--source", str(fresh_pkg),
+                            "--non-interactive", "--skip-wizard", "--skip-tailscale", "--skip-playit", "--skip-firewall",
+                        ],
+                        env=fresh_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(r_fresh.returncode, 0, r_fresh.stdout + "\n" + r_fresh.stderr)
+                    self.assertIn("Fresh system detected", r_fresh.stdout)
+                    fresh_cfg_p = fresh_state / "mc-host-manager" / "cluster_config.json"
+                    self.assertTrue(fresh_cfg_p.is_file())
+                    self.assertTrue((fresh_bin / "mcserver").is_file())
+                finally:
+                    # Clean up any agent spawned by fresh install test so zero stray processes remain
+                    from utils.cluster_state import LOCAL_TOKEN_HEADER, get_or_create_local_token
+                    import requests
+                    fresh_cfg_p = fresh_state / "mc-host-manager" / "cluster_config.json"
+                    ag_p = 7842
+                    if fresh_cfg_p.is_file():
+                        try:
+                            ag_p = int(json.loads(fresh_cfg_p.read_text(encoding="utf-8")).get("agent_port") or 7842)
+                        except Exception:
+                            pass
+                    with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(fresh_state / "mc-host-manager")}):
+                        tok_f = get_or_create_local_token()
+                        try:
+                            requests.post(
+                                f"http://127.0.0.1:{ag_p}/v1/local/agent-shutdown",
+                                json={},
+                                headers={LOCAL_TOKEN_HEADER: tok_f},
+                                timeout=2,
+                            )
+                        except Exception:
+                            pass
 
 
 if __name__ == "__main__":
