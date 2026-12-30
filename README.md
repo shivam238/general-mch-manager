@@ -92,7 +92,20 @@ cd passmyworld-cli
   powershell -ExecutionPolicy Bypass -File windows\install-windows.ps1
   ```
 
-### 3. Create or Join a Cluster
+### 3. Updating Later (`update.sh` / `update.bat`)
+
+No need to re-download the ZIP or re-run `setup`:
+- **On Linux:**
+  ```bash
+  bash ~/.local/share/mc-host-manager/repo/update.sh
+  # or inside your cloned folder: bash update.sh
+  ```
+- **On Windows:**
+  Double-click **`update.bat`** (inside `%LOCALAPPDATA%\mc-host-manager\repo\update.bat` or your extracted folder). Works even without `git` installed.
+
+Your configs, profiles, tokens, worlds, and backups are preserved automatically (make sure Minecraft is stopped first with `mcserver off`).
+
+### 4. Create or Join a Cluster
 
 - **Primary Host:** Pick **`[1] Create a NEW shared Minecraft server cluster`** in `mcserver wizard`, confirm your server directory/JAR/ports, and send the generated command to your friends:
   ```bash

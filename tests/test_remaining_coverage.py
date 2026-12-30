@@ -1548,6 +1548,93 @@ class RemainingCoverageTests(unittest.TestCase):
                     proc.terminate()
                     proc.wait(timeout=3)
 
+    def test_updaters_syntax_state_preservation_and_running_guard(self):
+        import json
+        import shutil
+        import socket
+        import subprocess
+        import tarfile
+        import tempfile
+
+        up_sh = REPO_ROOT / "update.sh"
+        up_bat = REPO_ROOT / "update.bat"
+        self.assertTrue(up_sh.is_file())
+        self.assertTrue(up_bat.is_file())
+        bat_txt = up_bat.read_text(encoding="utf-8")
+        self.assertIn("#PS_START", bat_txt)
+        self.assertIn("100.64.0.0/10", bat_txt)
+        self.assertIn("archive/refs/heads", bat_txt)
+
+        if shutil.which("bash"):
+            r_bn = subprocess.run(["bash", "-n", str(up_sh)], capture_output=True, text=True, check=False)
+            self.assertEqual(r_bn.returncode, 0, r_bn.stderr)
+
+        if os.name != "nt" and shutil.which("bash"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                xdg_data = root / "share"
+                xdg_state = root / "state"
+                lbin = root / "bin"
+                installed_repo = xdg_data / "mc-host-manager" / "repo"
+                state_dir = xdg_state / "mc-host-manager"
+                installed_repo.mkdir(parents=True)
+                state_dir.mkdir(parents=True)
+                lbin.mkdir(parents=True)
+                (installed_repo / "stale.py").write_text("# stale\n", encoding="utf-8")
+                (state_dir / "cluster_config.json").write_text(json.dumps({"mc_port": 25588, "node_id": "keep-me"}), encoding="utf-8")
+                (state_dir / ".mc-local-token").write_text("keep-secret-token\n", encoding="utf-8")
+
+                # Build a minimal valid release tarball
+                pkg_src = root / "passmyworld-cli-main"
+                (pkg_src / "utils").mkdir(parents=True)
+                (pkg_src / "linux").mkdir(parents=True)
+                shutil.copy2(REPO_ROOT / "mc_cli.py", pkg_src / "mc_cli.py")
+                shutil.copy2(REPO_ROOT / "mc_agent.py", pkg_src / "mc_agent.py")
+                shutil.copy2(REPO_ROOT / "utils" / "cluster_state.py", pkg_src / "utils" / "cluster_state.py")
+                shutil.copy2(REPO_ROOT / "linux" / "mcserver", pkg_src / "linux" / "mcserver")
+                shutil.copy2(up_sh, pkg_src / "update.sh")
+                shutil.copy2(up_bat, pkg_src / "update.bat")
+                (pkg_src / "marker.txt").write_text("v-new\n", encoding="utf-8")
+                tgz = root / "release.tar.gz"
+                with tarfile.open(tgz, "w:gz") as tf:
+                    tf.add(pkg_src, arcname="passmyworld-cli-main")
+
+                env = os.environ.copy()
+                env["XDG_DATA_HOME"] = str(xdg_data)
+                env["XDG_STATE_HOME"] = str(xdg_state)
+                env["MCH_LOCAL_BIN"] = str(lbin)
+
+                # Update succeeds from archive, removes stale code file, installs wrapper, preserves state/token
+                r_ok = subprocess.run(
+                    ["bash", str(up_sh), "--source", str(tgz), "--no-restart"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + "\n" + r_ok.stderr)
+                self.assertTrue((installed_repo / "marker.txt").is_file())
+                self.assertFalse((installed_repo / "stale.py").exists())
+                self.assertTrue((lbin / "mcserver").is_file())
+                self.assertEqual(json.loads((state_dir / "cluster_config.json").read_text(encoding="utf-8"))["node_id"], "keep-me")
+                self.assertEqual((state_dir / ".mc-local-token").read_text(encoding="utf-8").strip(), "keep-secret-token")
+
+                # When configured mc_port is listening on loopback, updater MUST refuse safely
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_mc:
+                    s_mc.bind(("127.0.0.1", 0))
+                    s_mc.listen(1)
+                    busy_port = s_mc.getsockname()[1]
+                    (state_dir / "cluster_config.json").write_text(json.dumps({"mc_port": busy_port}), encoding="utf-8")
+                    r_busy = subprocess.run(
+                        ["bash", str(up_sh), "--source", str(tgz), "--no-restart"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(r_busy.returncode, 0)
+                    self.assertIn("running", (r_busy.stdout + r_busy.stderr).lower())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
