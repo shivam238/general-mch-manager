@@ -253,26 +253,46 @@ def mark_cloud_stopped(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     return ok, str(data.get("msg") or f"HTTP {code}"), st
 
 
+def abort_cloud_start(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Restore pre-start Cloud sync state if local Minecraft startup fails right after acquire."""
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "abort-start",
+        payload={"node_id": cfg["node_id"]},
+        timeout=8.0,
+    )
+    if code == 404:
+        return mark_cloud_stopped(cfg)
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
 def mark_cloud_synced(
     cfg: dict[str, Any],
     *,
     manifest_sha256: str,
     backup_file: str = "",
+    expected_epoch: int | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     meta = _local_node_meta(cfg)
+    payload: dict[str, Any] = {
+        "node_id": cfg["node_id"],
+        "node_name": cfg["node_name"],
+        "manifest_sha256": manifest_sha256,
+        "backup_file": backup_file,
+        "endpoints": meta["endpoints"],
+        "port": meta["port"],
+        "os": meta["os"],
+    }
+    if expected_epoch is not None:
+        payload["expected_epoch"] = int(expected_epoch)
     ok, code, data = _do_request(
         cfg,
         "POST",
         "mark-synced",
-        payload={
-            "node_id": cfg["node_id"],
-            "node_name": cfg["node_name"],
-            "manifest_sha256": manifest_sha256,
-            "backup_file": backup_file,
-            "endpoints": meta["endpoints"],
-            "port": meta["port"],
-            "os": meta["os"],
-        },
+        payload=payload,
         timeout=10.0,
     )
     st = dict(data.get("state") or {})
@@ -287,6 +307,7 @@ def commit_cloud_p2p_transfer(
     new_owner_name: str,
     expected_epoch: int | None,
     manifest_sha256: str = "",
+    from_owner_id: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
     meta = _local_node_meta(cfg)
     payload: dict[str, Any] = {
@@ -297,6 +318,8 @@ def commit_cloud_p2p_transfer(
         "port": meta["port"],
         "os": meta["os"],
     }
+    if from_owner_id:
+        payload["from_owner_id"] = from_owner_id
     if expected_epoch is not None:
         payload["expected_epoch"] = int(expected_epoch)
     ok, code, data = _do_request(cfg, "POST", "commit-transfer", payload=payload, timeout=10.0)
@@ -597,137 +620,153 @@ def cleanup_cloud_storage(
     if not _HEX64_RE.match(active_sha):
         return False, "Refused cleanup: Active cloud manifest SHA-256 is missing/invalid.", {}
 
-    read_sas = str(cfg["cloud_blob_sas_url"]).strip()
-    manifest_prefix = _scoped_blob(cfg, "manifests/")
-    object_prefix = _scoped_blob(cfg, "objects/")
-    progress(15, "Listing cloud manifests...")
-    manifest_blobs = _list_container_blobs(read_sas, prefix=manifest_prefix)
+    reserved_cleanup = False
+    if not dry_run:
+        ok_rsv, msg_rsv, _ = reserve_cloud_start(
+            cfg,
+            phase="cloud_cleanup",
+            detail="Pruning unreferenced cloud blobs",
+            ttl_s=900,
+        )
+        if not ok_rsv:
+            return False, f"Refused cleanup: {msg_rsv}", {}
+        reserved_cleanup = True
 
-    parsed_manifests: list[tuple[float, str, str]] = []
-    for bname, meta in manifest_blobs.items():
-        if not (bname.startswith(manifest_prefix) and bname.endswith(".json")):
-            continue
-        sha = bname[len(manifest_prefix) : -len(".json")].lower()
-        if not _HEX64_RE.match(sha):
-            continue
-        parsed_manifests.append((float(meta.get("last_modified_ts") or 0.0), sha, bname))
+    try:
+        read_sas = str(cfg["cloud_blob_sas_url"]).strip()
+        manifest_prefix = _scoped_blob(cfg, "manifests/")
+        object_prefix = _scoped_blob(cfg, "objects/")
+        progress(15, "Listing cloud manifests...")
+        manifest_blobs = _list_container_blobs(read_sas, prefix=manifest_prefix)
 
-    active_blob = f"{manifest_prefix}{active_sha}.json"
-    if active_blob not in manifest_blobs:
-        return False, f"Fail-closed: active manifest {active_blob} missing from Azure Blob.", {}
+        parsed_manifests: list[tuple[float, str, str]] = []
+        for bname, meta in manifest_blobs.items():
+            if not (bname.startswith(manifest_prefix) and bname.endswith(".json")):
+                continue
+            sha = bname[len(manifest_prefix) : -len(".json")].lower()
+            if not _HEX64_RE.match(sha):
+                continue
+            parsed_manifests.append((float(meta.get("last_modified_ts") or 0.0), sha, bname))
 
-    # Sort newest first; always preserve active_blob plus newest keep_n overall
-    parsed_manifests.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    kept_blobs: set[str] = {active_blob}
-    for _, _, bname in parsed_manifests:
-        if len(kept_blobs) >= keep_n:
-            break
-        kept_blobs.add(bname)
+        active_blob = f"{manifest_prefix}{active_sha}.json"
+        if active_blob not in manifest_blobs:
+            return False, f"Fail-closed: active manifest {active_blob} missing from Azure Blob.", {}
 
-    stale_manifests = [bname for _, _, bname in parsed_manifests if bname not in kept_blobs]
+        # Sort newest first; always preserve active_blob plus newest keep_n overall
+        parsed_manifests.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        kept_blobs: set[str] = {active_blob}
+        for _, _, bname in parsed_manifests:
+            if len(kept_blobs) >= keep_n:
+                break
+            kept_blobs.add(bname)
 
-    progress(30, f"Verifying {len(kept_blobs)} kept manifest(s) before pruning...")
-    referenced_shas: set[str] = set()
-    sess = _http_session()
-    for bname in sorted(kept_blobs):
-        expected_sha = bname[len(manifest_prefix) : -len(".json")].lower()
-        m_url = _blob_url(read_sas, bname)
-        r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
-        if r_m.status_code != 200:
-            return False, f"Fail-closed abort: failed reading kept manifest {bname} (HTTP {r_m.status_code}).", {}
-        try:
-            manifest = r_m.json()
-        except Exception as e:
-            return False, f"Fail-closed abort: invalid JSON in kept manifest {bname}: {e}", {}
-        if not verify_manifest_digest(manifest) or str(manifest.get("manifest_sha256") or "").lower() != expected_sha:
-            return False, f"Fail-closed abort: checksum mismatch in kept manifest {bname}.", {}
-        for meta in (manifest.get("files") or {}).values():
-            fsha = str(meta.get("sha256") or "").lower()
-            if _HEX64_RE.match(fsha):
-                referenced_shas.add(fsha)
+        stale_manifests = [bname for _, _, bname in parsed_manifests if bname not in kept_blobs]
 
-    if not referenced_shas:
-        return False, "Fail-closed abort: kept manifests resolved 0 referenced objects.", {}
+        progress(30, f"Verifying {len(kept_blobs)} kept manifest(s) before pruning...")
+        referenced_shas: set[str] = set()
+        sess = _http_session()
+        for bname in sorted(kept_blobs):
+            expected_sha = bname[len(manifest_prefix) : -len(".json")].lower()
+            m_url = _blob_url(read_sas, bname)
+            r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+            if r_m.status_code != 200:
+                return False, f"Fail-closed abort: failed reading kept manifest {bname} (HTTP {r_m.status_code}).", {}
+            try:
+                manifest = r_m.json()
+            except Exception as e:
+                return False, f"Fail-closed abort: invalid JSON in kept manifest {bname}: {e}", {}
+            if not verify_manifest_digest(manifest) or str(manifest.get("manifest_sha256") or "").lower() != expected_sha:
+                return False, f"Fail-closed abort: checksum mismatch in kept manifest {bname}.", {}
+            for meta in (manifest.get("files") or {}).values():
+                fsha = str(meta.get("sha256") or "").lower()
+                if _HEX64_RE.match(fsha):
+                    referenced_shas.add(fsha)
 
-    progress(50, "Scanning Azure Blob objects for unreferenced stale data...")
-    obj_blobs = _list_container_blobs(read_sas, prefix=object_prefix)
-    orphaned_objects: list[tuple[str, int]] = []
-    kept_object_bytes = 0
-    freed_bytes = 0
-    for bname, meta in obj_blobs.items():
-        if not bname.startswith(object_prefix):
-            continue
-        sha = bname[len(object_prefix) :].lower()
-        if not _HEX64_RE.match(sha):
-            continue
-        sz = max(0, int(meta.get("size") or 0))
-        if sha in referenced_shas:
-            kept_object_bytes += sz
-        else:
-            orphaned_objects.append((bname, sz))
-            freed_bytes += sz
+        if not referenced_shas:
+            return False, "Fail-closed abort: kept manifests resolved 0 referenced objects.", {}
 
-    for bname in stale_manifests:
-        freed_bytes += max(0, int((manifest_blobs.get(bname) or {}).get("size") or 0))
+        progress(50, "Scanning Azure Blob objects for unreferenced stale data...")
+        obj_blobs = _list_container_blobs(read_sas, prefix=object_prefix)
+        orphaned_objects: list[tuple[str, int]] = []
+        kept_object_bytes = 0
+        freed_bytes = 0
+        for bname, meta in obj_blobs.items():
+            if not bname.startswith(object_prefix):
+                continue
+            sha = bname[len(object_prefix) :].lower()
+            if not _HEX64_RE.match(sha):
+                continue
+            sz = max(0, int(meta.get("size") or 0))
+            if sha in referenced_shas:
+                kept_object_bytes += sz
+            else:
+                orphaned_objects.append((bname, sz))
+                freed_bytes += sz
 
-    summary: dict[str, Any] = {
-        "dry_run": dry_run,
-        "kept_manifests": len(kept_blobs),
-        "deleted_manifests": len(stale_manifests),
-        "kept_objects": len(obj_blobs) - len(orphaned_objects),
-        "deleted_objects": len(orphaned_objects),
-        "kept_mb": round(kept_object_bytes / (1024 * 1024), 2),
-        "freed_bytes": freed_bytes,
-        "freed_mb": round(freed_bytes / (1024 * 1024), 2),
-    }
+        for bname in stale_manifests:
+            freed_bytes += max(0, int((manifest_blobs.get(bname) or {}).get("size") or 0))
 
-    if dry_run:
-        progress(100, f"Dry-run: would delete {len(stale_manifests)} manifest(s) and {len(orphaned_objects)} object(s) ({summary['freed_mb']} MB)")
+        summary: dict[str, Any] = {
+            "dry_run": dry_run,
+            "kept_manifests": len(kept_blobs),
+            "deleted_manifests": len(stale_manifests),
+            "kept_objects": len(obj_blobs) - len(orphaned_objects),
+            "deleted_objects": len(orphaned_objects),
+            "kept_mb": round(kept_object_bytes / (1024 * 1024), 2),
+            "freed_bytes": freed_bytes,
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        }
+
+        if dry_run:
+            progress(100, f"Dry-run: would delete {len(stale_manifests)} manifest(s) and {len(orphaned_objects)} object(s) ({summary['freed_mb']} MB)")
+            return True, (
+                f"Dry-run complete: would prune {len(stale_manifests)} old manifest(s) and "
+                f"{len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB), keeping {len(kept_blobs)} snapshot(s)."
+            ), summary
+
+        if not stale_manifests and not orphaned_objects:
+            progress(100, f"Cloud already clean ({len(kept_blobs)} manifest(s), {summary['kept_objects']} object(s), {summary['kept_mb']} MB).")
+            return True, f"Cloud already clean (0 orphaned objects; keeping {len(kept_blobs)} snapshot(s), {summary['kept_mb']} MB).", summary
+
+        delete_sas = str(admin_sas_url or "").strip() or _mint_temp_delete_sas(read_sas)
+        if not delete_sas:
+            return False, "Cannot delete cloud blobs: Azure CLI (`az`) storage permissions unavailable on this host. Run 'mcserver cloud-cleanup' on the storage owner's machine.", summary
+
+        # Delete stale manifests first so no client can resolve a partially deleted manifest
+        progress(65, f"Deleting {len(stale_manifests)} stale manifest(s)...")
+        for bname in stale_manifests:
+            _delete_blob(delete_sas, bname)
+
+        progress(75, f"Deleting {len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB)...")
+        if orphaned_objects:
+            done_del = 0
+            last_pct = -1
+            lock = threading.Lock()
+            total_del = len(orphaned_objects)
+
+            def _del_one(item: tuple[str, int]) -> None:
+                nonlocal done_del, last_pct
+                _delete_blob(delete_sas, item[0])
+                with lock:
+                    done_del += 1
+                    pct = 75 + int((done_del / total_del) * 23)
+                    if pct != last_pct or done_del == total_del:
+                        last_pct = pct
+                        progress(pct, f"Deleted {done_del}/{total_del} orphaned object(s)...")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                futs = [pool.submit(_del_one, it) for it in orphaned_objects]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+        progress(100, f"Cloud cleanup complete: pruned {len(stale_manifests)} manifest(s), {len(orphaned_objects)} object(s) ({summary['freed_mb']} MB freed).")
         return True, (
-            f"Dry-run complete: would prune {len(stale_manifests)} old manifest(s) and "
-            f"{len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB), keeping {len(kept_blobs)} snapshot(s)."
+            f"Cloud cleanup complete: pruned {len(stale_manifests)} old manifest(s) and "
+            f"{len(orphaned_objects)} orphaned object(s) ({summary['freed_mb']} MB freed; {len(kept_blobs)} snapshot(s) kept)."
         ), summary
-
-    if not stale_manifests and not orphaned_objects:
-        progress(100, f"Cloud already clean ({len(kept_blobs)} manifest(s), {summary['kept_objects']} object(s), {summary['kept_mb']} MB).")
-        return True, f"Cloud already clean (0 orphaned objects; keeping {len(kept_blobs)} snapshot(s), {summary['kept_mb']} MB).", summary
-
-    delete_sas = str(admin_sas_url or "").strip() or _mint_temp_delete_sas(read_sas)
-    if not delete_sas:
-        return False, "Cannot delete cloud blobs: Azure CLI (`az`) storage permissions unavailable on this host. Run 'mcserver cloud-cleanup' on the storage owner's machine.", summary
-
-    # Delete stale manifests first so no client can resolve a partially deleted manifest
-    progress(65, f"Deleting {len(stale_manifests)} stale manifest(s)...")
-    for bname in stale_manifests:
-        _delete_blob(delete_sas, bname)
-
-    progress(75, f"Deleting {len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB)...")
-    if orphaned_objects:
-        done_del = 0
-        last_pct = -1
-        lock = threading.Lock()
-        total_del = len(orphaned_objects)
-
-        def _del_one(item: tuple[str, int]) -> None:
-            nonlocal done_del, last_pct
-            _delete_blob(delete_sas, item[0])
-            with lock:
-                done_del += 1
-                pct = 75 + int((done_del / total_del) * 23)
-                if pct != last_pct or done_del == total_del:
-                    last_pct = pct
-                    progress(pct, f"Deleted {done_del}/{total_del} orphaned object(s)...")
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-            futs = [pool.submit(_del_one, it) for it in orphaned_objects]
-            for fut in concurrent.futures.as_completed(futs):
-                fut.result()
-
-    progress(100, f"Cloud cleanup complete: pruned {len(stale_manifests)} manifest(s), {len(orphaned_objects)} object(s) ({summary['freed_mb']} MB freed).")
-    return True, (
-        f"Cloud cleanup complete: pruned {len(stale_manifests)} old manifest(s) and "
-        f"{len(orphaned_objects)} orphaned object(s) ({summary['freed_mb']} MB freed; {len(kept_blobs)} snapshot(s) kept)."
-    ), summary
+    finally:
+        if reserved_cleanup:
+            release_cloud_reservation(cfg)
 
 
 def push_server_to_cloud(
@@ -735,6 +774,8 @@ def push_server_to_cloud(
     *,
     backup_file: str = "",
     allow_empty: bool = False,
+    allow_no_world: bool = False,
+    expected_epoch: int | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Hash local server_dir, upload missing objects/<sha256>, upload manifest, mark DO synced."""
@@ -750,10 +791,11 @@ def push_server_to_cloud(
 
     progress(5, "Building SHA-256 manifest of server files...")
     cache_path = manifest_stat_cache_path(cfg)
+    prev_cached = load_manifest_cache(cache_path)
     manifest = build_manifest(
         server_dir,
         progress_cb=lambda p, m: progress(5 + int(p * 0.2), m),
-        cached_manifest=load_manifest_cache(cache_path),
+        cached_manifest=prev_cached,
     )
     files_map = manifest.get("files") or {}
     if not allow_empty:
@@ -765,9 +807,25 @@ def push_server_to_cloud(
         if not has_jar and not has_world:
             return (
                 False,
-                f"Refusing to push incomplete server directory to Cloud (missing '{jar_name or 'server.jar'}' and world/level.dat).",
+                f"Refusing to push incomplete server directory to Cloud (missing '{jar_name or 'server.jar'}' and level.dat).",
                 {},
             )
+        if not allow_no_world and not has_world:
+            prev_files = (prev_cached or {}).get("files") or {}
+            prev_had_world = any(k.endswith("/level.dat") or k == "level.dat" for k in prev_files)
+            if prev_had_world:
+                return (
+                    False,
+                    "Refusing to push server directory without world data (level.dat missing after previously existing).",
+                    {},
+                )
+            ok_cs, _, cstate = fetch_cloud_state(cfg)
+            if ok_cs and str(cstate.get("manifest_sha256") or "").strip():
+                return (
+                    False,
+                    "Refusing to push server directory without world data (level.dat missing while Cloud holds an active snapshot).",
+                    {},
+                )
     save_manifest_cache(cache_path, manifest)
     manifest_sha = manifest["manifest_sha256"]
 
@@ -832,7 +890,12 @@ def push_server_to_cloud(
     _upload_blob_bytes(sas_url, _scoped_blob(cfg, f"manifests/{manifest_sha}.json"), manifest_bytes, content_type="application/json")
 
     progress(95, "Updating Cloudflare Durable Object lock state...")
-    ok_m, msg_m, state = mark_cloud_synced(cfg, manifest_sha256=manifest_sha, backup_file=backup_file)
+    ok_m, msg_m, state = mark_cloud_synced(
+        cfg,
+        manifest_sha256=manifest_sha,
+        backup_file=backup_file,
+        expected_epoch=expected_epoch,
+    )
     if not ok_m:
         return False, f"Cloud manifest uploaded, but DO mark-synced failed: {msg_m}", state
 

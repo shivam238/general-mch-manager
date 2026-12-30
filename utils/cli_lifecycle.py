@@ -116,17 +116,23 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
 
 
 def _rollback_failed_cloud_start(cfg: dict[str, Any]) -> None:
-    """Release Cloud 'running' lock cleanly if local Minecraft failed immediately to boot."""
+    """Restore pre-start Cloud & local lock state if local Minecraft failed immediately to boot."""
     c = _cli()
     if not (cfg.get("enabled") and c.cloud_configured(cfg)):
         return
+    st: dict[str, Any] = {}
     try:
-        c.mark_cloud_stopped(cfg)
+        _, _, st = c.abort_cloud_start(cfg)
     except Exception:
         pass
     try:
         with c.cluster_mutex(timeout_seconds=5.0):
             own = c.load_ownership(cfg)
+            if isinstance(st, dict) and st.get("epoch"):
+                own["epoch"] = int(st.get("epoch") or own.get("epoch") or 1)
+                own["owner_id"] = str(st.get("owner_id") or "")
+                own["owner_name"] = str(st.get("owner_name") or own["owner_id"])
+                own["last_manifest_sha256"] = str(st.get("manifest_sha256") or "")
             own["mc_state"] = "stopped"
             own["transfer_state"] = "idle"
             c.save_ownership(own)
@@ -332,7 +338,6 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
             (code, resp), elapsed_stop = c.run_with_live_box("MC SERVER • SHUTDOWN", _stop_call, _stop_rows)
             if code != 200 or not resp.get("ok"):
                 print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-                _rollback_failed_cloud_start(cfg)
                 return 1
             playit_clean = c._stop_systemd_playit_if_needed()
             print()
@@ -377,7 +382,6 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
             code, resp = c._local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
             if code != 200 or not resp.get("ok"):
                 print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-                _rollback_failed_cloud_start(cfg)
                 return 1
             playit_clean = c._stop_systemd_playit_if_needed()
             if playit_clean:

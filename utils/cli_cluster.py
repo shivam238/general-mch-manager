@@ -6,6 +6,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from utils.backup_manager import get_world_dirs
+
+
+def _primary_world_dir(server_dir: str | Path) -> Path:
+    srv_p = Path(server_dir).expanduser()
+    wdirs = get_world_dirs(srv_p)
+    return srv_p / (wdirs[0] if wdirs else "world")
+
 
 def _cli():
     mod = sys.modules.get("mc_cli")
@@ -111,6 +119,8 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     return 1
                 if new_own.get("last_manifest_sha256"):
                     c_manifest = str(new_own["last_manifest_sha256"])
+                if new_own.get("epoch"):
+                    c_epoch = int(new_own["epoch"])
                 skip_peer_poll = c_owner
                 print(c.format_status_row("ok", "Live Handover", msg_h, msg_width=0) if c.ui_is_live() else f"[ OK ] {msg_h}")
             elif c_sync_state != "synced" or not c_manifest:
@@ -138,6 +148,8 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                         return 1
                     if new_own.get("last_manifest_sha256"):
                         c_manifest = str(new_own["last_manifest_sha256"])
+                    if new_own.get("epoch"):
+                        c_epoch = int(new_own["epoch"])
                     skip_peer_poll = c_owner
                 else:
                     print(
@@ -175,10 +187,12 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                                 return 1
                             if new_own.get("last_manifest_sha256"):
                                 c_manifest = str(new_own["last_manifest_sha256"])
+                            if new_own.get("epoch"):
+                                c_epoch = int(new_own["epoch"])
                             handled_via_p2p = True
                             print(c.format_status_row("ok", "Live Peer Sync", msg_h, msg_width=0) if c.ui_is_live() else f"[ OK ] {msg_h}")
 
-                if not handled_via_p2p and (own.get("last_manifest_sha256") != c_manifest or not (Path(cfg["server_dir"]).expanduser() / "world").is_dir()):
+                if not handled_via_p2p and (own.get("last_manifest_sha256") != c_manifest or not _primary_world_dir(cfg["server_dir"]).is_dir()):
                     c._set_local_operation(cfg, "pulling_cloud", f"Cloud Download ({c_owner_name})")
                     ok_rsv, msg_rsv, _ = c.reserve_cloud_start(cfg, phase="pulling_cloud", detail=f"Cloud Download ({c_owner_name})")
                     if not ok_rsv:
@@ -204,7 +218,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
             srv_p = Path(cfg["server_dir"]).expanduser()
             jar_name = str(cfg.get("server_jar") or "").strip()
             missing_jar = bool(jar_name and not (srv_p / jar_name).is_file())
-            if not (srv_p / "world").is_dir() or missing_jar:
+            if not _primary_world_dir(srv_p).is_dir() or missing_jar:
                 c._set_local_operation(cfg, "pulling_cloud", "Cloud Restore")
                 ok_rsv, msg_rsv, _ = c.reserve_cloud_start(cfg, phase="pulling_cloud", detail="Cloud Restore")
                 if not ok_rsv:
@@ -234,7 +248,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                 print(f"[FAIL] Fail-closed: peer '{pid}' reports Minecraft is running!", file=sys.stderr)
                 return 1
 
-        ok_acq, msg_acq, new_cstate = c.acquire_cloud_lock(cfg)
+        ok_acq, msg_acq, new_cstate = c.acquire_cloud_lock(cfg, expected_epoch=c_epoch)
         if not ok_acq:
             print(f"[FAIL] Cloud lock rejected start: {msg_acq}", file=sys.stderr)
             return 1
@@ -254,10 +268,10 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
     if safety["can_start"]:
         if safety.get("unclean_previous_exit"):
             print(f"[WARN] {safety['reason']}")
-            sess_lock = Path(cfg["server_dir"]).expanduser() / "world" / "session.lock"
+            sess_lock = _primary_world_dir(cfg["server_dir"]) / "session.lock"
             if sess_lock.exists() and not rt["java_pids"] and not rt["tcp_port_open"]:
                 sess_lock.unlink(missing_ok=True)
-                print("[ OK ] Cleared stale world/session.lock after confirming no Java process is running.")
+                print(f"[ OK ] Cleared stale {sess_lock.parent.name}/session.lock after confirming no Java process is running.")
         return 0
 
     if safety.get("needs_handover") and not no_handover:
@@ -332,12 +346,20 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
             if c.cloud_configured(cfg):
                 c._set_local_operation(cfg, "pushing_cloud", "Uploading updated server to Cloud")
                 try:
-                    c.mark_cloud_stopped(cfg)
+                    ok_ms, _msg_ms, cs_stopped = c.mark_cloud_stopped(cfg)
+                    exp_ep = (
+                        int(cs_stopped["epoch"])
+                        if (ok_ms and isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None)
+                        else None
+                    )
                     if not c.ui_is_live():
                         print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
+                    push_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
+                    if exp_ep is not None:
+                        push_kw["expected_epoch"] = exp_ep
                     (ok_push, msg_push, cstate), push_s = c.run_with_progress_box(
                         "MC SERVER • CLOUD SYNC",
-                        lambda cb: c.push_server_to_cloud(cfg, backup_file=str(own.get("last_backup_file") or ""), progress_cb=cb),
+                        lambda cb: c.push_server_to_cloud(cfg, progress_cb=cb, **push_kw),
                         label="Cloud Upload",
                     )
                     if not ok_push:
@@ -397,9 +419,13 @@ def cmd_sync_push(cfg: dict[str, Any], rest: list[str]) -> int:
         return 1
     c._set_local_operation(cfg, "pushing_cloud", "Pushing server state to Cloud")
     try:
+        push_kw2: dict[str, Any] = {}
+        if cstate.get("epoch") is not None:
+            push_kw2["expected_epoch"] = int(cstate["epoch"])
         ok_p, msg_p, cstate2 = c.push_server_to_cloud(
             cfg,
             progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+            **push_kw2,
         )
     finally:
         c._set_local_operation(cfg, "idle")

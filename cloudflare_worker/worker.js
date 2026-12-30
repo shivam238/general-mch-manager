@@ -86,9 +86,16 @@ export class ClusterLockDO extends DurableObject {
   _loadState(clusterId = "my-smp") {
     const rows = this.ctx.storage.sql.exec("SELECT payload FROM cluster_state WHERE id = 1").toArray();
     if (rows.length > 0) {
+      let parsed = null;
       try {
-        return JSON.parse(rows[0].payload);
-      } catch {}
+        parsed = JSON.parse(rows[0].payload);
+      } catch (err) {
+        throw new Error(`Corrupt cluster_state JSON in Durable Object storage: ${err && err.message ? err.message : String(err)}`);
+      }
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error("Corrupt cluster_state payload in Durable Object storage");
+      }
+      return parsed;
     }
     return {
       cluster_id: clusterId,
@@ -186,7 +193,12 @@ export class ClusterLockDO extends DurableObject {
     }
 
     if (request.method === "GET" && action === "state") {
-      const s = this._loadState(clusterId);
+      let s;
+      try {
+        s = this._loadState(clusterId);
+      } catch (err) {
+        return jsonResp({ ok: false, msg: err && err.message ? err.message : "Corrupt cluster state (fail-closed)" }, 500);
+      }
       this._activePendingStart(s);
       return jsonResp({ ok: true, state: s });
     }
@@ -202,7 +214,12 @@ export class ClusterLockDO extends DurableObject {
       body = {};
     }
 
-    const state = this._loadState(clusterId);
+    let state;
+    try {
+      state = this._loadState(clusterId);
+    } catch (err) {
+      return jsonResp({ ok: false, msg: err && err.message ? err.message : "Corrupt cluster state (fail-closed)" }, 500);
+    }
 
     if (action === "acquire") {
       const reqId = String(body.requester_id || "").trim();
@@ -244,6 +261,14 @@ export class ClusterLockDO extends DurableObject {
         }
       }
 
+      state.pre_start = state.epoch > 0 ? {
+        epoch: Number(state.epoch || 0),
+        owner_id: String(state.owner_id || ""),
+        owner_name: String(state.owner_name || ""),
+        mc_state: String(state.mc_state || "stopped"),
+        sync_state: String(state.sync_state || "uninitialized"),
+        manifest_sha256: String(state.manifest_sha256 || ""),
+      } : null;
       state.epoch = Number(state.epoch || 0) + 1;
       state.owner_id = reqId;
       state.owner_name = reqName;
@@ -259,12 +284,58 @@ export class ClusterLockDO extends DurableObject {
       return jsonResp({ ok: true, state: saved });
     }
 
+    if (action === "abort-start") {
+      const nodeId = String(body.node_id || "").trim();
+      if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (state.owner_id !== nodeId || state.mc_state !== "running") {
+        return jsonResp({ ok: false, msg: `Cannot abort-start: active owner is ${state.owner_id || "none"} (${state.mc_state})`, state }, 409);
+      }
+      const prev = state.pre_start && typeof state.pre_start === "object" ? state.pre_start : null;
+      state.epoch = Number(state.epoch || 0) + 1;
+      if (prev) {
+        state.owner_id = String(prev.owner_id || "");
+        state.owner_name = String(prev.owner_name || "");
+        state.mc_state = "stopped";
+        state.sync_state = String(prev.sync_state || (state.manifest_sha256 ? "synced" : "uninitialized"));
+        state.manifest_sha256 = String(prev.manifest_sha256 || "");
+      } else {
+        state.mc_state = "stopped";
+        if (!state.manifest_sha256) {
+          state.owner_id = "";
+          state.owner_name = "";
+          state.sync_state = "uninitialized";
+        }
+      }
+      state.active_providers = [];
+      state.joining_addresses = {};
+      state.pending_start = null;
+      state.pre_start = null;
+      const saved = this._saveState(state, "abort_start", `by=${nodeId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
     if (action === "mark-synced") {
       const nodeId = String(body.node_id || "").trim();
       const nodeName = String(body.node_name || nodeId).trim();
       const manifestSha = String(body.manifest_sha256 || "").trim();
+      const expectedEpoch = body.expected_epoch;
       if (!nodeId || !manifestSha) {
         return jsonResp({ ok: false, msg: "node_id and manifest_sha256 required" }, 400);
+      }
+      if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
+        return jsonResp({
+          ok: false,
+          msg: `Epoch conflict on mark-synced (expected ${expectedEpoch}, current ${state.epoch})`,
+          state,
+        }, 409);
+      }
+      const pending = this._activePendingStart(state);
+      if (pending && pending.node_id !== nodeId) {
+        return jsonResp({
+          ok: false,
+          msg: `${pending.node_name || pending.node_id} is currently ${pending.phase || "busy"} (${pending.detail || "operation in progress"}).`,
+          state,
+        }, 409);
       }
       if (
         state.epoch > 0 &&
@@ -288,6 +359,7 @@ export class ClusterLockDO extends DurableObject {
       state.active_providers = [];
       state.joining_addresses = {};
       state.pending_start = null;
+      state.pre_start = null;
       if (Array.isArray(body.endpoints)) {
         this._upsertPeer(state, nodeId, nodeName, body.endpoints, body.port, body.os);
       }
@@ -304,6 +376,7 @@ export class ClusterLockDO extends DurableObject {
       state.mc_state = "stopped";
       state.active_providers = [];
       state.joining_addresses = {};
+      state.pre_start = null;
       const saved = this._saveState(state, "stopped_pending_sync", `by=${nodeId}`);
       return jsonResp({ ok: true, state: saved });
     }
@@ -311,8 +384,20 @@ export class ClusterLockDO extends DurableObject {
     if (action === "commit-transfer") {
       const newId = String(body.new_owner_id || "").trim();
       const newName = String(body.new_owner_name || newId).trim();
+      const fromOwner = String(body.from_owner_id || "").trim();
       const expectedEpoch = body.expected_epoch;
       if (!newId) return jsonResp({ ok: false, msg: "new_owner_id required" }, 400);
+      if (fromOwner && state.owner_id && state.owner_id !== fromOwner) {
+        return jsonResp({ ok: false, msg: `Owner mismatch (${state.owner_id} != ${fromOwner})`, state }, 409);
+      }
+      const pending = this._activePendingStart(state);
+      if (pending && pending.node_id !== newId && pending.node_id !== state.owner_id) {
+        return jsonResp({
+          ok: false,
+          msg: `${pending.node_name || pending.node_id} holds an active reservation (${pending.phase || "busy"}).`,
+          state,
+        }, 409);
+      }
       if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
         return jsonResp({ ok: false, msg: `Epoch mismatch (${state.epoch} != ${expectedEpoch})`, state }, 409);
       }
@@ -325,6 +410,7 @@ export class ClusterLockDO extends DurableObject {
       state.active_providers = [];
       state.joining_addresses = {};
       state.pending_start = null;
+      state.pre_start = null;
       if (Array.isArray(body.endpoints)) {
         this._upsertPeer(state, newId, newName, body.endpoints, body.port, body.os);
       }
@@ -366,6 +452,7 @@ export class ClusterLockDO extends DurableObject {
       state.active_providers = [];
       state.joining_addresses = {};
       state.pending_start = null;
+      state.pre_start = null;
       const saved = this._saveState(state, "break_glass_recover", `to=${reqId}`);
       return jsonResp({ ok: true, state: saved });
     }
@@ -404,8 +491,9 @@ export class ClusterLockDO extends DurableObject {
 
     if (action === "release-reserve") {
       const nodeId = String(body.node_id || "").trim();
+      if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
       const pending = this._activePendingStart(state);
-      if (pending && (!nodeId || pending.node_id === nodeId)) {
+      if (pending && pending.node_id === nodeId) {
         state.pending_start = null;
         const saved = this._saveState(state, "", "");
         return jsonResp({ ok: true, state: saved });

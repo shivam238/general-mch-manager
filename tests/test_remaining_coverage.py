@@ -1012,19 +1012,42 @@ class RemainingCoverageTests(unittest.TestCase):
             self.assertFalse(ok1)
             self.assertIn("incomplete", msg1.lower())
 
-            # 2. cmd_win_on rolls back Cloud 'running' lock when /v1/local/start fails
+            # 1c. Missing world/level.dat even WITH server_jar present MUST fail if previous snapshot had a world
+            (srv / "fabric-server-launch.jar").write_bytes(b"JAR")
+            with mock.patch.object(
+                cloud_sync,
+                "fetch_cloud_state",
+                return_value=(True, "ok", {"epoch": 3, "manifest_sha256": "a" * 64}),
+            ):
+                ok_nw, msg_nw, _ = cloud_sync.push_server_to_cloud(cfg)
+            self.assertFalse(ok_nw)
+            self.assertIn("without world data", msg_nw.lower())
+
+            # 2. cmd_win_on rolls back Cloud 'running' lock via abort_cloud_start when /v1/local/start fails
             with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
                  mock.patch.object(mc_cli, "_local_get", return_value=(500, {})), \
                  mock.patch.object(mc_cli, "cmd_pre_start", return_value=0), \
                  mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
                  mock.patch.object(mc_cli, "_local_post", return_value=(500, {"ok": False, "msg": "Error: Unable to access jarfile fabric-server-launch.jar"})), \
                  mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
-                 mock.patch.object(mc_cli, "mark_cloud_stopped", return_value=(True, "ok", {})) as mock_stop, \
+                 mock.patch.object(
+                     mc_cli,
+                     "abort_cloud_start",
+                     return_value=(True, "ok", {"epoch": 4, "owner_id": "other-host", "owner_name": "Other", "mc_state": "stopped", "sync_state": "synced", "manifest_sha256": "b" * 64}),
+                 ) as mock_abort, \
                  mock.patch("sys.stdout", io.StringIO()), \
                  mock.patch("sys.stderr", io.StringIO()):
                 rc = mc_cli.cmd_win_on(cfg, ["local"])
             self.assertEqual(rc, 1)
-            mock_stop.assert_called_once_with(cfg)
+            mock_abort.assert_called_once_with(cfg)
+
+            # 2b. abort_cloud_start falls back to mark_cloud_stopped on 404 from older workers
+            with mock.patch.object(cloud_sync, "_do_request", return_value=(False, 404, {})), \
+                 mock.patch.object(cloud_sync, "mark_cloud_stopped", return_value=(True, "fallback", {})) as mock_fb:
+                ok_fb, msg_fb, _ = cloud_sync.abort_cloud_start(cfg)
+            self.assertTrue(ok_fb)
+            self.assertEqual(msg_fb, "fallback")
+            mock_fb.assert_called_once_with(cfg)
 
     def test_active_operation_lease_prevents_race_and_shows_in_status(self):
         import os as _os
@@ -2104,9 +2127,206 @@ console.log('WORKER_DO_LOCK_OK');
 """,
                 encoding="utf-8",
             )
+            driver_tail = """
+// 6. Failed start abort-start restores previous synced state so friends are not locked out
+const prevSha = 'd'.repeat(64);
+r = await callDo('mark-synced', { node_id: 'host-a', node_name: 'HostA', manifest_sha256: prevSha, expected_epoch: r.data.state.epoch });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.sync_state, 'synced');
+const epochBeforeB = r.data.state.epoch;
+
+// Stale expected_epoch on mark-synced rejected 409
+const staleSync = await callDo('mark-synced', { node_id: 'host-a', node_name: 'HostA', manifest_sha256: 'e'.repeat(64), expected_epoch: epochBeforeB - 1 });
+assert.equal(staleSync.status, 409);
+
+// B acquires (running, dirty), then fails to boot and calls abort-start -> restores A stopped+synced!
+r = await callDo('acquire', { requester_id: 'host-b', requester_name: 'HostB', expected_epoch: epochBeforeB });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.mc_state, 'running');
+assert.equal(r.data.state.sync_state, 'dirty');
+r = await callDo('abort-start', { node_id: 'host-b' });
+assert.equal(r.status, 200);
+assert.equal(r.data.state.owner_id, 'host-a');
+assert.equal(r.data.state.mc_state, 'stopped');
+assert.equal(r.data.state.sync_state, 'synced');
+assert.equal(r.data.state.manifest_sha256, prevSha);
+
+// Another host (host-c) can now cleanly acquire without hitting a dirty deadlock
+r = await callDo('acquire', { requester_id: 'host-c', requester_name: 'HostC', expected_epoch: r.data.state.epoch });
+assert.equal(r.status, 200);
+r = await callDo('abort-start', { node_id: 'host-c' });
+assert.equal(r.status, 200);
+
+// 7. release-reserve rejects empty node_id (400) and active cleanup reservation blocks mark-synced (409)
+const badRel = await callDo('release-reserve', { node_id: '' });
+assert.equal(badRel.status, 400);
+const rsv = await callDo('reserve', { requester_id: 'host-c', requester_name: 'HostC', phase: 'cloud_cleanup', detail: 'pruning', ttl_s: 300 });
+assert.equal(rsv.status, 200);
+const blockedSync = await callDo('mark-synced', { node_id: 'host-a', node_name: 'HostA', manifest_sha256: 'f'.repeat(64) });
+assert.equal(blockedSync.status, 409);
+const badCommit = await callDo('commit-transfer', { new_owner_id: 'host-b', from_owner_id: 'wrong-owner' });
+assert.equal(badCommit.status, 409);
+assert.equal((await callDo('release-reserve', { node_id: 'host-c' })).status, 200);
+
+// 8. Corrupt JSON in SQLite cluster_state fails closed (HTTP 500) instead of resetting epoch 0
+savedPayload = '{not-valid-json';
+const corruptReq = new Request('https://worker.test/demo/state', { method: 'GET' });
+const corruptResp = await doObj.fetch(corruptReq);
+assert.equal(corruptResp.status, 500);
+"""
+            driver.write_text(driver.read_text(encoding="utf-8").replace("console.log('WORKER_DO_LOCK_OK');", driver_tail + "\nconsole.log('WORKER_DO_LOCK_OK');"), encoding="utf-8")
             r_node = subprocess.run([node_bin, str(driver)], capture_output=True, text=True, check=False)
             self.assertEqual(r_node.returncode, 0, r_node.stdout + "\n" + r_node.stderr)
             self.assertIn("WORKER_DO_LOCK_OK", r_node.stdout)
+
+    def test_startup_timeout_stops_java_and_pre_start_uses_expected_epoch_and_custom_level_name(self):
+        import io
+        import mc_cli
+        from utils import cloud_sync, cluster_api
+        from utils.cluster_state import save_cluster_config, save_ownership
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            custom_world = srv / "sky_world"
+            custom_world.mkdir(parents=True)
+            (srv / "server.jar").write_bytes(b"JAR")
+            (srv / "server.properties").write_text("level-name=sky_world\n", encoding="utf-8")
+            (custom_world / "level.dat").write_bytes(b"CUSTOM_WORLD")
+            st = root / "state"
+            bkp = root / "backups"
+            bkp.mkdir()
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "custom-smp",
+                    "cluster_secret": "c" * 64,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                    "server_jar": "server.jar",
+                    "mc_port": 25577,
+                    "cloud_coordinator_url": "https://coord.example",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=1",
+                })
+                cfg = mc_cli.load_cluster_config()
+                save_ownership({
+                    "cluster_id": "custom-smp",
+                    "epoch": 7,
+                    "owner_id": "host-a",
+                    "owner_name": "HostA",
+                    "mc_state": "stopped",
+                    "last_manifest_sha256": "a" * 64,
+                })
+
+                # 1. cmd_pre_start MUST respect level-name=sky_world (no false cloud restore) and pass expected_epoch=7 to acquire_cloud_lock
+                seen_acq = []
+
+                def fake_acq(_cfg, **kw):
+                    seen_acq.append(kw)
+                    return True, "ok", {"epoch": 8, "manifest_sha256": "a" * 64}
+
+                with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                     mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(True, "ok", {"epoch": 7, "owner_id": "host-a", "mc_state": "stopped", "sync_state": "synced", "manifest_sha256": "a" * 64})), \
+                     mock.patch.object(mc_cli, "pull_server_from_cloud", side_effect=AssertionError("should not pull when custom sky_world exists")), \
+                     mock.patch.object(mc_cli, "acquire_cloud_lock", side_effect=fake_acq):
+                    rc_pre = mc_cli.cmd_pre_start(cfg)
+                self.assertEqual(rc_pre, 0)
+                self.assertEqual(seen_acq[0].get("expected_epoch"), 7)
+
+                # 2. /v1/local/start timeout (504) MUST stop lingering Java process before returning 504
+                sent = []
+
+                class _FakeHandler:
+                    client_address = ("127.0.0.1", 55555)
+                    headers = {
+                        "Host": "127.0.0.1:7842",
+                        mc_cli.LOCAL_TOKEN_HEADER: mc_cli.get_or_create_local_token(),
+                        "Content-Length": "2",
+                    }
+                    rfile = io.BytesIO(b"{}")
+
+                    def send_response(self, code):
+                        self._code = code
+
+                    def send_header(self, *_a):
+                        pass
+
+                    def end_headers(self):
+                        pass
+
+                    @property
+                    def wfile(self):
+                        return _FakeWfile()
+
+                class _FakeWfile:
+                    def write(self, b):
+                        sent.append((getattr(handler, "_code", 0), json.loads(b.decode("utf-8"))))
+
+                handler = _FakeHandler()
+
+                class _StuckServer:
+                    def is_running(self):
+                        return True
+
+                    def is_ready(self):
+                        return False
+
+                    def get_uptime_seconds(self):
+                        return 0
+
+                    def get_logs(self, _n):
+                        return []
+
+                    def get_pid(self):
+                        return 99999
+
+                    def start(self, *_a, **_kw):
+                        return True, "started"
+
+                    def stop(self, **_kw):
+                        stop_calls.append(_kw)
+                        return True
+
+                stop_calls = []
+                mono_tick = [0.0]
+
+                def _advancing_monotonic():
+                    mono_tick[0] += 200.0
+                    return mono_tick[0]
+
+                with mock.patch.object(cluster_api, "inspect_minecraft_runtime", return_value={"running": False, "tcp_port_open": False, "java_pids": []}), \
+                     mock.patch.object(cluster_api, "wait_for_minecraft_stopped", return_value=(True, {})) as mock_wait_stop, \
+                     mock.patch.object(cluster_api.win_providers, "stop_all") as mock_prov_stop, \
+                     mock.patch.object(cluster_api.time, "monotonic", side_effect=_advancing_monotonic), \
+                     mock.patch.object(cluster_api.time, "sleep"):
+                    cluster_api.handle_cluster_post(handler, "/v1/local/start", _StuckServer())
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(sent[0][0], 504)
+                self.assertTrue(stop_calls)
+                mock_prov_stop.assert_called_once()
+                mock_wait_stop.assert_called_once()
+
+                # 3. cleanup_cloud_storage (dry_run=False) MUST reserve & release cloud_cleanup lock around cleanup
+                calls = []
+
+                def fake_reserve(_cfg, **kw):
+                    calls.append(("reserve", kw.get("phase")))
+                    return True, "ok", {}
+
+                def fake_release(_cfg):
+                    calls.append(("release",))
+
+                with mock.patch.object(cloud_sync, "fetch_cloud_state", return_value=(True, "ok", {"mc_state": "stopped", "sync_state": "synced", "manifest_sha256": "a" * 64})), \
+                     mock.patch.object(cloud_sync, "reserve_cloud_start", side_effect=fake_reserve), \
+                     mock.patch.object(cloud_sync, "release_cloud_reservation", side_effect=fake_release), \
+                     mock.patch.object(cloud_sync, "_list_container_blobs", return_value={f"manifests/{'a' * 64}.json": {"last_modified_ts": 1.0}}), \
+                     mock.patch.object(cloud_sync, "_http_session", side_effect=RuntimeError("abort after reserve")), \
+                     self.assertRaisesRegex(RuntimeError, "abort after reserve"):
+                    cloud_sync.cleanup_cloud_storage(cfg, keep_manifests=1, dry_run=False)
+                self.assertEqual(calls, [("reserve", "cloud_cleanup"), ("release",)])
 
 
 if __name__ == "__main__":

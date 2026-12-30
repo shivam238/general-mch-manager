@@ -328,10 +328,10 @@ class OfflineAutoSyncWatcher:
                 detail="Auto-syncing offline changes to Cloud",
             )
             try:
-                ok_p, msg_p, cstate2 = push_server_to_cloud(
-                    cfg,
-                    backup_file=str(own.get("last_backup_file") or ""),
-                )
+                watch_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
+                if cstate.get("epoch") is not None:
+                    watch_kw["expected_epoch"] = int(cstate["epoch"])
+                ok_p, msg_p, cstate2 = push_server_to_cloud(cfg, **watch_kw)
             finally:
                 set_active_operation(state_dir, state="idle")
             if not ok_p:
@@ -630,7 +630,25 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     time.sleep(1.0)
 
                 if not ready:
-                    _send_json(handler, {"ok": False, "msg": "Minecraft startup timed out waiting for TCP port."}, code=504)
+                    try:
+                        mc_server.stop(timeout_seconds=20.0, force_kill_on_timeout=True)
+                    except Exception:
+                        pass
+                    try:
+                        win_providers.stop_all()
+                    except Exception:
+                        pass
+                    try:
+                        wait_for_minecraft_stopped(
+                            server_dir,
+                            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                            mc_port=int(cfg.get("mc_port", 25565)),
+                            timeout_seconds=15.0,
+                        )
+                    except Exception:
+                        pass
+                    _send_json(handler, {"ok": False, "msg": "Minecraft startup timed out waiting for TCP port; process stopped."}, code=504)
                     return True
 
                 providers = list(body.get("providers") or [])

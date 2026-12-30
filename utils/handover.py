@@ -143,12 +143,14 @@ def _stop_local_minecraft_for_handover(
         return False, f"Minecraft Java/port did not stop cleanly: {final_rt}"
 
     # Remove stale session.lock only if Java is confirmed dead
-    sess_lock = server_dir / "world" / "session.lock"
-    if sess_lock.exists() and not final_rt["java_pids"] and not final_rt["tcp_port_open"]:
-        try:
-            sess_lock.unlink(missing_ok=True)
-        except OSError:
-            pass
+    wdirs = backup_manager.get_world_dirs(server_dir)
+    for wd in (wdirs or ["world"]):
+        sess_lock = server_dir / wd / "session.lock"
+        if sess_lock.exists() and not final_rt["java_pids"] and not final_rt["tcp_port_open"]:
+            try:
+                sess_lock.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return True, "Minecraft stopped and Java exit confirmed."
 
@@ -723,6 +725,7 @@ def perform_handover_to_me(
                 new_owner_name=cfg["node_name"],
                 expected_epoch=None,
                 manifest_sha256=manifest["manifest_sha256"],
+                from_owner_id=owner_id,
             )
             if ok_c and c_state:
                 new_own["epoch"] = int(c_state.get("epoch") or new_own["epoch"])

@@ -68,6 +68,7 @@ from utils.cli_status import (
     cmd_use,
 )
 from utils.cloud_sync import (
+    abort_cloud_start,
     acquire_cloud_lock,
     cleanup_cloud_storage,
     cloud_configured,

@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from utils.backup_manager import get_world_dirs
+
 
 def _win_subprocess_kwargs() -> dict[str, Any]:
     if os.name == "nt":
@@ -235,7 +237,9 @@ def inspect_minecraft_runtime(
     udp_up = is_port_listening_udp(vc_port)
     runner_pid = read_runner_pid(server_dir)
     runner_alive = pid_alive(runner_pid)
-    session_lock = (Path(server_dir).expanduser() / "world" / "session.lock").exists()
+    srv_p = Path(server_dir).expanduser()
+    wdirs = get_world_dirs(srv_p)
+    session_lock = any((srv_p / wd / "session.lock").exists() for wd in (wdirs or ["world"]))
     running = bool(pids or tmux_up or tcp_up or runner_alive)
     return {
         "running": running,
