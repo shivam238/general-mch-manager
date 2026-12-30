@@ -20,6 +20,26 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
+def _find_working_bash() -> str | None:
+    import shutil
+    cands = []
+    if os.name == "nt":
+        for p in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if Path(p).is_file():
+                cands.append(p)
+    w = shutil.which("bash")
+    if w and w not in cands:
+        cands.append(w)
+    for b in cands:
+        try:
+            r = subprocess.run([b, "-c", "true"], capture_output=True, text=True, timeout=5, check=False)
+            if r.returncode == 0:
+                return b
+        except Exception:
+            pass
+    return None
+
+
 class RemainingCoverageTests(unittest.TestCase):
     def test_hmac_verification_edge_cases(self):
         from utils.cluster_state import sign_cluster_headers, verify_cluster_headers
@@ -497,10 +517,16 @@ class RemainingCoverageTests(unittest.TestCase):
             p.poll.return_value = 0
             return p
 
+        with mock.patch.object(mc_cli, "find_profile", return_value={"profile": "darkeeidea-smp"}):
+            built_cmd, _ = mc_cli._build_console_child_cmd(cfg)
+        self.assertIn("--server", built_cmd)
+        self.assertIn("--inline", built_cmd)
+        self.assertIn("--pause-on-stop", built_cmd)
+
         with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
              mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
              mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Done!"]})), \
-             mock.patch.object(mc_cli, "find_profile", return_value={"profile": "darkeeidea-smp"}), \
+             mock.patch.object(mc_cli, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
              mock.patch.object(mc_cli.os, "name", "posix"), \
              mock.patch.object(mc_cli.shutil, "which", side_effect=lambda b: "/usr/bin/ptyxis" if b == "ptyxis" else None), \
              mock.patch.object(mc_cli.subprocess, "Popen", side_effect=fake_popen), \
@@ -511,15 +537,14 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Opened Minecraft console in a new window", buf.getvalue())
         self.assertEqual(len(launched), 1)
-        self.assertEqual(launched[0][:4], ["/usr/bin/ptyxis", "--new-window", "-T", "Minecraft Console (darkeeidea-smp)"])
-        self.assertIn("--server", launched[0])
-        self.assertIn("--inline", launched[0])
-        self.assertIn("--pause-on-stop", launched[0])
+        self.assertEqual(launched[0][:5], ["/usr/bin/ptyxis", "--new-window", "-T", "Minecraft Console (darkeeidea-smp)", "--"])
+        self.assertEqual(launched[0][5:], built_cmd)
 
         # Fallback inline when no GUI terminal emulator exists
         with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
              mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
              mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Server ready"]})), \
+             mock.patch.object(mc_cli, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
              mock.patch.object(mc_cli.os, "name", "posix"), \
              mock.patch.object(mc_cli.shutil, "which", return_value=None), \
              mock.patch("sys.stdin", io.StringIO(".detach\n")), \
@@ -679,7 +704,8 @@ class RemainingCoverageTests(unittest.TestCase):
             full2 = res_full2["archive"]
             Path(f"{full2}.sha256").write_text("f" * 64 + f"  {full2.name}\n", encoding="utf-8")
             picked_base = backup_manager._find_latest_verified_full(bkp)
-            self.assertEqual(picked_base, full1)
+            self.assertIsNotNone(picked_base)
+            self.assertEqual(picked_base.resolve(), full1.resolve())
 
             # 2. Diff with unicode/spaces/dotfile changes AND nested dir deletion + restore_backup() wrapper
             (srv / "world" / "nested dir" / "spécial 🔥.dat").unlink()
@@ -1592,8 +1618,9 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertIn('"/c `"`"$env:SELF`"', bat_txt)
         self.assertIn("local agent failed to start", bat_txt)
 
-        if shutil.which("bash"):
-            r_bn = subprocess.run(["bash", "-n", str(up_sh)], capture_output=True, text=True, check=False)
+        real_bash = _find_working_bash()
+        if real_bash:
+            r_bn = subprocess.run([real_bash, "-n", str(up_sh)], capture_output=True, text=True, check=False)
             self.assertEqual(r_bn.returncode, 0, r_bn.stderr)
 
         if os.name != "nt" and shutil.which("bash"):

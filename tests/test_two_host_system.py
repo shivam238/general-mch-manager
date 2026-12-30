@@ -1306,8 +1306,22 @@ class TwoHostSystemTests(unittest.TestCase):
 
     def test_portable_linux_cli_wrapper_help_and_status(self):
         import shutil
-        if not shutil.which("bash"):
-            self.skipTest("bash not installed on this platform")
+        bash_bin = None
+        if os.name == "nt":
+            for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+                if Path(cand).is_file():
+                    bash_bin = cand
+                    break
+        if bash_bin is None:
+            cand_w = shutil.which("bash")
+            if cand_w:
+                try:
+                    if subprocess.run([cand_w, "-c", "true"], capture_output=True, timeout=5, check=False).returncode == 0:
+                        bash_bin = cand_w
+                except Exception:
+                    pass
+        if not bash_bin:
+            self.skipTest("working bash not installed on this platform")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st = root / "state"
@@ -1316,6 +1330,7 @@ class TwoHostSystemTests(unittest.TestCase):
             save_cluster_config_env = os.environ.copy()
             save_cluster_config_env["MC_CLUSTER_STATE_DIR"] = str(st)
             save_cluster_config_env["MC_HOST_MANAGER_DIR"] = str(REPO_ROOT)
+            save_cluster_config_env["MC_PYTHON_BIN"] = sys.executable
 
             os.environ["MC_CLUSTER_STATE_DIR"] = str(st)
             try:
@@ -1334,12 +1349,12 @@ class TwoHostSystemTests(unittest.TestCase):
                 os.environ.pop("MC_CLUSTER_STATE_DIR", None)
 
             wrapper = REPO_ROOT / "linux" / "mcserver"
-            r_help = subprocess.run(["bash", str(wrapper), "help"], env=save_cluster_config_env, capture_output=True, text=True, check=False)
+            r_help = subprocess.run([bash_bin, str(wrapper), "help"], env=save_cluster_config_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_help.returncode, 0, r_help.stderr)
             self.assertIn("passmyworld-cli Multi-Host Manager", r_help.stdout)
             self.assertNotIn("mcserver console", r_help.stdout)
 
-            r_stat = subprocess.run(["bash", str(wrapper), "status"], env=save_cluster_config_env, capture_output=True, text=True, check=False)
+            r_stat = subprocess.run([bash_bin, str(wrapper), "status"], env=save_cluster_config_env, capture_output=True, text=True, check=False)
             self.assertEqual(r_stat.returncode, 0, r_stat.stderr)
             self.assertIn(f"PROVIDERS ({platform.system()})", r_stat.stdout)
 
