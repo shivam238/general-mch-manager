@@ -1224,6 +1224,65 @@ class RemainingCoverageTests(unittest.TestCase):
                     self.assertEqual(mc_cli.cmd_leave(cfg), 0)
                     self.assertFalse(load_cluster_config()["enabled"])
 
+    def test_auto_sync_watcher_defers_while_pushing_cloud_and_post_stop_holds_mutex(self):
+        import mc_cli
+        from utils import cluster_api
+        from utils.cluster_state import save_cluster_config, save_ownership
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = root / "state"
+            srv = root / "srv"
+            (srv / "world").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"W1")
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                cfg = save_cluster_config({
+                    "enabled": True, "cluster_id": "off-race-smp", "node_id": "n1", "node_name": "N1",
+                    "cluster_secret": "i" * 64, "server_dir": str(srv),
+                    "backups_dir": str(root / "bkp"), "mc_port": 26570,
+                    "cloud_coordinator_url": "https://w.example",
+                    "cloud_blob_sas_url": "https://b.example/c?sig=1",
+                    "auto_sync_offline_changes": True,
+                })
+                save_ownership({
+                    "cluster_id": "off-race-smp", "epoch": 1, "owner_id": "n1", "owner_name": "N1",
+                    "mc_state": "running", "transfer_state": "idle",
+                })
+                watcher = cluster_api.OfflineAutoSyncWatcher(mock.Mock(is_running=lambda: False))
+                cluster_api.set_active_operation(st, state="pushing_cloud", detail="mcserver off uploading")
+                try:
+                    self.assertEqual(watcher.step(), "busy")
+                finally:
+                    cluster_api.set_active_operation(st, state="idle")
+
+                # During cmd_post_stop push_server_to_cloud:
+                # 1) _set_local_operation("pushing_cloud") causes watcher.step() -> "busy"
+                # 2) Even if agent didn't see active_operation, holding cluster_mutex from another thread makes watcher.step() return "busy"!
+                from utils import sync_manifest
+                m0 = sync_manifest.build_manifest(srv)
+                sync_manifest.save_manifest_cache(sync_manifest.manifest_stat_cache_path(cfg), m0)
+                (srv / "world" / "level.dat").write_bytes(b"W2_DIRTY")
+                save_ownership({
+                    "cluster_id": "off-race-smp", "epoch": 1, "owner_id": "n1", "owner_name": "N1",
+                    "mc_state": "stopped", "transfer_state": "idle", "last_manifest_sha256": m0["manifest_sha256"],
+                })
+                watcher._last_dirty_fp = sync_manifest.compute_local_stat_fingerprint(srv)
+
+                def _fake_op(_cfg, state, detail="", ttl_s=1800):
+                    cluster_api.set_active_operation(st, state=state, detail=detail, ttl_s=ttl_s)
+
+                def _fake_push(_cfg, *, backup_file="", progress_cb=None):
+                    self.assertEqual(watcher.step(), "busy")
+                    return True, "ok", {"epoch": 2, "manifest_sha256": "abc123"}
+
+                with mock.patch.object(mc_cli, "_set_local_operation", side_effect=_fake_op), \
+                     mock.patch.object(mc_cli, "mark_cloud_stopped", return_value=(True, "ok", {})), \
+                     mock.patch.object(mc_cli, "push_server_to_cloud", side_effect=_fake_push), \
+                     mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(mc_cli.cmd_post_stop(cfg), 0)
+                self.assertEqual(cluster_api.get_active_operation(st)["state"], "idle")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

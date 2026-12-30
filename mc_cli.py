@@ -505,51 +505,54 @@ def cmd_post_start(cfg: dict[str, Any], providers_csv: str = "", addresses_json:
 def cmd_post_stop(cfg: dict[str, Any]) -> int:
     if not cfg.get("enabled"):
         return 0
-    with cluster_mutex(timeout_seconds=10.0):
-        own = load_ownership(cfg)
-        rt = inspect_minecraft_runtime(
-            cfg["server_dir"],
-            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
-            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
-            mc_port=int(cfg.get("mc_port", 25565)),
-        )
-        if rt["running"]:
-            print("[WARN] Minecraft/Java still detected; keeping mc_state=running", file=sys.stderr)
-            return 1
-        own["mc_state"] = "stopped"
-        own["mc_pid"] = None
-        own["active_providers"] = []
-        own["joining_addresses"] = {}
-        append_history(own, "server_stopped", "graceful")
-        save_ownership(own)
-
-    if cloud_configured(cfg):
-        _set_local_operation(cfg, "pushing_cloud", "Uploading updated server to Cloud")
-        try:
-            mark_cloud_stopped(cfg)
-            if not ui_is_live():
-                print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
-            (ok_push, msg_push, cstate), push_s = run_with_progress_box(
-                "MC SERVER • CLOUD SYNC",
-                lambda cb: push_server_to_cloud(cfg, backup_file=str(own.get("last_backup_file") or ""), progress_cb=cb),
-                label="Cloud Upload",
+    try:
+        with cluster_mutex(timeout_seconds=15.0):
+            own = load_ownership(cfg)
+            rt = inspect_minecraft_runtime(
+                cfg["server_dir"],
+                server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                mc_port=int(cfg.get("mc_port", 25565)),
             )
-            if not ok_push:
-                print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
-                print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
+            if rt["running"]:
+                print("[WARN] Minecraft/Java still detected; keeping mc_state=running", file=sys.stderr)
                 return 1
-            with cluster_mutex(timeout_seconds=10.0):
-                own2 = load_ownership(cfg)
-                own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
-                own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
-                save_ownership(own2)
-            if ui_is_live():
-                print(format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
-                print()
-            else:
-                print(f"[ OK ] {msg_push}")
-        finally:
-            _set_local_operation(cfg, "idle")
+            own["mc_state"] = "stopped"
+            own["mc_pid"] = None
+            own["active_providers"] = []
+            own["joining_addresses"] = {}
+            append_history(own, "server_stopped", "graceful")
+            save_ownership(own)
+
+            if cloud_configured(cfg):
+                _set_local_operation(cfg, "pushing_cloud", "Uploading updated server to Cloud")
+                try:
+                    mark_cloud_stopped(cfg)
+                    if not ui_is_live():
+                        print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
+                    (ok_push, msg_push, cstate), push_s = run_with_progress_box(
+                        "MC SERVER • CLOUD SYNC",
+                        lambda cb: push_server_to_cloud(cfg, backup_file=str(own.get("last_backup_file") or ""), progress_cb=cb),
+                        label="Cloud Upload",
+                    )
+                    if not ok_push:
+                        print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
+                        print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
+                        return 1
+                    own2 = load_ownership(cfg)
+                    own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
+                    own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
+                    save_ownership(own2)
+                    if ui_is_live():
+                        print(format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
+                        print()
+                    else:
+                        print(f"[ OK ] {msg_push}")
+                finally:
+                    _set_local_operation(cfg, "idle")
+    except TimeoutError as e:
+        print(f"[WARN] Local ownership state update deferred ({e}). Run 'mcserver sync-push' if Cloud is dirty.", file=sys.stderr)
+        return 1
     return 0
 
 

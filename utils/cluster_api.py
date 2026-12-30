@@ -181,6 +181,9 @@ class OfflineAutoSyncWatcher:
             return "skipped"
         if not cloud_configured(cfg) or self.mc_server.is_running():
             return "skipped"
+        state_dir = get_cluster_state_dir()
+        if str(get_active_operation(state_dir).get("state") or "idle") != "idle":
+            return "busy"
         srv_dir = Path(cfg["server_dir"]).expanduser()
         if not srv_dir.is_dir():
             return "skipped"
@@ -227,6 +230,9 @@ class OfflineAutoSyncWatcher:
         if not _local_op_lock.acquire(blocking=False):
             return "busy"
         try:
+            state_dir = get_cluster_state_dir()
+            if str(get_active_operation(state_dir).get("state") or "idle") != "idle":
+                return "busy"
             with cluster_mutex(timeout_seconds=2.0):
                 cfg = load_cluster_config()
                 own = load_ownership(cfg)
@@ -242,49 +248,51 @@ class OfflineAutoSyncWatcher:
                 if rt["running"]:
                     return "skipped"
 
-                ok_cs, _, cstate = fetch_cloud_state(cfg)
-                if not ok_cs:
-                    return "error:cloud_unreachable"
-                if str(cstate.get("owner_id") or "") != cfg["node_id"] or str(cstate.get("mc_state") or "stopped") != "stopped":
-                    return "skipped"
+            ok_cs, _, cstate = fetch_cloud_state(cfg)
+            if not ok_cs:
+                return "error:cloud_unreachable"
+            if str(cstate.get("owner_id") or "") != cfg["node_id"] or str(cstate.get("mc_state") or "stopped") != "stopped":
+                return "skipped"
 
-                # Double-check if current content hash actually differs from DO manifest
-                cached_now = load_manifest_cache(cache_path)
-                manifest_check = build_manifest(srv_dir, cached_manifest=cached_now)
-                save_manifest_cache(cache_path, manifest_check)
-                if manifest_check["manifest_sha256"] == str(cstate.get("manifest_sha256") or ""):
-                    own["last_manifest_sha256"] = manifest_check["manifest_sha256"]
-                    save_ownership(own)
-                    self._last_dirty_fp = ""
-                    self._settled_ticks = 0
-                    return "clean"
+            # Double-check if current content hash actually differs from DO manifest
+            cached_now = load_manifest_cache(cache_path)
+            manifest_check = build_manifest(srv_dir, cached_manifest=cached_now)
+            save_manifest_cache(cache_path, manifest_check)
+            if manifest_check["manifest_sha256"] == str(cstate.get("manifest_sha256") or ""):
+                with cluster_mutex(timeout_seconds=5.0):
+                    own_c = load_ownership(cfg)
+                    own_c["last_manifest_sha256"] = manifest_check["manifest_sha256"]
+                    save_ownership(own_c)
+                self._last_dirty_fp = ""
+                self._settled_ticks = 0
+                return "clean"
 
-                state_dir = get_cluster_state_dir()
-                set_active_operation(
-                    state_dir,
-                    state="pushing_cloud",
-                    detail="Auto-syncing offline changes to Cloud",
+            set_active_operation(
+                state_dir,
+                state="pushing_cloud",
+                detail="Auto-syncing offline changes to Cloud",
+            )
+            try:
+                ok_p, msg_p, cstate2 = push_server_to_cloud(
+                    cfg,
+                    backup_file=str(own.get("last_backup_file") or ""),
                 )
-                try:
-                    ok_p, msg_p, cstate2 = push_server_to_cloud(
-                        cfg,
-                        backup_file=str(own.get("last_backup_file") or ""),
-                    )
-                finally:
-                    set_active_operation(state_dir, state="idle")
-                if not ok_p:
-                    return f"error:{msg_p}"
+            finally:
+                set_active_operation(state_dir, state="idle")
+            if not ok_p:
+                return f"error:{msg_p}"
+            with cluster_mutex(timeout_seconds=10.0):
                 own2 = load_ownership(cfg)
                 own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
                 own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or manifest_check["manifest_sha256"])
                 save_ownership(own2)
-                self._last_dirty_fp = ""
-                self._settled_ticks = 0
-                print(
-                    f"[mc-agent] Auto-synced offline changes to Cloud (epoch {own2['epoch']})",
-                    flush=True,
-                )
-                return "synced"
+            self._last_dirty_fp = ""
+            self._settled_ticks = 0
+            print(
+                f"[mc-agent] Auto-synced offline changes to Cloud (epoch {own2['epoch']})",
+                flush=True,
+            )
+            return "synced"
         except TimeoutError:
             return "busy"
         except Exception as e:
