@@ -121,15 +121,76 @@ if ! check_ports_and_java; then
     exit 1
 fi
 
+resolve_active_agent_port() {
+    python3 - "$STATE_BASE" <<'PY' 2>/dev/null || echo "7842"
+import json, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+cfg_paths = []
+active_f = base / "active_profile.txt"
+if active_f.is_file():
+    slug = active_f.read_text(encoding="utf-8", errors="replace").strip()
+    if slug:
+        cfg_paths.append(base / "profiles" / slug / "cluster_config.json")
+cfg_paths.append(base / "cluster_config.json")
+for p in cfg_paths:
+    if p.is_file():
+        try:
+            port = int(json.loads(p.read_text(encoding="utf-8")).get("agent_port") or 0)
+            if port > 0:
+                print(port)
+                sys.exit(0)
+        except Exception:
+            pass
+print(7842)
+PY
+}
+
+wait_for_agent_ping() {
+    command -v python3 >/dev/null 2>&1 || return 0
+    local port timeout_s
+    port="$(resolve_active_agent_port)"
+    timeout_s="${MCH_AGENT_PING_TIMEOUT:-8.0}"
+    python3 - "$port" "$timeout_s" <<'PY' 2>/dev/null
+import sys, time, urllib.request
+port = int(sys.argv[1])
+timeout_s = max(0.5, float(sys.argv[2]))
+url = f"http://127.0.0.1:{port}/v1/cluster/ping"
+deadline = time.monotonic() + timeout_s
+ready = False
+while time.monotonic() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=0.8) as resp:
+            if resp.status == 200:
+                ready = True
+                break
+    except Exception:
+        pass
+    time.sleep(0.3)
+if not ready:
+    sys.exit(1)
+# Brief follow-up check so an immediate post-startup crash still triggers rollback before .bak removal
+time.sleep(min(1.0, max(0.2, timeout_s * 0.25)))
+try:
+    with urllib.request.urlopen(url, timeout=1.0) as resp:
+        sys.exit(0 if resp.status == 200 else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
 restart_agent() {
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
         systemctl --user daemon-reload 2>/dev/null || true
         if systemctl --user restart mc-host-agent.service >/dev/null 2>&1; then
-            return 0
+            wait_for_agent_ping && return 0
+            return 1
         fi
     fi
     if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/mc_cli.py" ]]; then
-        python3 "$REPO_INSTALL/mc_cli.py" agent start >/dev/null 2>&1 && return 0
+        if python3 "$REPO_INSTALL/mc_cli.py" agent start >/dev/null 2>&1; then
+            wait_for_agent_ping && return 0
+        fi
     fi
     return 1
 }

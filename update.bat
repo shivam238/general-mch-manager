@@ -134,7 +134,7 @@ New-Item -ItemType Directory -Force -Path $tmpStage | Out-Null
 $stagedSrc = ''
 $commitLabel = ''
 $agentStoppedForUpdate = $false
-$swapPendingBackup = $false
+$swap = @{ Pending = $false }
 $runningExtraProfiles = New-Object System.Collections.Generic.List[string]
 $pythonExe = ''
 
@@ -313,7 +313,7 @@ for t in targets:
         }
         if (Test-Path -LiteralPath $repoLink) {
             Move-Item -LiteralPath $repoLink -Destination $repoBak -Force
-            $script:swapPendingBackup = $true
+            $swap.Pending = $true
         }
         try {
             Move-Item -LiteralPath $repoNew -Destination $repoLink -Force
@@ -321,7 +321,7 @@ for t in targets:
             if ((Test-Path -LiteralPath $repoBak) -and -not (Test-Path -LiteralPath $repoLink)) {
                 Move-Item -LiteralPath $repoBak -Destination $repoLink -Force -ErrorAction SilentlyContinue
             }
-            $script:swapPendingBackup = $false
+            $swap.Pending = $false
             throw
         }
     }
@@ -414,7 +414,7 @@ for t in targets:
         $agentStoppedForUpdate = $false
     }
 
-    $swapPendingBackup = $false
+    $swap.Pending = $false
     if (Test-Path -LiteralPath "$repoLink.bak") {
         Remove-Item -LiteralPath "$repoLink.bak" -Force -Recurse -ErrorAction SilentlyContinue
     }
@@ -429,7 +429,7 @@ for t in targets:
     Write-Host "        Run 'mcserver status' anytime to verify." -ForegroundColor Cyan
 }
 finally {
-    if ($swapPendingBackup -and (Test-Path -LiteralPath "$repoLink.bak")) {
+    if ($swap.Pending -and (Test-Path -LiteralPath "$repoLink.bak")) {
         try {
             Write-Warn 'Update failed after swap; rolling back to previous version...'
             if (Test-Path -LiteralPath $repoLink) { Remove-Item -LiteralPath $repoLink -Force -Recurse -ErrorAction SilentlyContinue }

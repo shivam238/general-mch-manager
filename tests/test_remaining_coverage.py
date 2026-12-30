@@ -1646,7 +1646,9 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertIn("ErrorActionPreference = 'Continue'", bat_txt)
         self.assertIn('"/c `"`"$env:SELF`"', bat_txt)
         self.assertIn("local agent failed to start", bat_txt)
-        self.assertIn("swapPendingBackup", bat_txt)
+        self.assertIn("$swap.Pending", bat_txt)
+        self.assertIn("$swap = @{ Pending = $false }", bat_txt)
+        self.assertNotIn("swapPendingBackup", bat_txt)
         self.assertIn("runningExtraProfiles", bat_txt)
         self.assertIn("Test-StagedPython", bat_txt)
 
@@ -1756,6 +1758,41 @@ class RemainingCoverageTests(unittest.TestCase):
                 self.assertTrue((installed_repo / "good_sentinel.txt").is_file())
                 self.assertFalse(Path(str(installed_repo) + ".bak").exists())
 
+                # Fake Type=simple systemd unit returning 0 while agent never answers /v1/cluster/ping -> MUST roll back
+                fake_bin = root / "fake_sys_bin"
+                fake_bin.mkdir()
+                fake_systemctl = fake_bin / "systemctl"
+                fake_systemctl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                fake_systemctl.chmod(0o755)
+                sd_unit_dir = Path(env_rb["XDG_CONFIG_HOME"]) / "systemd" / "user"
+                sd_unit_dir.mkdir(parents=True, exist_ok=True)
+                (sd_unit_dir / "mc-host-agent.service").write_text("[Unit]\nDescription=Fake\n", encoding="utf-8")
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_free:
+                    s_free.bind(("127.0.0.1", 0))
+                    dead_agent_port = s_free.getsockname()[1]
+                (state_dir / "cluster_config.json").write_text(
+                    json.dumps({"mc_port": 25588, "agent_port": dead_agent_port, "node_id": "keep-me"}),
+                    encoding="utf-8",
+                )
+                env_sd = dict(env_rb)
+                env_sd["PATH"] = f"{fake_bin}{os.pathsep}{env_rb.get('PATH', '')}"
+                env_sd["MCH_AGENT_PING_TIMEOUT"] = "1.2"
+                crash_pkg = root / "crash-agent-src"
+                shutil.copytree(pkg_src, crash_pkg)
+                (crash_pkg / "crashed_marker.txt").write_text("CRASHED_AGENT_VERSION\n", encoding="utf-8")
+                r_sd_rb = subprocess.run(
+                    ["bash", str(up_sh), "--source", str(crash_pkg)],
+                    env=env_sd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(r_sd_rb.returncode, 0)
+                self.assertIn("rolling back", (r_sd_rb.stdout + r_sd_rb.stderr).lower())
+                self.assertTrue((installed_repo / "good_sentinel.txt").is_file())
+                self.assertFalse((installed_repo / "crashed_marker.txt").exists())
+                self.assertFalse(Path(str(installed_repo) + ".bak").exists())
+
                 # When configured mc_port is listening on loopback, BOTH normal and --install MUST refuse safely
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_mc:
                     s_mc.bind(("127.0.0.1", 0))
@@ -1828,6 +1865,58 @@ class RemainingCoverageTests(unittest.TestCase):
                             )
                         except Exception:
                             pass
+
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                local_app = root / "LocalAppData"
+                install_base = local_app / "mc-host-manager"
+                win_repo = install_base / "repo"
+                (win_repo / "utils").mkdir(parents=True)
+                (win_repo / "windows").mkdir(parents=True)
+                # Working previous install whose mc_cli.py cleanly handles 'agent start' without spawning background tasks
+                (win_repo / "mc_cli.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+                (win_repo / "mc_agent.py").write_text("# old agent\n", encoding="utf-8")
+                (win_repo / "utils" / "cluster_state.py").write_text("# old state\n", encoding="utf-8")
+                (win_repo / "windows" / "mcserver.ps1").write_text("# old ps1\n", encoding="utf-8")
+                (win_repo / "windows" / "mcserver.cmd").write_bytes(b"@echo off\r\nREM OLD\r\n")
+                (win_repo / "good_win_sentinel.txt").write_text("OLD_WIN_VERSION\n", encoding="utf-8")
+
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_free:
+                    s_free.bind(("127.0.0.1", 0))
+                    free_ag_port = s_free.getsockname()[1]
+                (install_base / "cluster_config.json").write_text(
+                    json.dumps({"mc_port": 25589, "agent_port": free_ag_port, "node_id": "keep-win"}),
+                    encoding="utf-8",
+                )
+                (install_base / "python_path.txt").write_text(sys.executable, encoding="utf-8")
+
+                # Broken update package: valid Python syntax, fails at 'mc_cli.py agent start' (exit 42)
+                bad_win_pkg = root / "bad-win-pkg"
+                shutil.copytree(win_repo, bad_win_pkg)
+                (bad_win_pkg / "good_win_sentinel.txt").unlink()
+                (bad_win_pkg / "broken_win_marker.txt").write_text("BROKEN_WIN_VERSION\n", encoding="utf-8")
+                (bad_win_pkg / "mc_cli.py").write_text("import sys\nsys.exit(42)\n", encoding="utf-8")
+                (bad_win_pkg / "windows" / "mcserver.cmd").write_bytes(b"@echo off\r\nREM BROKEN\r\n")
+
+                win_env = os.environ.copy()
+                win_env["LOCALAPPDATA"] = str(local_app)
+                win_env["MCH_UPDATE_NOPAUSE"] = "1"
+                r_win_rb = subprocess.run(
+                    ["cmd.exe", "/c", str(up_bat), "--source", str(bad_win_pkg), "--no-pause"],
+                    env=win_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                win_out = r_win_rb.stdout + "\n" + r_win_rb.stderr
+                self.assertNotEqual(r_win_rb.returncode, 0, win_out)
+                self.assertIn("rolling back", win_out.lower(), win_out)
+                self.assertTrue((win_repo / "good_win_sentinel.txt").is_file(), win_out)
+                self.assertFalse((win_repo / "broken_win_marker.txt").exists(), win_out)
+                self.assertFalse(Path(str(win_repo) + ".bak").exists(), win_out)
+                self.assertFalse(Path(str(win_repo) + ".new").exists(), win_out)
+                self.assertIn(b"REM OLD", (install_base / "bin" / "mcserver.cmd").read_bytes())
 
     def test_rotate_secret_syncs_peer_without_revoking(self):
         import io
