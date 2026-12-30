@@ -633,6 +633,233 @@ class RemainingCoverageTests(unittest.TestCase):
                 self.assertTrue(ok_ld, msg_ld)
                 self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"LVL_V4_LEGACY_DIFF")
 
+    def test_backup_restore_adversarial_and_agent_endpoints(self):
+        import json
+        import socket
+        import subprocess
+        import tarfile
+        import time
+        import requests
+        import mc_cli
+        from utils import backup_manager
+        from utils.cluster_state import save_cluster_config, save_ownership
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = root / "state"
+            srv = root / "srv"
+            bkp = root / "backups"
+            (srv / "world" / "nested dir").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"INIT_LVL")
+            (srv / "world" / "nested dir" / "spécial 🔥.dat").write_bytes(b"UNICODE_DATA")
+            (srv / ".hidden-cfg").write_text("hidden=1\n", encoding="utf-8")
+
+            # 1. Corrupt newer Full archive -> _find_latest_verified_full falls back to older verified Full
+            res_full1 = backup_manager.create_smart_backup(srv, bkp, mode="all", keep=5)
+            full1 = res_full1["archive"]
+            time.sleep(0.02)
+            (srv / "world" / "level.dat").write_bytes(b"BEFORE_CORRUPT_FULL2")
+            res_full2 = backup_manager.create_smart_backup(srv, bkp, mode="all", keep=5)
+            full2 = res_full2["archive"]
+            Path(f"{full2}.sha256").write_text("f" * 64 + f"  {full2.name}\n", encoding="utf-8")
+            picked_base = backup_manager._find_latest_verified_full(bkp)
+            self.assertEqual(picked_base, full1)
+
+            # 2. Diff with unicode/spaces/dotfile changes AND nested dir deletion + restore_backup() wrapper
+            (srv / "world" / "nested dir" / "spécial 🔥.dat").unlink()
+            (srv / ".hidden-cfg").write_text("hidden=2_edited\n", encoding="utf-8")
+            (srv / "world" / "extra spaces file.dat").write_bytes(b"SPACES_OK")
+            diff_res = backup_manager.create_smart_backup(srv, bkp, mode="diff", keep=5)
+            self.assertEqual(diff_res["kind"], "diff")
+            self.assertEqual(diff_res["base_archive"], full1.name)
+            diff_arc = diff_res["archive"]
+
+            # Corrupt server state and verify restore_backup() wrapper restores exact diff state & prunes empty nested dir
+            (srv / "world" / "level.dat").write_bytes(b"DESTROYED_LVL")
+            (srv / ".hidden-cfg").write_text("broken", encoding="utf-8")
+            (srv / "world" / "extra spaces file.dat").unlink()
+            (srv / "world" / "nested dir").mkdir(parents=True, exist_ok=True)
+            (srv / "world" / "nested dir" / "spécial 🔥.dat").write_bytes(b"SHOULD_BE_DELETED")
+            self.assertTrue(backup_manager.restore_backup(diff_arc, srv))
+            self.assertEqual((srv / ".hidden-cfg").read_text(encoding="utf-8"), "hidden=2_edited\n")
+            self.assertEqual((srv / "world" / "extra spaces file.dat").read_bytes(), b"SPACES_OK")
+            self.assertFalse((srv / "world" / "nested dir").exists())
+            self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"BEFORE_CORRUPT_FULL2")
+
+            # 3. Adversarial diff archives: traversal in tar, symlink in tar, traversal in manifest, hash mismatch inside diff
+            def _make_forged_diff(fname: str, meta: dict, members: list[tuple[str, bytes]], *, symlink_target: str = "") -> Path:
+                out_p = bkp / fname
+                m_bytes = json.dumps(meta).encode("utf-8")
+                with tarfile.open(out_p, "w:gz") as tf:
+                    ti_m = tarfile.TarInfo("./.mc-diff-manifest.json")
+                    ti_m.size = len(m_bytes)
+                    tf.addfile(ti_m, io.BytesIO(m_bytes))
+                    for aname, payload in members:
+                        ti = tarfile.TarInfo(aname)
+                        ti.size = len(payload)
+                        tf.addfile(ti, io.BytesIO(payload))
+                    if symlink_target:
+                        ti_s = tarfile.TarInfo("./evil_link")
+                        ti_s.type = tarfile.SYMTYPE
+                        ti_s.linkname = symlink_target
+                        tf.addfile(ti_s)
+                Path(f"{out_p}.sha256").write_text(f"{backup_manager.sha256_file(out_p)}  {out_p.name}\n", encoding="utf-8")
+                return out_p
+
+            base_sha = backup_manager.sha256_file(full1)
+            # 3a. Traversal member in tar
+            bad_trav = _make_forged_diff(
+                "diff-backup-trav.tar.gz",
+                {"type": "diff_backup", "base_archive": full1.name, "base_sha256": base_sha, "changed_files": {}, "deleted_files": []},
+                [("../outside.txt", b"pwn")],
+            )
+            ok_t, _ = backup_manager.restore_tar_backup(bad_trav, srv)
+            self.assertFalse(ok_t)
+            self.assertFalse((root / "outside.txt").exists())
+
+            # 3b. Symlink inside diff tar
+            bad_sym = _make_forged_diff(
+                "diff-backup-sym.tar.gz",
+                {"type": "diff_backup", "base_archive": full1.name, "base_sha256": base_sha, "changed_files": {}, "deleted_files": []},
+                [],
+                symlink_target="/etc/passwd",
+            )
+            ok_s, _ = backup_manager.restore_tar_backup(bad_sym, srv)
+            self.assertFalse(ok_s)
+
+            # 3c. Manifest inner file hash mismatch (outer .sha256 valid, inner file tampered)
+            bad_inner = _make_forged_diff(
+                "diff-backup-innerbad.tar.gz",
+                {"type": "diff_backup", "base_archive": full1.name, "base_sha256": base_sha, "changed_files": {"world/level.dat": "a" * 64}, "deleted_files": []},
+                [("./world/level.dat", b"TAMPERED")],
+            )
+            ok_i, msg_i = backup_manager.restore_tar_backup(bad_inner, srv)
+            self.assertFalse(ok_i)
+            self.assertIn("hash mismatch", msg_i.lower())
+            self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"BEFORE_CORRUPT_FULL2")
+
+            # 3d. Base SHA-256 mismatch (diff points to base with wrong expected hash)
+            bad_basesha = _make_forged_diff(
+                "diff-backup-basesha.tar.gz",
+                {"type": "diff_backup", "base_archive": full1.name, "base_sha256": "b" * 64, "changed_files": {}, "deleted_files": []},
+                [],
+            )
+            ok_bs, msg_bs = backup_manager.restore_tar_backup(bad_basesha, srv)
+            self.assertFalse(ok_bs)
+            self.assertIn("mismatch", msg_bs.lower())
+
+            # Clean corrupt/forged archives so list_tar_backups stays predictable for CLI checks
+            for junk in (full2, bad_trav, bad_sym, bad_inner, bad_basesha):
+                junk.unlink(missing_ok=True)
+                Path(f"{junk}.sha256").unlink(missing_ok=True)
+
+            # 4. Interactive `mcserver restore` list, cancel, invalid choice, non-TTY usage exit 2, and aliases (`--all`, `full`)
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st), "MCSERVER_PLAIN_UI": "1"}):
+                save_cluster_config({
+                    "enabled": False,
+                    "node_id": "test-node",
+                    "node_name": "TestNode",
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                    "server_jar": "server.jar",
+                    "mc_port": 39992,
+                    "backup_retention": 10,
+                })
+                with mock.patch("sys.stdin.isatty", return_value=False), \
+                     mock.patch("sys.stderr", io.StringIO()):
+                    self.assertEqual(mc_cli.main(["restore"]), 2)
+                    self.assertEqual(mc_cli.main(["backup", "all", "extra"]), 2)
+                    self.assertEqual(mc_cli.main(["backup", "--all"]), 0)
+
+                with mock.patch("sys.stdin", io.StringIO("\n")), \
+                     mock.patch("sys.stdin.isatty", return_value=True), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO) as buf_list:
+                    self.assertEqual(mc_cli.main(["restore"]), 0)
+                list_txt = buf_list.getvalue()
+                self.assertIn("[Diff]", list_txt)
+                self.assertIn(f"base={full1.name}", list_txt)
+                self.assertIn("[Full]", list_txt)
+
+                with mock.patch("sys.stdin", io.StringIO("999\n")), \
+                     mock.patch("sys.stdin.isatty", return_value=True), \
+                     mock.patch("sys.stdout", io.StringIO()), \
+                     mock.patch("sys.stderr", io.StringIO()):
+                    self.assertEqual(mc_cli.main(["restore"]), 1)
+
+            # 5. Live mc_agent.py HTTP `/v1/local/backup` endpoint (`unchanged`, `diff`, `all`, and `409` when running)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                ag_port = s.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_mc:
+                s_mc.bind(("127.0.0.1", 0))
+                mc_port = s_mc.getsockname()[1]
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                save_cluster_config({
+                    "enabled": False,
+                    "node_id": "test-node",
+                    "node_name": "TestNode",
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                    "server_jar": "server.jar",
+                    "mc_port": mc_port,
+                    "agent_port": ag_port,
+                    "backup_retention": 10,
+                })
+                save_ownership({"cluster_id": "my-smp", "epoch": 1, "owner_id": "test-node", "mc_state": "stopped", "transfer_state": "idle"})
+
+            repo = REPO_ROOT
+            ag_env = os.environ.copy()
+            ag_env["MC_CLUSTER_STATE_DIR"] = str(st)
+            ag_env["MC_AGENT_PORT"] = str(ag_port)
+            ag_env["PYTHONPATH"] = str(repo)
+            proc = subprocess.Popen(
+                [sys.executable, str(repo / "mc_agent.py")],
+                cwd=str(repo),
+                env=ag_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                base_url = f"http://127.0.0.1:{ag_port}"
+                for _ in range(40):
+                    try:
+                        if requests.get(f"{base_url}/v1/cluster/ping", timeout=0.5).status_code == 200:
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+
+                r_unch = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, timeout=10)
+                self.assertEqual(r_unch.status_code, 200)
+                self.assertEqual(r_unch.json()["kind"], "unchanged")
+
+                (srv / "world" / "agent_edit.txt").write_text("from agent test\n", encoding="utf-8")
+                r_diff = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, timeout=10)
+                self.assertEqual(r_diff.status_code, 200)
+                self.assertEqual(r_diff.json()["kind"], "diff")
+                self.assertTrue(r_diff.json()["name"].startswith("diff-backup-"))
+
+                r_all = requests.post(f"{base_url}/v1/local/backup", json={"mode": "all"}, timeout=10)
+                self.assertEqual(r_all.status_code, 200)
+                self.assertEqual(r_all.json()["kind"], "full")
+                self.assertTrue(r_all.json()["name"].startswith("minecraft-server-"))
+
+                # Simulate listening MC port -> /v1/local/backup must refuse with 409
+                srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv_sock.bind(("127.0.0.1", mc_port))
+                srv_sock.listen(1)
+                try:
+                    r_busy = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, timeout=5)
+                    self.assertEqual(r_busy.status_code, 409)
+                finally:
+                    srv_sock.close()
+            finally:
+                try:
+                    requests.post(f"http://127.0.0.1:{ag_port}/v1/local/agent-shutdown", json={}, timeout=2)
+                except Exception:
+                    pass
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
