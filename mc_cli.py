@@ -1483,6 +1483,35 @@ def cmd_win_console(
 
     stop_evt = threading.Event()
     server_stopped_evt = threading.Event()
+    io_lock = threading.Lock()
+    rl: Any = None
+    hist_path: Path | None = None
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            import readline as _rl
+
+            rl = _rl
+            rl.set_history_length(500)
+            hist_path = get_cluster_state_dir() / "console_history.txt"
+            if hist_path.is_file():
+                rl.read_history_file(str(hist_path))
+        except Exception:
+            rl = None
+
+    def _emit_lines(lines: list[str]) -> None:
+        if not lines:
+            return
+        with io_lock:
+            if rl is not None:
+                buf = rl.get_line_buffer()
+                sys.stdout.write("\r\x1b[2K")
+                for ln in lines:
+                    sys.stdout.write(ln + "\n")
+                sys.stdout.write(f"> {buf}")
+                sys.stdout.flush()
+            else:
+                for ln in lines:
+                    print(ln, flush=True)
 
     def _poll() -> None:
         nonlocal seen
@@ -1490,7 +1519,7 @@ def cmd_win_console(
             try:
                 c, d = _local_get(cfg, "/v1/local/console/logs?n=150", timeout=2.5)
                 if c != 200 or not d.get("running"):
-                    print("\n[INFO] Minecraft server stopped.")
+                    _emit_lines(["", "[INFO] Minecraft server stopped."])
                     server_stopped_evt.set()
                     stop_evt.set()
                     break
@@ -1502,8 +1531,7 @@ def cmd_win_console(
                         overlap = k
                         break
                 new_lines = cur[overlap:]
-                for ln in new_lines:
-                    print(ln, flush=True)
+                _emit_lines(new_lines)
                 seen = cur
             except Exception:
                 pass
@@ -1513,9 +1541,15 @@ def cmd_win_console(
     t.start()
     try:
         while not stop_evt.is_set():
-            line = sys.stdin.readline()
-            if not line:
-                break
+            if rl is not None:
+                try:
+                    line = input("> ")
+                except EOFError:
+                    break
+            else:
+                line = sys.stdin.readline()
+                if not line:
+                    break
             cmd = line.strip()
             if cmd == ".detach":
                 break
@@ -1525,6 +1559,12 @@ def cmd_win_console(
         pass
     finally:
         stop_evt.set()
+        if rl is not None and hist_path is not None:
+            try:
+                hist_path.parent.mkdir(parents=True, exist_ok=True)
+                rl.write_history_file(str(hist_path))
+            except Exception:
+                pass
     if pause_on_stop and server_stopped_evt.is_set() and sys.stdin.isatty():
         try:
             input("\nPress Enter to close console window...")
