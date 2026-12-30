@@ -54,7 +54,15 @@ def slugify_id(raw: str, fallback: str = "my-smp") -> str:
 
 def _detect_java_version() -> str:
     try:
-        r = subprocess.run(["java", "-version"], capture_output=True, text=True, timeout=5, check=False)
+        r = subprocess.run(
+            ["java", "-version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
         out = (r.stderr or "") + "\n" + (r.stdout or "")
         m = re.search(r'version\s+"([^"]+)"', out)
         return m.group(1) if m else ("Installed" if r.returncode == 0 else "Not found")

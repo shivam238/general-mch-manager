@@ -97,7 +97,16 @@ def _stop_local_minecraft_for_handover(
                 env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
                 env["MCSERVER_PLAIN_UI"] = "1"
                 env["MCSERVER_NO_CLUSTER_HOOK"] = "1"
-                r = subprocess.run([mc_bin, "off"], env=env, capture_output=True, text=True, timeout=240, check=False)
+                r = subprocess.run(
+                    [mc_bin, "off"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=240,
+                    check=False,
+                )
                 if r.returncode != 0:
                     return False, f"Fedora mcserver off failed (rc={r.returncode}): {r.stdout}\n{r.stderr}".strip()
             else:

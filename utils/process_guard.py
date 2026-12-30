@@ -27,7 +27,7 @@ def is_port_listening_udp(port: int) -> bool:
     system = platform.system()
     if system == "Linux":
         try:
-            r = subprocess.run(["ss", "-lun"], capture_output=True, text=True, timeout=3, check=False)
+            r = subprocess.run(["ss", "-lun"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3, check=False)
             for line in r.stdout.splitlines():
                 if f":{port} " in line or line.rstrip().endswith(f":{port}"):
                     return True
@@ -44,7 +44,7 @@ def is_port_listening_udp(port: int) -> bool:
         except Exception:
             pass
         try:
-            r = subprocess.run(["netstat", "-ano", "-p", "udp"], capture_output=True, text=True, timeout=4, check=False, **_win_subprocess_kwargs())
+            r = subprocess.run(["netstat", "-ano", "-p", "udp"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4, check=False, **_win_subprocess_kwargs())
             needle = f":{port} "
             for line in r.stdout.splitlines():
                 if needle in line or f":{port}\t" in line:
@@ -73,6 +73,8 @@ def pid_alive(pid: int | None) -> bool:
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
                 check=False,
                 **_win_subprocess_kwargs(),
@@ -160,6 +162,8 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 ["tasklist", "/FI", "IMAGENAME eq java.exe", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
                 check=False,
                 **_win_subprocess_kwargs(),
@@ -168,6 +172,8 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 ["tasklist", "/FI", "IMAGENAME eq javaw.exe", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
                 check=False,
                 **_win_subprocess_kwargs(),
@@ -183,6 +189,8 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=6,
                 check=False,
                 **_win_subprocess_kwargs(),

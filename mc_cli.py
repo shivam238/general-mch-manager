@@ -1246,6 +1246,15 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                     print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
                 else:
                     print("\n[WARN] Minecraft is already stopped, but playit.service is still running.")
+            if cfg.get("enabled") and cloud_configured(cfg):
+                ok_cs, _msg_cs, cs = fetch_cloud_state(cfg)
+                if (
+                    ok_cs
+                    and str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
+                    and (str(cs.get("mc_state") or "") == "running" or str(cs.get("sync_state") or "") != "synced")
+                ):
+                    print("[INFO] Cloud still marks your session as running/dirty — syncing & releasing Cloud lock...")
+                    return cmd_post_stop(cfg)
             return 0
 
         print("\n========== SHUTDOWN ==========")

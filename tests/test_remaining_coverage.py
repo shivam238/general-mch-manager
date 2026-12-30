@@ -860,6 +860,55 @@ class RemainingCoverageTests(unittest.TestCase):
                     pass
                 proc.wait(timeout=5)
 
+    def test_tailscale_utf8_subprocess_and_off_syncs_stuck_cloud_state(self):
+        import json
+        import mc_cli
+        from utils import providers_win
+
+        # 1. Tailscale subprocess invocation MUST pass encoding='utf-8', errors='replace' so Windows cp1252 never crashes
+        seen_kwargs = []
+
+        def fake_ts_run(_cmd, **kwargs):
+            seen_kwargs.append(kwargs)
+            r = mock.Mock()
+            r.returncode = 0
+            r.stdout = json.dumps({
+                "BackendState": "Running",
+                "TailscaleIPs": ["100.105.88.41"],
+                "Peer": {"p1": {"HostName": "shivam-\u201d-fedora", "TailscaleIPs": ["100.72.65.38"], "Online": True}},
+            })
+            return r
+
+        with mock.patch.object(providers_win, "find_tailscale_exe", return_value="tailscale.exe"), \
+             mock.patch.object(providers_win.subprocess, "run", side_effect=fake_ts_run):
+            info = providers_win.collect_tailscale_info(max_age_s=0)
+        self.assertTrue(info["connected"])
+        self.assertEqual(info["ipv4"], "100.105.88.41")
+        self.assertEqual(seen_kwargs[0].get("encoding"), "utf-8")
+        self.assertEqual(seen_kwargs[0].get("errors"), "replace")
+
+        # 2. `mcserver stop` when MC already crashed/stopped locally MUST still release/sync Cloud if stuck running/dirty for self
+        cfg = {
+            "enabled": True,
+            "node_id": "samyank-win11",
+            "node_name": "Samyank",
+            "cloud_coordinator_url": "https://w.example",
+            "cloud_blob_sas_url": "https://b.example/c?sig=1",
+            "cluster_secret": "e" * 64,
+        }
+        with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+             mock.patch.object(mc_cli, "_local_get", return_value=(200, {"managed_running": False, "runtime": {"running": False}})), \
+             mock.patch.object(mc_cli, "_local_post", return_value=(200, {"ok": True})), \
+             mock.patch.object(mc_cli, "_stop_systemd_playit_if_needed", return_value=True), \
+             mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
+             mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
+             mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(True, "OK", {"owner_id": "samyank-win11", "mc_state": "running", "sync_state": "dirty"})), \
+             mock.patch.object(mc_cli, "cmd_post_stop", return_value=0) as mock_post, \
+             mock.patch("sys.stdout", io.StringIO()):
+            rc = mc_cli.cmd_win_off(cfg)
+        self.assertEqual(rc, 0)
+        mock_post.assert_called_once_with(cfg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

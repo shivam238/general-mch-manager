@@ -72,8 +72,17 @@ def collect_tailscale_info(*, max_age_s: float = _TS_CACHE_TTL_S) -> dict[str, A
     info["installed"] = True
     try:
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-        r = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=6, check=False, **kw)
-        if r.returncode != 0 or not r.stdout.strip():
+        r = subprocess.run(
+            [exe, "status", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            check=False,
+            **kw,
+        )
+        if r.returncode != 0 or not (r.stdout or "").strip():
             with _TS_CACHE_LOCK:
                 _TS_CACHE_AT = now
                 _TS_CACHE_EXE = exe
@@ -180,6 +189,8 @@ def _query_systemd_playit_address(fallback: str = "") -> str:
                 ["playit", "status"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -221,6 +232,8 @@ class WindowsProviderManager:
                         ["sudo", "-n", "systemctl", "start", "playit.service"],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         stdin=subprocess.DEVNULL,
                         timeout=15,
                         check=False,
@@ -303,6 +316,8 @@ class WindowsProviderManager:
                     ["sudo", "-n", "systemctl", "stop", "playit.service"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     stdin=subprocess.DEVNULL,
                     timeout=15,
                     check=False,

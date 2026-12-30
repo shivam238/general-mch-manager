@@ -453,6 +453,8 @@ def _mint_temp_delete_sas(sas_url: str, ttl_minutes: int = 20) -> str:
         [az_bin, "storage", "account", "keys", "list", "--account-name", account_name, "--query", "[0].value", "-o", "tsv"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )
@@ -482,6 +484,8 @@ def _mint_temp_delete_sas(sas_url: str, ttl_minutes: int = 20) -> str:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )
