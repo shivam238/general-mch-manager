@@ -1283,6 +1283,76 @@ class RemainingCoverageTests(unittest.TestCase):
                     self.assertEqual(mc_cli.cmd_post_stop(cfg), 0)
                 self.assertEqual(cluster_api.get_active_operation(st)["state"], "idle")
 
+    def test_status_shows_remote_active_host_joining_addresses_clearly(self):
+        import os as _os
+        import mc_cli
+        from utils import tui
+
+        cfg = {
+            "enabled": True,
+            "cluster_id": "darkeeidea-smp",
+            "node_id": "shivam-fedora",
+            "node_name": "Shivam",
+            "os": "linux",
+            "server_dir": "/tmp/srv",
+            "backups_dir": "/tmp/bkp",
+            "mc_port": 25565,
+            "voicechat_port": 24454,
+            "portable_cli": True,
+            "providers": {"playit_address": "lr-mystical.tun.ply.gg"},
+            "peers": {"samyank-win11": {"name": "SAMYANK", "tailscale_ip": "100.105.88.41"}},
+        }
+        own = {"owner_name": "Shivam", "owner_id": "shivam-fedora", "epoch": 48, "transfer_state": "idle"}
+        rt = {"running": False, "tcp_port_open": False, "udp_voicechat_open": False}
+        ts = {"connected": True, "ipv4": "100.72.65.38", "backend_state": "Running"}
+        cs = (True, "OK", {"owner_id": "samyank-win11", "owner_name": "SAMYANK", "epoch": 50, "mc_state": "running", "sync_state": "dirty"})
+        peer_live = [(
+            "samyank-win11",
+            True,
+            "OK",
+            {
+                "_endpoint": "100.105.88.41:7842",
+                "runtime": {"running": True, "udp_voicechat_open": True},
+                "ownership": {
+                    "owner_id": "samyank-win11",
+                    "owner_name": "SAMYANK",
+                    "epoch": 50,
+                    "active_providers": ["tailscale"],
+                    "joining_addresses": {
+                        "tailscale": "100.105.88.41:25565",
+                        "voicechat_tailscale": "100.105.88.41:24454 (UDP)",
+                    },
+                },
+            },
+        )]
+
+        with mock.patch("shutil.get_terminal_size", return_value=_os.terminal_size((96, 35))), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as buf_box:
+            tui.print_status_box(cfg, own, rt, ts, cs, peer_live, playit_running=False, playit_address="lr-mystical.tun.ply.gg")
+            plain = tui._ANSI_RE.sub("", buf_box.getvalue())
+        lines = [ln for ln in plain.strip().splitlines() if ln]
+        self.assertEqual(len({len(ln) for ln in lines}), 1)
+        self.assertIn("Hosting Now:", plain)
+        self.assertIn("100.105.88.41:25565", plain)
+        self.assertIn("100.105.88.41:24454 (UDP)", plain)
+        self.assertIn("Not active on host (Tailscale only)", plain)
+        self.assertIn("Local Tailscale:", plain)
+
+        with mock.patch.object(mc_cli, "load_ownership", return_value=own), \
+             mock.patch.object(mc_cli, "inspect_minecraft_runtime", return_value=rt), \
+             mock.patch.object(mc_cli, "collect_tailscale_info", return_value=ts), \
+             mock.patch.object(mc_cli, "_get_playit_live_status", return_value=(False, "lr-mystical.tun.ply.gg")), \
+             mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
+             mock.patch.object(mc_cli, "fetch_cloud_state", return_value=cs), \
+             mock.patch.object(mc_cli, "query_peers_parallel", return_value=peer_live), \
+             mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as buf_plain:
+            self.assertEqual(mc_cli.cmd_status(cfg), 0)
+            p_out = buf_plain.getvalue()
+        self.assertIn("LIVE SERVER (JOIN HERE)", p_out)
+        self.assertIn("100.105.88.41:25565", p_out)
+        self.assertIn("SAMYANK (samyank-win11)", p_out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

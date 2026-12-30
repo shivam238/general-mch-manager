@@ -658,6 +658,96 @@ def _kv_wrapped_rows(
     return rows
 
 
+def resolve_active_host_info(
+    cfg: dict[str, Any],
+    own: dict[str, Any],
+    rt: dict[str, Any],
+    ts: dict[str, Any] | None,
+    cstate: tuple[bool, str, dict[str, Any]] | None,
+    peer_rows: list[tuple[str, bool, str, dict[str, Any]]],
+    *,
+    playit_running: bool | None = None,
+    playit_address: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve who is actively hosting Minecraft right now and which joining addresses players should use."""
+    mc_port = int(cfg.get("mc_port") or 25565)
+    vc_port = int(cfg.get("voicechat_port") or 24454)
+
+    if rt.get("running"):
+        addrs = dict(own.get("joining_addresses") or {})
+        if ts and ts.get("connected") and ts.get("ipv4"):
+            addrs.setdefault("tailscale", f"{ts['ipv4']}:{mc_port}")
+            if rt.get("udp_voicechat_open"):
+                addrs.setdefault("voicechat_tailscale", f"{ts['ipv4']}:{vc_port} (UDP)")
+        if playit_running and playit_address:
+            addrs.setdefault("playit", str(playit_address).strip())
+        addrs.setdefault("local", f"localhost:{mc_port}")
+        return {
+            "is_self": True,
+            "node_id": str(cfg.get("node_id") or ""),
+            "label": f"{cfg.get('node_name') or cfg.get('node_id')} (THIS PC)",
+            "addresses": addrs,
+            "active_providers": list(own.get("active_providers") or []),
+            "reachable": True,
+        }
+
+    peers_cfg = cfg.get("peers") or {}
+    for pid, ok_p, _msg_p, pdata in peer_rows:
+        if not ok_p:
+            continue
+        pr = pdata.get("runtime") or {}
+        if not pr.get("running"):
+            continue
+        po = pdata.get("ownership") or {}
+        p_meta = peers_cfg.get(pid) if isinstance(peers_cfg, dict) else {}
+        pname = str((p_meta or {}).get("name") or po.get("owner_name") or pid)
+        addrs = dict(po.get("joining_addresses") or {})
+        if "tailscale" not in addrs:
+            ep_raw = str(pdata.get("_endpoint") or "")
+            ep_ip = ep_raw.rsplit(":", 1)[0] if ":" in ep_raw else ep_raw
+            ts_ip = str((p_meta or {}).get("tailscale_ip") or "").strip()
+            best_ip = ts_ip or (ep_ip if ep_ip.startswith("100.") else ep_ip)
+            if best_ip:
+                addrs["tailscale"] = f"{best_ip}:{mc_port}"
+                if pr.get("udp_voicechat_open"):
+                    addrs.setdefault("voicechat_tailscale", f"{best_ip}:{vc_port} (UDP)")
+        return {
+            "is_self": False,
+            "node_id": pid,
+            "label": f"{pname} ({pid})",
+            "addresses": addrs,
+            "active_providers": list(po.get("active_providers") or []),
+            "reachable": True,
+        }
+
+    if cstate is not None and cstate[0]:
+        cs = cstate[2] or {}
+        if str(cs.get("mc_state") or "") == "running":
+            cid = str(cs.get("owner_id") or "")
+            cname = str(cs.get("owner_name") or cid)
+            p_meta = (peers_cfg.get(cid) if isinstance(peers_cfg, dict) else {}) or {}
+            addrs = dict(cs.get("joining_addresses") or {}) if isinstance(cs.get("joining_addresses"), dict) else {}
+            if "tailscale" not in addrs:
+                ts_ip = str(p_meta.get("tailscale_ip") or "").strip()
+                if not ts_ip:
+                    for ep in (p_meta.get("endpoints") or []):
+                        h = str(ep).rsplit(":", 1)[0]
+                        if h.startswith("100."):
+                            ts_ip = h
+                            break
+                if ts_ip:
+                    addrs["tailscale"] = f"{ts_ip}:{mc_port}"
+            return {
+                "is_self": False,
+                "node_id": cid,
+                "label": f"{cname} ({cid}) [peer agent unreachable]",
+                "addresses": addrs,
+                "active_providers": list(cs.get("active_providers") or []),
+                "reachable": False,
+            }
+    return None
+
+
 def print_status_box(
     cfg: dict[str, Any],
     own: dict[str, Any],
@@ -686,6 +776,34 @@ def print_status_box(
     top_rows.extend(_kv_wrapped_rows("Transfer State:", str(own.get("transfer_state")), inner_width=inner, label_col=lbl_w))
     top_rows.extend(_kv_wrapped_rows("Last Backup:", str(own.get("last_backup_file") or "None recorded"), inner_width=inner, label_col=lbl_w))
 
+    active_host = resolve_active_host_info(
+        cfg, own, rt, ts, cstate, peer_rows,
+        playit_running=playit_running, playit_address=playit_address,
+    )
+    sections = [top_rows]
+
+    if active_host is not None:
+        h_rows: list[str] = []
+        h_rows.extend(_kv_wrapped_rows("Hosting Now:", f"{ch['dot']} {active_host['label']}", inner_width=inner, label_col=lbl_w, value_prefix=f"{GREEN}{BOLD}", value_suffix=RESET))
+        addrs = active_host.get("addresses") or {}
+        provs = set(active_host.get("active_providers") or [])
+        if addrs.get("playit"):
+            h_rows.extend(_kv_wrapped_rows("Join (Playit):", str(addrs["playit"]), inner_width=inner, label_col=lbl_w, value_prefix=f"{GREEN}{BOLD}", value_suffix=RESET))
+        elif "playit" not in provs and not active_host["is_self"] and active_host.get("reachable"):
+            h_rows.extend(_kv_wrapped_rows("Join (Playit):", "Not active on host (Tailscale only)", inner_width=inner, label_col=lbl_w, value_prefix=DIM, value_suffix=RESET))
+        if addrs.get("tailscale"):
+            h_rows.extend(_kv_wrapped_rows("Join (Tailscale):", str(addrs["tailscale"]), inner_width=inner, label_col=lbl_w, value_prefix=f"{CYAN}{BOLD}", value_suffix=RESET))
+        if addrs.get("voicechat_tailscale"):
+            h_rows.extend(_kv_wrapped_rows("Voice Chat (TS):", str(addrs["voicechat_tailscale"]), inner_width=inner, label_col=lbl_w, value_prefix=CYAN, value_suffix=RESET))
+        if addrs.get("azure"):
+            h_rows.extend(_kv_wrapped_rows("Join (Azure):", str(addrs["azure"]), inner_width=inner, label_col=lbl_w, value_prefix=CYAN, value_suffix=RESET))
+        if active_host["is_self"]:
+            lan_val = str(addrs.get("lan") or "").strip()
+            loc_val = str(addrs.get("local") or f"localhost:{cfg['mc_port']}").strip()
+            combo = f"{loc_val}  |  {lan_val}" if lan_val and not lan_val.startswith("127.0.0.1:") else loc_val
+            h_rows.extend(_kv_wrapped_rows("Local / LAN:", combo, inner_width=inner, label_col=lbl_w))
+        sections.append(h_rows)
+
     tcp_ok = bool(rt.get("tcp_port_open"))
     udp_ok = bool(rt.get("udp_voicechat_open"))
     port_rows: list[str] = [
@@ -701,10 +819,13 @@ def print_status_box(
             pl_str = f"{DIM}Stopped ({saved_pl}){RESET}" if saved_pl else f"{DIM}Stopped{RESET}"
         else:
             pl_str = saved_pl or "Local agent"
-        port_rows.append(f"  {DIM}{'Tailscale:':<{lbl_w}}{RESET}{ts_str}")
-        port_rows.extend(_kv_wrapped_rows("Playit.gg:", str(pl_str), inner_width=inner, label_col=lbl_w))
+        remote_hosting = bool(active_host is not None and not active_host["is_self"])
+        ts_lbl = "Local Tailscale:" if remote_hosting else "Tailscale:"
+        pl_lbl = "Local Playit:" if remote_hosting else "Playit.gg:"
+        port_rows.append(f"  {DIM}{ts_lbl:<{lbl_w}}{RESET}{ts_str}")
+        port_rows.extend(_kv_wrapped_rows(pl_lbl, str(pl_str), inner_width=inner, label_col=lbl_w))
 
-    sections = [top_rows, port_rows]
+    sections.append(port_rows)
 
     if cstate is not None:
         ok_cs, msg_cs, cs = cstate

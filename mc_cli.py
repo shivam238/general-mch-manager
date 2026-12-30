@@ -87,6 +87,7 @@ from utils.tui import (
     print_status_box,
     prompt_mode_tui,
     prompt_providers_tui,
+    resolve_active_host_info,
     run_with_live_box,
     run_with_progress_box,
     ui_is_live,
@@ -1822,36 +1823,67 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
     print(f"Active Owner:          {own.get('owner_name')} ({own.get('owner_id')}, epoch {own.get('epoch')})")
     print(f"Transfer State:        {own.get('transfer_state')}")
     print(f"Last Backup:           {own.get('last_backup_file') or 'None recorded'}")
-    print()
-    print("PORTS")
-    print(f"  Java TCP {cfg['mc_port']}:      {'listening' if rt['tcp_port_open'] else 'not listening'}")
-    print(f"  VoiceChat UDP {cfg['voicechat_port']}: {'listening' if rt['udp_voicechat_open'] else 'not listening'}")
-
+    ts: dict[str, Any] | None = None
+    pl_running: bool | None = None
+    pl_addr: str | None = None
     if platform.system() == "Windows" or cfg.get("portable_cli"):
         ts = collect_tailscale_info()
         pl_running, pl_addr = _get_playit_live_status(cfg)
+
+    cstate = fetch_cloud_state(cfg) if (cfg.get("enabled") and cloud_configured(cfg)) else None
+    peer_rows = query_peers_parallel(cfg, timeout=(1.5, 4.0)) if cfg.get("enabled") else []
+    active_host = resolve_active_host_info(
+        cfg, own, rt, ts, cstate, peer_rows,
+        playit_running=pl_running, playit_address=pl_addr,
+    )
+
+    if active_host is not None:
+        print()
+        print("LIVE SERVER (JOIN HERE)")
+        print(f"  Hosting Now:         {active_host['label']}")
+        h_addrs = active_host.get("addresses") or {}
+        h_provs = set(active_host.get("active_providers") or [])
+        if h_addrs.get("playit"):
+            print(f"  Join (Playit.gg):    {h_addrs['playit']}")
+        elif "playit" not in h_provs and not active_host["is_self"] and active_host.get("reachable"):
+            print("  Join (Playit.gg):    Not active on host (Tailscale only)")
+        if h_addrs.get("tailscale"):
+            print(f"  Join (Tailscale):    {h_addrs['tailscale']}")
+        if h_addrs.get("voicechat_tailscale"):
+            print(f"  Voice Chat (TS):     {h_addrs['voicechat_tailscale']}")
+        if h_addrs.get("azure"):
+            print(f"  Join (Azure):        {h_addrs['azure']}")
+        if active_host["is_self"] and h_addrs.get("lan"):
+            print(f"  Local / LAN:         {h_addrs.get('local') or ('localhost:' + str(cfg['mc_port']))}  |  {h_addrs['lan']}")
+
+    print()
+    print("LOCAL PORTS (THIS PC)")
+    print(f"  Java TCP {cfg['mc_port']}:      {'listening' if rt['tcp_port_open'] else 'not listening'}")
+    print(f"  VoiceChat UDP {cfg['voicechat_port']}: {'listening' if rt['udp_voicechat_open'] else 'not listening'}")
+
+    if ts is not None:
         pl_lbl = (f"Running ({pl_addr})" if pl_addr else "Running") if pl_running else (f"Stopped ({pl_addr})" if pl_addr else "Stopped")
         print()
-        print(f"PROVIDERS ({platform.system()})")
-        print(f"  Tailscale:           {'Connected (' + ts['ipv4'] + ')' if ts['connected'] else ts['backend_state']}")
-        print(f"  Playit.gg:           {pl_lbl}")
+        print(f"THIS PC PROVIDERS ({platform.system()})")
+        print(f"  Local Tailscale:     {'Connected (' + ts['ipv4'] + ')' if ts['connected'] else ts['backend_state']}")
+        print(f"  Local Playit.gg:     {pl_lbl}")
 
     if cfg.get("enabled"):
-        if cloud_configured(cfg):
-            ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+        if cstate is not None:
+            ok_cs, msg_cs, cs = cstate
             print()
             print("CLOUD COORDINATOR (Always-On)")
             if ok_cs:
-                print(f"  Cloud Owner:         {cstate.get('owner_name') or cstate.get('owner_id') or '-'} (epoch {cstate.get('epoch')})")
-                print(f"  Cloud MC State:      {cstate.get('mc_state')} | Sync State: {cstate.get('sync_state')}")
-                pstart = cstate.get("pending_start")
+                print(f"  Cloud Owner:         {cs.get('owner_name') or cs.get('owner_id') or '-'} (epoch {cs.get('epoch')})")
+                print(f"  Cloud MC State:      {cs.get('mc_state')} | Sync State: {cs.get('sync_state')}")
+                pstart = cs.get("pending_start")
                 if isinstance(pstart, dict) and pstart.get("node_id"):
                     print(f"  Cloud Lease:         {pstart.get('node_name') or pstart.get('node_id')} ({pstart.get('detail') or pstart.get('phase')})")
             else:
                 print(f"  Cloud Status:        UNREACHABLE ({msg_cs})")
         print()
         print("PEERS")
-        for pid, ok_p, msg_p, pdata in query_peers_parallel(cfg, timeout=(1.5, 4.0)):
+        for pid, ok_p, msg_p, pdata in peer_rows:
             if ok_p:
                 pr = pdata.get("runtime") or {}
                 po = pdata.get("ownership") or {}
