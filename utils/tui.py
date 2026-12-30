@@ -592,7 +592,11 @@ def print_startup_summary(
     if lan_ip and lan_ip != "127.0.0.1":
         addr_rows.append(f"  {BOLD}Local LAN:{RESET}         {lan_ip}:{mc_port}")
     if "playit" in providers:
-        addr_rows.append(f"  {BOLD}Playit.gg:{RESET}         {GREEN}{addrs.get('playit') or 'Check Playit tunnel output'}{RESET}")
+        playit_ok = bool((results.get("playit") or {}).get("ok"))
+        if playit_ok:
+            addr_rows.append(f"  {BOLD}Playit.gg:{RESET}         {GREEN}{addrs.get('playit') or 'Running (check Playit dashboard)'}{RESET}")
+        else:
+            addr_rows.append(f"  {BOLD}Playit.gg:{RESET}         {YELLOW}Not running (start failed){RESET}")
     if "tailscale" in providers and ts_info.get("ipv4"):
         addr_rows.append(f"  {BOLD}Tailscale:{RESET}         {CYAN}{ts_info['ipv4']}:{mc_port}{RESET}")
         addr_rows.append(f"  {BOLD}Voice Chat (TS):{RESET}   {CYAN}{ts_info['ipv4']}:{vc_port} (UDP){RESET}")
@@ -661,6 +665,9 @@ def print_status_box(
     ts: dict[str, Any] | None,
     cstate: tuple[bool, str, dict[str, Any]] | None,
     peer_rows: list[tuple[str, bool, str, dict[str, Any]]],
+    *,
+    playit_running: bool | None = None,
+    playit_address: str | None = None,
 ) -> None:
     """Print clean boxed colorized `mcserver status` report."""
     ch = _box_chars()
@@ -687,7 +694,13 @@ def print_status_box(
     ]
     if ts is not None:
         ts_str = f"{GREEN}Connected ({ts['ipv4']}){RESET}" if ts.get("connected") else f"{YELLOW}{ts.get('backend_state')}{RESET}"
-        pl_str = (cfg.get("providers") or {}).get("playit_address") or "Local agent"
+        saved_pl = str(playit_address if playit_address is not None else ((cfg.get("providers") or {}).get("playit_address") or "")).strip()
+        if playit_running is True:
+            pl_str = f"{GREEN}Running ({saved_pl}){RESET}" if saved_pl else f"{GREEN}Running{RESET}"
+        elif playit_running is False:
+            pl_str = f"{DIM}Stopped ({saved_pl}){RESET}" if saved_pl else f"{DIM}Stopped{RESET}"
+        else:
+            pl_str = saved_pl or "Local agent"
         port_rows.append(f"  {DIM}{'Tailscale:':<{lbl_w}}{RESET}{ts_str}")
         port_rows.extend(_kv_wrapped_rows("Playit.gg:", str(pl_str), inner_width=inner, label_col=lbl_w))
 

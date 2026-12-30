@@ -395,6 +395,74 @@ class RemainingCoverageTests(unittest.TestCase):
             self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
             self.assertIn("MCServer CLI", r_fb.stdout)
 
+    def test_playit_ui_status_and_systemd_tty_fallback(self):
+        import mc_cli
+        from utils import tui
+
+        cfg = {
+            "node_id": "shivam-fedora",
+            "node_name": "Shivam",
+            "os": "linux",
+            "server_dir": "/tmp/srv",
+            "cluster_id": "darkeeidea-smp",
+            "enabled": True,
+            "mc_port": 25565,
+            "voicechat_port": 24454,
+            "providers": {"playit_address": "lr-mystical.tun.ply.gg"},
+        }
+        # Startup summary when Playit fails must NOT claim "Check Playit tunnel output"
+        prov_fail = {
+            "results": {"playit": {"ok": False, "msg": "Needs sudo ('sudo systemctl start playit.service')"}},
+            "addresses": {},
+        }
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+            tui.print_startup_summary(cfg, "crossplay", ["playit"], prov_fail, 12345, 2.5, "192.168.0.7", {})
+            out = tui._ANSI_RE.sub("", buf.getvalue())
+        self.assertIn("Not running (start failed)", out)
+        self.assertNotIn("Check Playit tunnel output", out)
+
+        # print_status_box shows Stopped vs Running explicitly
+        own = {"owner_name": "Shivam", "owner_id": "shivam-fedora", "epoch": 28, "transfer_state": "idle", "last_backup_file": "b.tar.gz"}
+        rt = {"running": True, "tcp_port_open": True, "udp_voicechat_open": True}
+        ts = {"connected": True, "ipv4": "100.72.65.38"}
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_off:
+            tui.print_status_box(cfg, own, rt, ts, None, [], playit_running=False, playit_address="lr-mystical.tun.ply.gg")
+            out_off = tui._ANSI_RE.sub("", buf_off.getvalue())
+        self.assertIn("Stopped (lr-mystical.tun.ply.gg)", out_off)
+
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_on:
+            tui.print_status_box(cfg, own, rt, ts, None, [], playit_running=True, playit_address="lr-mystical.tun.ply.gg")
+            out_on = tui._ANSI_RE.sub("", buf_on.getvalue())
+        self.assertIn("Running (lr-mystical.tun.ply.gg)", out_on)
+
+        # TTY systemd stop helper invokes interactive sudo only when sudo -n cannot stop
+        calls = []
+        active = {"on": True}
+
+        def fake_subproc(cmd, **_kwargs):
+            calls.append(cmd)
+            r = mock.Mock()
+            if cmd == ["sudo", "-n", "systemctl", "stop", "playit.service"]:
+                r.returncode = 1
+            elif cmd == ["sudo", "systemctl", "stop", "playit.service"]:
+                active["on"] = False
+                r.returncode = 0
+            else:
+                r.returncode = 0
+            return r
+
+        with mock.patch.object(mc_cli, "has_systemd_playit", return_value=True), \
+             mock.patch.object(mc_cli, "_systemd_playit_active", side_effect=lambda: active["on"]), \
+             mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(mc_cli.subprocess, "run", side_effect=fake_subproc), \
+             mock.patch("sys.stdout", io.StringIO()):
+            cleaned = mc_cli._stop_systemd_playit_if_needed()
+        self.assertTrue(cleaned)
+        self.assertEqual(calls, [
+            ["sudo", "-n", "systemctl", "stop", "playit.service"],
+            ["sudo", "systemctl", "stop", "playit.service"],
+        ])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

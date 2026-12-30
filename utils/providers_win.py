@@ -230,7 +230,7 @@ class WindowsProviderManager:
                 if r.returncode != 0:
                     err = (r.stderr or r.stdout or "").strip()
                     if any(w in err.lower() for w in ("password", "authentication", "sudo")):
-                        return False, "Playit requires sudo auth. Run 'sudo systemctl start playit.service' or run interactively with sudo."
+                        return False, "Needs sudo ('sudo systemctl start playit.service')"
                     return False, f"playit.service start failed: {err or f'exit {r.returncode}'}"
                 for _ in range(20):
                     if _systemd_playit_active():

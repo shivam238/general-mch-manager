@@ -62,7 +62,13 @@ from utils.cluster_state import (
 )
 from utils.handover import perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, wait_for_minecraft_stopped
-from utils.providers_win import _systemd_playit_active, collect_tailscale_info, get_lan_ipv4, has_systemd_playit
+from utils.providers_win import (
+    _query_systemd_playit_address,
+    _systemd_playit_active,
+    collect_tailscale_info,
+    get_lan_ipv4,
+    has_systemd_playit,
+)
 from utils.tui import (
     BOLD,
     CYAN,
@@ -1014,7 +1020,9 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
     if lan and lan != "127.0.0.1":
         print(f"  Local LAN:         {lan}:{mc_port}")
     if "playit" in providers:
-        print(f"  Playit.gg:         {addrs.get('playit') or 'Check Playit tunnel output'}")
+        playit_ok = bool(((prov_res or {}).get("results") or {}).get("playit", {}).get("ok"))
+        pl_disp = (addrs.get("playit") or "Running (check Playit dashboard)") if playit_ok else "Not running (start failed)"
+        print(f"  Playit.gg:         {pl_disp}")
     if "tailscale" in providers:
         ts = collect_tailscale_info()
         if ts.get("ipv4"):
@@ -1078,11 +1086,17 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
             print(f"Unknown mode '{args[0]}'. Use local, crossplay, or public.", file=sys.stderr)
             return 2
 
-    if "playit" in providers and has_systemd_playit() and sys.stdin.isatty():
-        chk = subprocess.run(["sudo", "-n", "systemctl", "status", "playit.service"], capture_output=True, timeout=4, check=False)
-        if chk.returncode != 0:
+    if "playit" in providers and has_systemd_playit() and not _systemd_playit_active():
+        # Start playit.service directly on the user's TTY because detached mc_agent.py cannot inherit tty_tickets sudo auth
+        r_ns = subprocess.run(["sudo", "-n", "systemctl", "start", "playit.service"], capture_output=True, timeout=10, check=False)
+        if r_ns.returncode != 0 and sys.stdin.isatty():
             print("[INFO] playit.service requires sudo authentication to start...")
-            subprocess.run(["sudo", "-v"], check=False)
+            r_int = subprocess.run(["sudo", "systemctl", "start", "playit.service"], check=False)
+            if r_int.returncode == 0:
+                for _ in range(10):
+                    if _systemd_playit_active():
+                        break
+                    time.sleep(0.3)
 
     ok_ag, msg_ag = ensure_local_agent(cfg)
     if not ok_ag:
@@ -1165,13 +1179,21 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     return 0
 
 
-def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int:
-    if has_systemd_playit() and _systemd_playit_active() and sys.stdin.isatty():
-        chk = subprocess.run(["sudo", "-n", "systemctl", "status", "playit.service"], capture_output=True, timeout=4, check=False)
-        if chk.returncode != 0:
-            print("[INFO] Stopping playit.service requires sudo authentication...")
-            subprocess.run(["sudo", "-v"], check=False)
+def _stop_systemd_playit_if_needed() -> bool:
+    """Stop active Linux playit.service on the user's TTY when agent's non-interactive sudo couldn't.
 
+    Returns True when no orphaned playit.service remains active.
+    """
+    if not (has_systemd_playit() and _systemd_playit_active()):
+        return True
+    r_ns = subprocess.run(["sudo", "-n", "systemctl", "stop", "playit.service"], capture_output=True, timeout=10, check=False)
+    if r_ns.returncode != 0 and sys.stdin.isatty():
+        print("[INFO] Stopping playit.service requires sudo authentication...")
+        subprocess.run(["sudo", "systemctl", "stop", "playit.service"], check=False)
+    return not _systemd_playit_active()
+
+
+def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int:
     ok_ag, msg_ag = ensure_local_agent(cfg)
     if not ok_ag:
         print(f"[FAIL] {msg_ag}", file=sys.stderr)
@@ -1197,22 +1219,33 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
         if code != 200 or not resp.get("ok"):
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
             return 1
+        playit_clean = _stop_systemd_playit_if_needed()
         print()
         print(format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s", msg_width=0))
-        print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)", msg_width=0))
+        if playit_clean:
+            print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)", msg_width=0))
+        else:
+            print(format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
     else:
         if not was_running:
             code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=60.0)
             if code != 200 or not resp.get("ok"):
                 print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
                 return 1
+            playit_clean = _stop_systemd_playit_if_needed()
             if ui_is_live():
                 print()
                 print(format_status_row("skip", "Minecraft Server", "Already stopped", msg_width=0))
-                print(format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)", msg_width=0))
+                if playit_clean:
+                    print(format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)", msg_width=0))
+                else:
+                    print(format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
                 print()
             else:
-                print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
+                if playit_clean:
+                    print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
+                else:
+                    print("\n[WARN] Minecraft is already stopped, but playit.service is still running.")
             return 0
 
         print("\n========== SHUTDOWN ==========")
@@ -1221,7 +1254,11 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
         if code != 200 or not resp.get("ok"):
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
             return 1
-        print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+        playit_clean = _stop_systemd_playit_if_needed()
+        if playit_clean:
+            print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+        else:
+            print("[WARN] Minecraft stopped safely, but playit.service is still running (personal Tailscale preserved).")
 
     backup_name = ""
     if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and sys.stdin.isatty():
@@ -1401,6 +1438,20 @@ def cmd_win_console(cfg: dict[str, Any]) -> int:
 # Status (Unified Cluster + Local Status)
 # ---------------------------------------------------------------------------
 
+def _get_playit_live_status(cfg: dict[str, Any]) -> tuple[bool, str]:
+    saved = str((cfg.get("providers") or {}).get("playit_address") or "").strip()
+    if has_systemd_playit():
+        active = _systemd_playit_active()
+        addr = _query_systemd_playit_address(saved) if active else saved
+        return active, addr
+    if _agent_alive(cfg):
+        code, st = _local_get(cfg, "/v1/local/status", timeout=2.0)
+        if code == 200 and isinstance(st, dict):
+            ps = st.get("providers_status") or {}
+            return bool(ps.get("playit_running")), str(ps.get("playit_address") or saved).strip()
+    return False, saved
+
+
 def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
     own = load_ownership(cfg)
     rt = inspect_minecraft_runtime(
@@ -1436,9 +1487,10 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
 
     if ui_is_live():
         ts = collect_tailscale_info() if (platform.system() == "Windows" or cfg.get("portable_cli")) else None
+        pl_running, pl_addr = _get_playit_live_status(cfg) if ts is not None else (None, None)
         cstate = fetch_cloud_state(cfg) if (cfg.get("enabled") and cloud_configured(cfg)) else None
         peer_rows = query_peers_parallel(cfg, timeout=(1.5, 4.0)) if cfg.get("enabled") else []
-        print_status_box(cfg, own, rt, ts, cstate, peer_rows)
+        print_status_box(cfg, own, rt, ts, cstate, peer_rows, playit_running=pl_running, playit_address=pl_addr)
         return 0
 
     print("========== MCSERVER STATUS ==========")
@@ -1456,10 +1508,12 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
 
     if platform.system() == "Windows" or cfg.get("portable_cli"):
         ts = collect_tailscale_info()
+        pl_running, pl_addr = _get_playit_live_status(cfg)
+        pl_lbl = (f"Running ({pl_addr})" if pl_addr else "Running") if pl_running else (f"Stopped ({pl_addr})" if pl_addr else "Stopped")
         print()
         print(f"PROVIDERS ({platform.system()})")
         print(f"  Tailscale:           {'Connected (' + ts['ipv4'] + ')' if ts['connected'] else ts['backend_state']}")
-        print(f"  Playit.gg:           {(cfg.get('providers') or {}).get('playit_address') or 'Local agent'}")
+        print(f"  Playit.gg:           {pl_lbl}")
 
     if cfg.get("enabled"):
         if cloud_configured(cfg):
