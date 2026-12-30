@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import platform
@@ -10,9 +11,11 @@ from typing import Any
 
 from utils import backup_manager
 from utils.cluster_state import (
+    LOCAL_TOKEN_HEADER,
     append_history,
     cluster_mutex,
     get_cluster_state_dir,
+    get_or_create_local_token,
     is_console_allowed,
     load_cluster_config,
     load_ownership,
@@ -90,9 +93,55 @@ def get_active_operation(state_dir: str | Path) -> dict[str, Any]:
         }
 
 
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+
+
+class PayloadTooLargeError(ValueError):
+    pass
+
+
+class InvalidContentLengthError(ValueError):
+    pass
+
+
 def _is_loopback(client_address: Any) -> bool:
     ip = str(client_address[0] if client_address else "")
     return ip in ("127.0.0.1", "::1", "localhost")
+
+
+def _is_loopback_host_header(handler) -> bool:
+    raw_host = str(handler.headers.get("Host") or "").strip().lower()
+    if not raw_host:
+        return False
+    if raw_host.startswith("["):
+        end = raw_host.find("]")
+        host_only = raw_host[: end + 1] if end != -1 else raw_host
+    else:
+        host_only = raw_host.rsplit(":", 1)[0]
+    return host_only in ("127.0.0.1", "localhost", "[::1]", "::1")
+
+
+def verify_local_request(handler, expected_token: str | None = None) -> tuple[bool, int, str]:
+    """Authenticate local `/v1/local/*` requests against loopback, browser CSRF/Origin, DNS rebinding, and token."""
+    if not _is_loopback(handler.client_address):
+        return False, 403, "Loopback access only"
+    if handler.headers.get("Origin") is not None:
+        return False, 403, "Cross-origin browser requests are forbidden"
+    if not _is_loopback_host_header(handler):
+        return False, 403, "Host header must be loopback"
+    token = expected_token if expected_token is not None else get_or_create_local_token()
+    provided = str(handler.headers.get(LOCAL_TOKEN_HEADER, "") or "")
+    if not token or not hmac.compare_digest(provided, token):
+        return False, 401, "Missing or invalid local API token"
+    return True, 200, "OK"
+
+
+def _require_local_auth(handler, expected_token: str | None = None) -> bool:
+    ok, code, msg = verify_local_request(handler, expected_token=expected_token)
+    if not ok:
+        _send_json(handler, {"ok": False, "msg": msg}, code=code)
+        return False
+    return True
 
 
 def _send_json(handler, data: dict[str, Any], code: int = 200) -> None:
@@ -105,10 +154,16 @@ def _send_json(handler, data: dict[str, Any], code: int = 200) -> None:
     handler.wfile.write(body)
 
 
-def _read_raw_body(handler) -> bytes:
-    length = int(handler.headers.get("Content-Length", 0) or 0)
+def _read_raw_body(handler, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> bytes:
+    raw_len = handler.headers.get("Content-Length", "0")
+    try:
+        length = int(raw_len or 0)
+    except (TypeError, ValueError) as exc:
+        raise InvalidContentLengthError("Invalid Content-Length header") from exc
     if length <= 0:
         return b""
+    if length > max_bytes:
+        raise PayloadTooLargeError(f"Request body exceeds {max_bytes} byte limit")
     return handler.rfile.read(length)
 
 
@@ -304,7 +359,11 @@ class OfflineAutoSyncWatcher:
 def handle_cluster_get(handler, path: str, mc_server) -> bool:
     if path == "/v1/cluster/ping":
         payload: dict[str, Any] = {"ok": True, "service": "mc-host-agent", "os": platform.system().lower()}
-        if _is_loopback(handler.client_address):
+        if (
+            _is_loopback(handler.client_address)
+            and handler.headers.get("Origin") is None
+            and _is_loopback_host_header(handler)
+        ):
             cfg = load_cluster_config()
             payload["cluster_id"] = cfg.get("cluster_id")
             payload["state_dir"] = str(get_cluster_state_dir().resolve())
@@ -336,8 +395,7 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
         return True
 
     if path.startswith("/v1/local/"):
-        if not _is_loopback(handler.client_address):
-            _send_json(handler, {"ok": False, "msg": "Loopback access only"}, code=403)
+        if not _require_local_auth(handler):
             return True
         cfg = load_cluster_config()
         if path == "/v1/local/status":
@@ -383,7 +441,14 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
 
 def handle_cluster_post(handler, path: str, mc_server) -> bool:
     if path.startswith("/v1/cluster/"):
-        body_bytes = _read_raw_body(handler)
+        try:
+            body_bytes = _read_raw_body(handler)
+        except PayloadTooLargeError as exc:
+            _send_json(handler, {"ok": False, "msg": str(exc)}, code=413)
+            return True
+        except InvalidContentLengthError as exc:
+            _send_json(handler, {"ok": False, "msg": str(exc)}, code=400)
+            return True
         ok, cfg = _verify_cluster_auth(handler, "POST", path, body_bytes)
         if not ok:
             return True
@@ -489,10 +554,16 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         return False
 
     if path.startswith("/v1/local/"):
-        if not _is_loopback(handler.client_address):
-            _send_json(handler, {"ok": False, "msg": "Loopback access only"}, code=403)
+        if not _require_local_auth(handler):
             return True
-        body_bytes = _read_raw_body(handler)
+        try:
+            body_bytes = _read_raw_body(handler)
+        except PayloadTooLargeError as exc:
+            _send_json(handler, {"ok": False, "msg": str(exc)}, code=413)
+            return True
+        except InvalidContentLengthError as exc:
+            _send_json(handler, {"ok": False, "msg": str(exc)}, code=400)
+            return True
         try:
             body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
         except Exception:

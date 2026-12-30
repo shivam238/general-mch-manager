@@ -821,6 +821,9 @@ class RemainingCoverageTests(unittest.TestCase):
                 stderr=subprocess.DEVNULL,
             )
             try:
+                from utils.cluster_state import LOCAL_TOKEN_HEADER, get_or_create_local_token
+                with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                    local_hdrs = {LOCAL_TOKEN_HEADER: get_or_create_local_token()}
                 base_url = f"http://127.0.0.1:{ag_port}"
                 for _ in range(40):
                     try:
@@ -829,17 +832,17 @@ class RemainingCoverageTests(unittest.TestCase):
                     except Exception:
                         time.sleep(0.1)
 
-                r_unch = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, timeout=10)
+                r_unch = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, headers=local_hdrs, timeout=10)
                 self.assertEqual(r_unch.status_code, 200)
                 self.assertEqual(r_unch.json()["kind"], "unchanged")
 
                 (srv / "world" / "agent_edit.txt").write_text("from agent test\n", encoding="utf-8")
-                r_diff = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, timeout=10)
+                r_diff = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, headers=local_hdrs, timeout=10)
                 self.assertEqual(r_diff.status_code, 200)
                 self.assertEqual(r_diff.json()["kind"], "diff")
                 self.assertTrue(r_diff.json()["name"].startswith("diff-backup-"))
 
-                r_all = requests.post(f"{base_url}/v1/local/backup", json={"mode": "all"}, timeout=10)
+                r_all = requests.post(f"{base_url}/v1/local/backup", json={"mode": "all"}, headers=local_hdrs, timeout=10)
                 self.assertEqual(r_all.status_code, 200)
                 self.assertEqual(r_all.json()["kind"], "full")
                 self.assertTrue(r_all.json()["name"].startswith("minecraft-server-"))
@@ -849,13 +852,13 @@ class RemainingCoverageTests(unittest.TestCase):
                 srv_sock.bind(("127.0.0.1", mc_port))
                 srv_sock.listen(1)
                 try:
-                    r_busy = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, timeout=5)
+                    r_busy = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, headers=local_hdrs, timeout=5)
                     self.assertEqual(r_busy.status_code, 409)
                 finally:
                     srv_sock.close()
             finally:
                 try:
-                    requests.post(f"http://127.0.0.1:{ag_port}/v1/local/agent-shutdown", json={}, timeout=2)
+                    requests.post(f"http://127.0.0.1:{ag_port}/v1/local/agent-shutdown", json={}, headers=local_hdrs, timeout=2)
                 except Exception:
                     pass
                 proc.wait(timeout=5)
@@ -1386,6 +1389,164 @@ class RemainingCoverageTests(unittest.TestCase):
             out = tui._ANSI_RE.sub("", buf.getvalue())
         self.assertIn("Connected (100.72.65.38, offline)", out)
         self.assertIn("UNREACHABLE (No internet / DNS lookup failed)", out)
+
+    def test_local_api_blocks_origin_dns_rebinding_missing_token_and_oversized_body(self):
+        import http.client
+        import json
+        import socket
+        import subprocess
+        import tempfile
+        import requests
+        from utils.cluster_state import (
+            LOCAL_TOKEN_HEADER,
+            get_or_create_local_token,
+            local_api_token_path,
+            save_cluster_config,
+            save_ownership,
+            sign_cluster_headers,
+            verify_cluster_headers,
+        )
+
+        # 1. Nonce replay rejection on identical signed payload, without polluting on tampered calls
+        sec = "b" * 64
+        payload = b'{"x":1}'
+        hdrs = sign_cluster_headers(sec, "POST", "/v1/cluster/handover/prepare", payload, sender_id="node-r")
+        ok1, _ = verify_cluster_headers(sec, "POST", "/v1/cluster/handover/prepare", hdrs, payload)
+        self.assertTrue(ok1)
+        ok_rep, msg_rep = verify_cluster_headers(sec, "POST", "/v1/cluster/handover/prepare", hdrs, payload)
+        self.assertFalse(ok_rep)
+        self.assertIn("replay", msg_rep.lower())
+
+        # 2. Live mc_agent security checks: Origin, Host DNS-rebinding, X-MC-Local-Token, and 413 body cap
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = root / "state"
+            srv = root / "srv"
+            bkp = root / "bkp"
+            srv.mkdir()
+            bkp.mkdir()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                ag_port = s.getsockname()[1]
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "sec-test",
+                    "cluster_secret": sec,
+                    "node_id": "sec-node",
+                    "node_name": "SecNode",
+                    "allow_console": True,
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                    "server_jar": "server.jar",
+                    "mc_port": 25599,
+                    "agent_port": ag_port,
+                })
+                save_ownership({"cluster_id": "sec-test", "epoch": 1, "owner_id": "sec-node", "mc_state": "stopped", "transfer_state": "idle"})
+                tok = get_or_create_local_token()
+                if os.name != "nt":
+                    self.assertEqual(local_api_token_path().stat().st_mode & 0o777, 0o600)
+
+            ag_env = os.environ.copy()
+            ag_env["MC_CLUSTER_STATE_DIR"] = str(st)
+            ag_env["MC_AGENT_BIND"] = "127.0.0.1"
+            ag_env["MC_AGENT_PORT"] = str(ag_port)
+            ag_env["PYTHONPATH"] = str(REPO_ROOT)
+            proc = subprocess.Popen(
+                [sys.executable, str(REPO_ROOT / "mc_agent.py")],
+                cwd=str(REPO_ROOT),
+                env=ag_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                base = f"http://127.0.0.1:{ag_port}"
+                for _ in range(40):
+                    try:
+                        r_p = requests.get(f"{base}/v1/cluster/ping", timeout=0.5)
+                        if r_p.status_code == 200:
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+
+                # Ping hides local state_dir/cluster_id when Origin or non-loopback Host is sent
+                p_orig = requests.get(f"{base}/v1/cluster/ping", headers={"Origin": "https://evil.example"}, timeout=2).json()
+                self.assertTrue(p_orig["ok"])
+                self.assertNotIn("state_dir", p_orig)
+                self.assertNotIn("cluster_id", p_orig)
+
+                # Missing / wrong X-MC-Local-Token -> 401 across GET and POST /v1/local/* (including agent-shutdown)
+                for m, ep in (
+                    ("GET", "/v1/local/status"),
+                    ("POST", "/v1/local/console/send"),
+                    ("POST", "/v1/local/stop"),
+                    ("POST", "/v1/local/agent-shutdown"),
+                ):
+                    r_no = requests.request(m, f"{base}{ep}", json=({} if m == "POST" else None), timeout=2)
+                    self.assertEqual(r_no.status_code, 401, f"{m} {ep} missing token got {r_no.status_code}")
+                    r_bad = requests.request(m, f"{base}{ep}", headers={LOCAL_TOKEN_HEADER: "wrong"}, json=({} if m == "POST" else None), timeout=2)
+                    self.assertEqual(r_bad.status_code, 401, f"{m} {ep} bad token got {r_bad.status_code}")
+
+                # Browser Origin header -> 403 even if token were guessed/present
+                for m, ep in (
+                    ("GET", "/v1/local/status"),
+                    ("POST", "/v1/local/console/send"),
+                    ("POST", "/v1/local/stop"),
+                    ("POST", "/v1/local/agent-shutdown"),
+                ):
+                    r_cs = requests.request(
+                        m,
+                        f"{base}{ep}",
+                        headers={"Origin": "https://evil.example", LOCAL_TOKEN_HEADER: tok},
+                        json=({"cmd": "op attacker"} if ep.endswith("send") else ({} if m == "POST" else None)),
+                        timeout=2,
+                    )
+                    self.assertEqual(r_cs.status_code, 403, f"{m} {ep} Origin got {r_cs.status_code}")
+
+                # DNS rebinding Host header -> 403 even with valid token
+                conn = http.client.HTTPConnection("127.0.0.1", ag_port, timeout=2)
+                conn.putrequest("POST", "/v1/local/console/send", skip_host=True)
+                conn.putheader("Host", f"evil.example:{ag_port}")
+                conn.putheader(LOCAL_TOKEN_HEADER, tok)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", "2")
+                conn.endheaders(b"{}")
+                reb_resp = conn.getresponse()
+                reb_resp.read()
+                conn.close()
+                self.assertEqual(reb_resp.status, 403)
+
+                # Oversized Content-Length (> 2 MiB) -> 413 on both /v1/cluster/* and /v1/local/* without sending huge body
+                for ep, hdr in (
+                    ("/v1/cluster/handover/prepare", {}),
+                    ("/v1/local/operation", {LOCAL_TOKEN_HEADER: tok}),
+                ):
+                    c2 = http.client.HTTPConnection("127.0.0.1", ag_port, timeout=2)
+                    c2.putrequest("POST", ep)
+                    c2.putheader("Content-Type", "application/json")
+                    c2.putheader("Content-Length", str(5 * 1024 * 1024))
+                    for hk, hv in hdr.items():
+                        c2.putheader(hk, hv)
+                    c2.endheaders()
+                    resp_413 = c2.getresponse()
+                    body_413 = json.loads(resp_413.read().decode("utf-8"))
+                    c2.close()
+                    self.assertEqual(resp_413.status, 413)
+                    self.assertIn("limit", body_413.get("msg", "").lower())
+
+                # Valid token + no Origin + loopback Host -> 200
+                r_ok = requests.get(f"{base}/v1/local/status", headers={LOCAL_TOKEN_HEADER: tok}, timeout=2)
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertTrue(r_ok.json()["ok"])
+
+                r_sd = requests.post(f"{base}/v1/local/agent-shutdown", json={}, headers={LOCAL_TOKEN_HEADER: tok}, timeout=2)
+                self.assertEqual(r_sd.status_code, 200)
+                proc.wait(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3)
 
 
 if __name__ == "__main__":

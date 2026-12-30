@@ -33,9 +33,11 @@ from utils.cluster_api import (
     peer_has_unsynced_local_changes,
 )
 from utils.cluster_state import (
+    LOCAL_TOKEN_HEADER,
     _slugify_profile,
     generate_cluster_secret,
     get_active_profile_name,
+    get_or_create_local_token,
     list_server_profiles,
     load_cluster_config,
     load_ownership,
@@ -433,7 +435,13 @@ class ExhaustiveConfusionTests(unittest.TestCase):
                 self.assertEqual(data["ownership"]["epoch"], 7)
 
                 # Graceful shutdown via new loopback /v1/local/agent-shutdown endpoint
-                sresp = requests.post(f"http://127.0.0.1:{p1}/v1/local/agent-shutdown", json={}, timeout=3.0)
+                tok1 = get_or_create_local_token(st / "profiles" / "legacy-one")
+                sresp = requests.post(
+                    f"http://127.0.0.1:{p1}/v1/local/agent-shutdown",
+                    json={},
+                    headers={LOCAL_TOKEN_HEADER: tok1},
+                    timeout=3.0,
+                )
                 self.assertEqual(sresp.status_code, 200)
                 proc.wait(timeout=5.0)
             finally:

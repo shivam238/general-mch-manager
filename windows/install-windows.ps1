@@ -532,13 +532,13 @@ if (-not $SkipFirewall) {
     if ($isAdmin) {
         Write-Step "Configuring Windows Firewall rules (TCP 25565, UDP 24454, TCP $AgentPort)..."
         $rules = @(
-            @{ Name = "MC-Host-Manager-Java-TCP"; Protocol = "TCP"; Port = 25565 },
-            @{ Name = "MC-Host-Manager-VoiceChat-UDP"; Protocol = "UDP"; Port = 24454 },
-            @{ Name = "MC-Host-Manager-Agent-TCP"; Protocol = "TCP"; Port = $AgentPort }
+            @{ Name = "MC-Host-Manager-Java-TCP"; Protocol = "TCP"; Port = 25565; RemoteAddress = "Any" },
+            @{ Name = "MC-Host-Manager-VoiceChat-UDP"; Protocol = "UDP"; Port = 24454; RemoteAddress = "Any" },
+            @{ Name = "MC-Host-Manager-Agent-TCP"; Protocol = "TCP"; Port = $AgentPort; RemoteAddress = "100.64.0.0/10" }
         )
         foreach ($r in $rules) {
             Remove-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue
-            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Protocol -LocalPort $r.Port -Profile Private,Public | Out-Null
+            New-NetFirewallRule -DisplayName $r.Name -Direction Inbound -Action Allow -Protocol $r.Protocol -LocalPort $r.Port -RemoteAddress $r.RemoteAddress -Profile Private,Public | Out-Null
         }
         Write-Ok "Firewall rules configured."
     } else {
@@ -546,7 +546,7 @@ if (-not $SkipFirewall) {
         Write-Host "  Run these in an elevated PowerShell window to allow Minecraft + VoiceChat + Peer Sync:" -ForegroundColor Gray
         Write-Host "    New-NetFirewallRule -DisplayName 'MC-Host-Manager-Java-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 25565" -ForegroundColor Gray
         Write-Host "    New-NetFirewallRule -DisplayName 'MC-Host-Manager-VoiceChat-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 24454" -ForegroundColor Gray
-        Write-Host "    New-NetFirewallRule -DisplayName 'MC-Host-Manager-Agent-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $AgentPort" -ForegroundColor Gray
+        Write-Host "    New-NetFirewallRule -DisplayName 'MC-Host-Manager-Agent-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $AgentPort -RemoteAddress 100.64.0.0/10" -ForegroundColor Gray
     }
 }
 

@@ -36,6 +36,7 @@ from utils.cloud_sync import (
     reserve_cloud_start,
 )
 from utils.cluster_state import (
+    LOCAL_TOKEN_HEADER,
     _slugify_profile,
     allocate_next_agent_port,
     append_history,
@@ -45,6 +46,7 @@ from utils.cluster_state import (
     generate_cluster_secret,
     get_active_profile_name,
     get_cluster_state_dir,
+    get_or_create_local_token,
     is_console_allowed,
     list_server_profiles,
     load_cluster_config,
@@ -190,17 +192,27 @@ def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
     return False, f"Failed to start local agent (check {log_path})"
 
 
-def _local_get(cfg: dict[str, Any], path: str, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+def _local_headers(token: str | None = None) -> dict[str, str]:
+    return {LOCAL_TOKEN_HEADER: token or get_or_create_local_token()}
+
+
+def _local_get(cfg: dict[str, Any], path: str, timeout: float = 5.0, token: str | None = None) -> tuple[int, dict[str, Any]]:
     if requests is None:
         raise RuntimeError("Python 'requests' library is required")
-    r = requests.get(f"{_agent_base_url(cfg)}{path}", timeout=timeout)
+    r = requests.get(f"{_agent_base_url(cfg)}{path}", headers=_local_headers(token), timeout=timeout)
     return r.status_code, r.json()
 
 
-def _local_post(cfg: dict[str, Any], path: str, body: dict[str, Any] | None = None, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
+def _local_post(
+    cfg: dict[str, Any],
+    path: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+    token: str | None = None,
+) -> tuple[int, dict[str, Any]]:
     if requests is None:
         raise RuntimeError("Python 'requests' library is required")
-    r = requests.post(f"{_agent_base_url(cfg)}{path}", json=(body or {}), timeout=timeout)
+    r = requests.post(f"{_agent_base_url(cfg)}{path}", json=(body or {}), headers=_local_headers(token), timeout=timeout)
     return r.status_code, r.json()
 
 
@@ -2005,12 +2017,18 @@ def cmd_server_remove(rest: list[str]) -> int:
         return 2
     target = rest[0].strip()
     hit = find_profile(target)
+    hit_token: str | None = None
+    if hit and hit.get("state_dir"):
+        try:
+            hit_token = get_or_create_local_token(Path(hit["state_dir"]))
+        except Exception:
+            hit_token = None
     ok, msg = remove_server_profile(target, running_check_fn=_profile_running)
     if ok and hit:
         hcfg = hit.get("config") or {}
         if hcfg and _agent_alive_dir(hcfg, Path(hit["state_dir"])):
             try:
-                _local_post(hcfg, "/v1/local/agent-shutdown", {}, timeout=2.0)
+                _local_post(hcfg, "/v1/local/agent-shutdown", {}, timeout=2.0, token=hit_token)
             except Exception:
                 pass
     print(f"[{' OK ' if ok else 'FAIL'}] {msg}", file=(sys.stdout if ok else sys.stderr))

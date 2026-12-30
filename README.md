@@ -63,9 +63,11 @@ flowchart LR
   - Atomic rollback restore via `mcserver restore` (supports Full, Differential, and Pre-Sync Delta backups)
   - Safe manifest-aware Azure cleanup via `mcserver cloud-cleanup --keep N --dry-run`
 - **Security & Moderation:**
-  - All P2P & Cloud HTTP requests use HMAC-SHA256 signatures + timestamp/nonce replay protection (`±120s`).
+  - All P2P & Cloud HTTP requests use HMAC-SHA256 signatures + real timestamp/nonce replay protection (`±120s`, deduplicated per nonce until window expiry).
+  - Local agent control routes (`/v1/local/*`) require a user-only local token (`X-MC-Local-Token`), reject browser `Origin` headers, and validate loopback `Host` headers to prevent browser CSRF and DNS rebinding attacks.
   - Invited Windows friends have `mcserver console` disabled by default (`allow_console: false`) unless explicitly enabled (`--allow-friends-console`).
   - `mcserver kick <node_id>` revokes peer access and rotates `cluster_secret` across remaining online peers; `mcserver leave` cleanly disconnects a host without deleting local worlds.
+  - **Only invite people you fully trust:** Synced `mods/` and `plugins/` contain executable JVM code run automatically on every host that starts the server.
 
 ---
 

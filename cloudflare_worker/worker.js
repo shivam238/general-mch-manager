@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
 const HMAC_WINDOW_SECONDS = 180;
+const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 
 async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -71,6 +72,12 @@ export class ClusterLockDO extends DurableObject {
         CREATE TABLE IF NOT EXISTS cluster_state (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           payload TEXT NOT NULL
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS seen_nonces (
+          nonce TEXT PRIMARY KEY,
+          exp INTEGER NOT NULL
         )
       `);
     });
@@ -164,6 +171,19 @@ export class ClusterLockDO extends DurableObject {
     // Expected inside DO: /<clusterId>/<action>
     const clusterId = parts[0] || "my-smp";
     const action = parts[1] || "state";
+
+    const nonce = (request.headers.get("X-MC-Cluster-Nonce") || "").trim();
+    if (nonce) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      this.ctx.storage.sql.exec("DELETE FROM seen_nonces WHERE exp < ?", nowSec);
+      const dup = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", nonce).toArray();
+      if (dup.length > 0) {
+        return jsonResp({ ok: false, msg: "Replay detected: duplicate nonce" }, 401);
+      }
+      const ts = Number(request.headers.get("X-MC-Cluster-TS") || "0");
+      const exp = (Number.isFinite(ts) && ts > 0 ? ts : nowSec) + HMAC_WINDOW_SECONDS + 5;
+      this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", nonce, exp);
+    }
 
     if (request.method === "GET" && action === "state") {
       const s = this._loadState(clusterId);
@@ -404,7 +424,15 @@ export default {
       return jsonResp({ ok: false, msg: "Not found" }, 404);
     }
 
+    const rawLen = Number(request.headers.get("Content-Length") || "0");
+    if (Number.isFinite(rawLen) && rawLen > MAX_REQUEST_BODY_BYTES) {
+      return jsonResp({ ok: false, msg: "Payload too large" }, 413);
+    }
+
     const bodyBytes = request.method === "GET" ? new ArrayBuffer(0) : await request.arrayBuffer();
+    if (bodyBytes.byteLength > MAX_REQUEST_BODY_BYTES) {
+      return jsonResp({ ok: false, msg: "Payload too large" }, 413);
+    }
     const auth = await verifyHmac(env.CLUSTER_SECRET, request.method, url.pathname, request.headers, bodyBytes);
     if (!auth.ok) {
       return jsonResp({ ok: false, msg: auth.msg }, 401);
@@ -415,7 +443,11 @@ export default {
     const stub = env.CLUSTER_DO.getByName(clusterId);
     const forwardReq = new Request(`https://do.internal/${clusterId}/${action}`, {
       method: request.method,
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-MC-Cluster-Nonce": request.headers.get("X-MC-Cluster-Nonce") || "",
+        "X-MC-Cluster-TS": request.headers.get("X-MC-Cluster-TS") || "",
+      },
       body: request.method === "GET" ? undefined : bodyBytes,
     });
     return stub.fetch(forwardReq);

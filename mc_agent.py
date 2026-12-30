@@ -9,8 +9,24 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 
-from utils.cluster_api import OfflineAutoSyncWatcher, _is_loopback, _send_json, handle_cluster_get, handle_cluster_post, win_providers
-from utils.cluster_state import _slugify_profile, DEFAULT_CLUSTER_ID, get_cluster_state_dir, load_cluster_config
+from utils.cluster_api import (
+    InvalidContentLengthError,
+    OfflineAutoSyncWatcher,
+    PayloadTooLargeError,
+    _read_raw_body,
+    _require_local_auth,
+    _send_json,
+    handle_cluster_get,
+    handle_cluster_post,
+    win_providers,
+)
+from utils.cluster_state import (
+    _slugify_profile,
+    DEFAULT_CLUSTER_ID,
+    get_cluster_state_dir,
+    get_or_create_local_token,
+    load_cluster_config,
+)
 from utils.server_controller import ServerController
 
 mc_agent_server = ServerController()
@@ -33,8 +49,15 @@ class AgentHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path.split("?", 1)[0] == "/v1/local/agent-shutdown":
-            if not _is_loopback(self.client_address):
-                _send_json(self, {"ok": False, "msg": "Loopback access only"}, code=403)
+            if not _require_local_auth(self):
+                return
+            try:
+                _read_raw_body(self)
+            except PayloadTooLargeError as exc:
+                _send_json(self, {"ok": False, "msg": str(exc)}, code=413)
+                return
+            except InvalidContentLengthError as exc:
+                _send_json(self, {"ok": False, "msg": str(exc)}, code=400)
                 return
             if mc_agent_server.is_running():
                 _send_json(self, {"ok": False, "msg": "Minecraft is still running"}, code=409)
@@ -52,6 +75,7 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     pinned_dir = str(get_cluster_state_dir().resolve())
     os.environ["MC_CLUSTER_STATE_DIR"] = pinned_dir
     os.environ.pop("MC_SERVER_PROFILE", None)
+    get_or_create_local_token()
     cfg = load_cluster_config()
     if Path(pinned_dir).parent.name != "profiles":
         os.environ["MC_AGENT_PINNED_PROFILE"] = _slugify_profile(

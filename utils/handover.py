@@ -19,11 +19,13 @@ except ImportError:
 
 from utils import backup_manager
 from utils.cluster_state import (
+    LOCAL_TOKEN_HEADER,
     append_history,
     cas_update_coordinator_state,
     cluster_mutex,
     evaluate_local_start_safety,
     fetch_coordinator_state,
+    get_or_create_local_token,
     load_cluster_config,
     load_ownership,
     peer_endpoints,
@@ -120,7 +122,12 @@ def _stop_local_minecraft_for_handover(
             agent_port = int(cfg.get("agent_port") or 7842)
             if requests is not None:
                 try:
-                    requests.post(f"http://127.0.0.1:{agent_port}/v1/local/stop", json={"skip_backup": True}, timeout=190)
+                    requests.post(
+                        f"http://127.0.0.1:{agent_port}/v1/local/stop",
+                        json={"skip_backup": True},
+                        headers={LOCAL_TOKEN_HEADER: get_or_create_local_token()},
+                        timeout=190,
+                    )
                 except Exception:
                     pass
 

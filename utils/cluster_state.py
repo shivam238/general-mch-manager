@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import socket
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -35,6 +36,13 @@ DEFAULT_SERVER_JAR = "server.jar"
 DEFAULT_TMUX_SESSION = ""
 DEFAULT_AGENT_PORT = 7842
 HMAC_WINDOW_SECONDS = 120
+LOCAL_TOKEN_HEADER = "X-MC-Local-Token"
+LOCAL_TOKEN_FILENAME = ".mc-local-token"
+MAX_CACHED_NONCES = 4096
+
+_LOCAL_TOKEN_LOCK = threading.Lock()
+_NONCE_LOCK = threading.Lock()
+_USED_NONCES: dict[tuple[str, str], float] = {}
 
 
 def _slugify_profile(name: str, fallback: str = "default") -> str:
@@ -128,7 +136,7 @@ def migrate_legacy_root_profile() -> str | None:
     prof_dir = profiles_root_dir() / slug
     prof_dir.mkdir(parents=True, exist_ok=True)
 
-    for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock"):
+    for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock", LOCAL_TOKEN_FILENAME):
         src = base / fname
         dst = prof_dir / fname
         if src.is_file():
@@ -256,7 +264,7 @@ def remove_server_profile(name: str, *, running_check_fn=None) -> tuple[bool, st
 
     prof_dir = Path(hit["state_dir"])
     if prof_dir == get_base_state_dir():
-        for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock"):
+        for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock", LOCAL_TOKEN_FILENAME):
             (prof_dir / fname).unlink(missing_ok=True)
     else:
         shutil.rmtree(prof_dir, ignore_errors=True)
@@ -580,7 +588,86 @@ def verify_cluster_headers(
     expected = hmac.new(cluster_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig.lower(), expected.lower()):
         return False, "Invalid cluster HMAC signature"
+
+    # Reject replayed nonces within the active clock skew window
+    secret_scope = hashlib.sha256(cluster_secret.encode("utf-8")).hexdigest()[:16]
+    nonce_key = (secret_scope, nonce)
+    now_f = float(now)
+    with _NONCE_LOCK:
+        expired = [k for k, exp in _USED_NONCES.items() if exp <= now_f]
+        for k in expired:
+            _USED_NONCES.pop(k, None)
+        if nonce_key in _USED_NONCES:
+            return False, "Replay detected: duplicate cluster nonce"
+        if len(_USED_NONCES) >= MAX_CACHED_NONCES:
+            overflow = len(_USED_NONCES) - MAX_CACHED_NONCES + 1
+            for k in list(_USED_NONCES.keys())[:overflow]:
+                _USED_NONCES.pop(k, None)
+        _USED_NONCES[nonce_key] = now_f + HMAC_WINDOW_SECONDS + 5
     return True, "OK"
+
+
+def local_api_token_path(state_dir: Path | None = None) -> Path:
+    base = Path(state_dir) if state_dir is not None else get_cluster_state_dir()
+    return base / LOCAL_TOKEN_FILENAME
+
+
+def get_or_create_local_token(state_dir: Path | None = None) -> str:
+    """Return a user-readable-only random secret token authenticating loopback `/v1/local/*` calls."""
+    with _LOCAL_TOKEN_LOCK:
+        tok_path = local_api_token_path(state_dir)
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        if tok_path.is_file():
+            try:
+                existing = tok_path.read_text(encoding="utf-8", errors="replace").strip()
+                if len(existing) >= 32:
+                    if os.name != "nt":
+                        try:
+                            if (tok_path.stat().st_mode & 0o777) != 0o600:
+                                os.chmod(tok_path, 0o600)
+                        except OSError:
+                            pass
+                    return existing
+            except OSError:
+                pass
+
+        token = secrets.token_hex(32)
+        if os.name != "nt":
+            fd: int | None = None
+            try:
+                fd = os.open(str(tok_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = None
+                    fh.write(token + "\n")
+                return token
+            except FileExistsError:
+                if fd is not None:
+                    os.close(fd)
+                try:
+                    existing = tok_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if len(existing) >= 32:
+                        return existing
+                except OSError:
+                    pass
+        else:
+            try:
+                with open(tok_path, "x", encoding="utf-8") as fh:
+                    fh.write(token + "\n")
+                return token
+            except FileExistsError:
+                try:
+                    existing = tok_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if len(existing) >= 32:
+                        return existing
+                except OSError:
+                    pass
+
+        tmp = tok_path.with_suffix(".tmp")
+        tmp.write_text(token + "\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, tok_path)
+        return token
 
 
 def fetch_coordinator_state(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any] | None, str | None]:
