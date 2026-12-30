@@ -114,8 +114,8 @@ flowchart LR
 ### C. Backups, Restores & Cloud Sync
 | Command | Description |
 |---|---|
-| `mcserver backup` | Manually create a full verified `.tar.gz` + `.sha256` snapshot (server must be stopped; keeps latest `backup_retention`, default `10`). |
-| `mcserver restore [archive\|index]` | List and restore any verified **`[Full]`** (`minecraft-server-*.tar.gz`) or **`[Delta Pre-Sync]`** (`pre-sync-delta-*.tar.gz`) backup safely via atomic staging + rollback protection. |
+| `mcserver backup [all]` | Creates a verified changes-only **Differential** backup (`diff-backup-*.tar.gz`) since the last Full backup (auto-creates a Full baseline if none exists; skips cleanly if nothing changed). Pass `all` (`mcserver backup all`) to create a complete Full snapshot (`minecraft-server-*.tar.gz`). |
+| `mcserver restore [archive\|index]` | List and restore any verified **`[Full]`** (`minecraft-server-*.tar.gz`), **`[Diff]`** (`diff-backup-*.tar.gz` + base), or **`[Delta Pre-Sync]`** (`pre-sync-delta-*.tar.gz`) backup safely via atomic staging + rollback protection. |
 | `mcserver handover` | Explicitly transfer ownership and sync latest state from the current host to this PC (`mcserver on` does this automatically too). |
 | `mcserver sync-push [--force-seed]` | Push stopped local server manifest/delta to Cloud and mark `synced`. Use `--force-seed` only when intentionally seeding/overwriting another host's older Cloud state. |
 | `mcserver cloud-cleanup [--keep 5] [--dry-run]` | Prune old Azure Blob snapshots and unreferenced objects beyond the latest `N` manifests (`--dry-run` previews freed space without deleting). |
@@ -152,9 +152,10 @@ Every sync hashes the entire persistent `server_dir` — **not just `world/`**:
 - **Background Auto-Sync (`OfflineAutoSyncWatcher` in `mc_agent.py`):** Every `30s` (configurable via `MC_AUTO_SYNC_INTERVAL`), when this PC holds ownership and Minecraft is stopped, runs a single-syscall `os.scandir` check (~`150ms` for ~21k files, ~`0.5%` CPU / ~`44 MB` RAM). If you add/remove mods or edit configs offline, waits one settle cycle and pushes the delta to Cloud automatically.
 - **Online Peer Dirty Check on `mcserver on`:** If the previous Cloud owner's PC is online and has unpushed local changes (`local_offline_changes=true`), `mcserver on` syncs via live P2P handover instead of pulling stale Cloud data.
 
-### Delta Pre-Sync Backups vs Full Backups
+### Delta Pre-Sync, Differential, and Full Backups
 - **Delta Pre-Sync (`pre-sync-delta-YYYY-MM-DD_HH-MM-SS.tar.gz`):** Created before `mcserver on` applies incoming sync changes. Archives **only files overwritten or deleted** + records newly-added files in `.mc-delta-manifest.json` inside the archive. Takes ~`1–3s` (typically KB–few MB instead of GBs). Restoring it via `mcserver restore` reverts only those synced changes while leaving untouched mods/files alone.
-- **Full Verified Backup (`minecraft-server-YYYY-MM-DD_HH-MM-SS.tar.gz`):** Created by `mcserver backup` or `mcserver off` backup prompt. Packs the complete server folder (excluding `logs`, `cache`, `libraries`, `versions`, etc.) with `.sha256` verification. Both backup types independently retain up to `backup_retention` (`10`) verified archives.
+- **Differential Backup (`diff-backup-YYYY-MM-DD_HH-MM-SS.tar.gz`):** Default output of `mcserver backup` and the `mcserver off` backup prompt. Compares the server tree against the newest verified Full backup (`minecraft-server-*.tar.gz`) and archives **only changed/new files + deleted-file metadata** in `.mc-diff-manifest.json`. If no verified Full backup exists yet, creates a Full baseline automatically; if nothing changed since the last Full backup, skips creating a duplicate archive. Pruning (`backup_retention`, default `10`) automatically protects any Base Full archive still referenced by surviving Differential backups, and `mcserver restore` verifies & combines Base Full + Diff atomically.
+- **Full Verified Backup (`minecraft-server-YYYY-MM-DD_HH-MM-SS.tar.gz`):** Created by `mcserver backup all` (or automatically on the first `mcserver backup`). Packs the complete server folder (excluding `logs`, `cache`, `libraries`, `versions`, etc.) with `.sha256` verification and an embedded file index.
 
 ---
 

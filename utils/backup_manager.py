@@ -9,17 +9,22 @@ import tarfile
 import tempfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional
 
 
 TAR_BACKUP_PREFIX = "minecraft-server-"
+DIFF_BACKUP_PREFIX = "diff-backup-"
 DELTA_BACKUP_PREFIX = "pre-sync-delta-"
+BACKUP_MANIFEST_NAME = ".mc-backup-manifest.json"
+DIFF_MANIFEST_NAME = ".mc-diff-manifest.json"
 DELTA_MANIFEST_NAME = ".mc-delta-manifest.json"
 TAR_BACKUP_SUFFIX = ".tar.gz"
 TAR_EXCLUDE_TOP = {"cache", "logs", "libraries", "versions", ".paper", ".fabric", "crash-reports", "backups"}
-TAR_EXCLUDE_PREFIXES = (".mc-sync-staging", ".mc-sync-rollback", ".mc-backup-", ".mc-host-shared")
+TAR_EXCLUDE_PREFIXES = (".mc-sync-staging", ".mc-sync-rollback", ".mc-backup-", ".mcserver-backup-", ".mcserver-restore-", ".mc-host-shared")
+BACKUP_METADATA_FILES = {BACKUP_MANIFEST_NAME, DIFF_MANIFEST_NAME, DELTA_MANIFEST_NAME}
 
 
 def _strip_dot_slash(rel_posix: str) -> str:
@@ -218,6 +223,81 @@ def _finalize_tar_archive(
     return final_archive
 
 
+def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int]]:
+    """Collect sorted (full_path, rel_posix, size, mtime_ns) for non-excluded server files."""
+    entries: list[tuple[Path, str, int, int]] = []
+    for root, dirs, files in os.walk(server_path, topdown=True, followlinks=False):
+        root_p = Path(root)
+        rel_root = root_p.relative_to(server_path)
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not (root_p / d).is_symlink() and not _tar_exclude_filter(rel_root.parts + (d,))
+        ]
+        for fn in sorted(files):
+            fp = root_p / fn
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            rel = fp.relative_to(server_path)
+            if _tar_exclude_filter(rel.parts):
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+            entries.append((fp, rel.as_posix(), int(st.st_size), mtime_ns))
+    return entries
+
+
+def _hash_server_entries(
+    entries: list[tuple[Path, str, int, int]],
+    *,
+    base_files: dict[str, dict[str, Any]] | None = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    pct_start: int = 0,
+    pct_span: int = 35,
+    label: str = "Hashing",
+) -> dict[str, dict[str, Any]]:
+    """Compute metadata {rel_posix: {sha256, size, mtime_ns}}, skipping SHA-256 reads when stat matches `base_files`."""
+    out: dict[str, dict[str, Any]] = {}
+    to_hash: list[tuple[Path, str, int, int]] = []
+    base = base_files or {}
+    for fp, rel_posix, size, mtime_ns in entries:
+        b = base.get(rel_posix)
+        if b and int(b.get("size", -1)) == size and int(b.get("mtime_ns", -1)) == mtime_ns and b.get("sha256"):
+            out[rel_posix] = {
+                "sha256": str(b["sha256"]).lower(),
+                "size": size,
+                "mtime_ns": mtime_ns,
+            }
+        else:
+            to_hash.append((fp, rel_posix, size, mtime_ns))
+
+    total = len(to_hash)
+    if total == 0:
+        return out
+
+    workers = min(8, os.cpu_count() or 4, total)
+
+    def _work(item: tuple[Path, str, int, int]) -> tuple[str, str, int, int]:
+        fp, rel_posix, size, mtime_ns = item
+        return rel_posix, sha256_file(fp).lower(), size, mtime_ns
+
+    if workers > 1 and total >= 8:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for idx, (rel_posix, digest, size, mtime_ns) in enumerate(pool.map(_work, to_hash), 1):
+                out[rel_posix] = {"sha256": digest, "size": size, "mtime_ns": mtime_ns}
+                if progress_cb is not None and (idx % 25 == 0 or idx == total):
+                    progress_cb(pct_start + int((idx / total) * pct_span), f"{label} {idx}/{total} files...")
+    else:
+        for idx, item in enumerate(to_hash, 1):
+            rel_posix, digest, size, mtime_ns = _work(item)
+            out[rel_posix] = {"sha256": digest, "size": size, "mtime_ns": mtime_ns}
+            if progress_cb is not None and (idx % 25 == 0 or idx == total):
+                progress_cb(pct_start + int((idx / total) * pct_span), f"{label} {idx}/{total} files...")
+    return out
+
+
 def create_verified_tar_backup(
     server_dir: str | Path,
     backup_dir: str | Path,
@@ -235,35 +315,37 @@ def create_verified_tar_backup(
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-backup-", dir=str(backup_path)))
     stage_archive = stage_dir / name
     stage_checksum = stage_dir / f"{name}.sha256"
+    manifest_stage = stage_dir / BACKUP_MANIFEST_NAME
 
-    files_to_pack: list[tuple[Path, str]] = []
-    for root, dirs, files in os.walk(server_path, topdown=True, followlinks=False):
-        root_p = Path(root)
-        rel_root = root_p.relative_to(server_path)
-        dirs[:] = [
-            d for d in sorted(dirs)
-            if not (root_p / d).is_symlink() and not _tar_exclude_filter(rel_root.parts + (d,))
-        ]
-        for fn in sorted(files):
-            fp = root_p / fn
-            if fp.is_symlink() or not fp.is_file():
-                continue
-            rel = fp.relative_to(server_path)
-            if _tar_exclude_filter(rel.parts):
-                continue
-            files_to_pack.append((fp, f"./{rel.as_posix()}"))
-
-    if not files_to_pack:
+    entries = _collect_server_entries(server_path)
+    if not entries:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise RuntimeError(f"No server files found to back up in {server_path}")
 
     try:
-        total = len(files_to_pack)
+        file_meta = _hash_server_entries(
+            entries,
+            progress_cb=progress_cb,
+            pct_start=0,
+            pct_span=25,
+            label="Indexing",
+        )
+        manifest_obj = {
+            "type": "full_backup",
+            "version": 1,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "files": file_meta,
+        }
+        manifest_stage.write_text(json.dumps(manifest_obj, separators=(",", ":")), encoding="utf-8")
+
+        total = len(entries)
         with tarfile.open(stage_archive, "w:gz", compresslevel=6) as tf:
-            for idx, (fp, arcname) in enumerate(files_to_pack, 1):
-                tf.add(fp, arcname=arcname, recursive=False)
+            # Store backup manifest first so differential checks can inspect it without scanning the full tar.
+            tf.add(manifest_stage, arcname=f"./{BACKUP_MANIFEST_NAME}", recursive=False)
+            for idx, (fp, rel_posix, _sz, _mt) in enumerate(entries, 1):
+                tf.add(fp, arcname=f"./{rel_posix}", recursive=False)
                 if progress_cb is not None and (idx % 25 == 0 or idx == total):
-                    progress_cb(int((idx / total) * 80), f"Archiving {idx}/{total} files...")
+                    progress_cb(25 + int((idx / total) * 55), f"Archiving {idx}/{total} files...")
 
         return _finalize_tar_archive(
             stage_dir,
@@ -389,6 +471,67 @@ def create_delta_pre_sync_backup(
         raise
 
 
+def _read_tar_manifest(archive: Path, manifest_name: str) -> dict[str, Any] | None:
+    try:
+        with tarfile.open(archive, "r:gz") as tf:
+            for member in tf:
+                clean = _strip_dot_slash(member.name)
+                if clean == manifest_name and member.isfile():
+                    fh = tf.extractfile(member)
+                    if fh is not None:
+                        data = json.loads(fh.read().decode("utf-8"))
+                        return data if isinstance(data, dict) else None
+                # Manifests are always placed first in new archives; stop early for diff/delta checks.
+                if manifest_name != BACKUP_MANIFEST_NAME and clean in BACKUP_METADATA_FILES:
+                    break
+    except Exception:
+        pass
+    return None
+
+
+def _read_full_backup_index(archive: Path) -> dict[str, dict[str, Any]]:
+    """Read embedded file index from a full backup, or compute member SHA-256s for legacy full archives."""
+    meta = _read_tar_manifest(archive, BACKUP_MANIFEST_NAME)
+    if isinstance(meta, dict) and isinstance(meta.get("files"), dict):
+        return dict(meta["files"])
+
+    index: dict[str, dict[str, Any]] = {}
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            rel_posix = _strip_dot_slash(member.name)
+            if not rel_posix or rel_posix in BACKUP_METADATA_FILES:
+                continue
+            fh = tf.extractfile(member)
+            if fh is None:
+                continue
+            h = hashlib.sha256()
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+            index[rel_posix] = {"sha256": h.hexdigest().lower(), "size": int(member.size), "mtime_ns": -1}
+    return index
+
+
+def _protected_full_base_names(backup_path: Path) -> set[str]:
+    """Return full backup filenames still referenced by verified differential backups."""
+    protected: set[str] = set()
+    for diff_arc in backup_path.glob(f"{DIFF_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"):
+        if not diff_arc.is_file():
+            continue
+        ok, _ = verify_tar_backup(diff_arc)
+        if not ok:
+            continue
+        meta = _read_tar_manifest(diff_arc, DIFF_MANIFEST_NAME)
+        base_name = str((meta or {}).get("base_archive") or "").strip()
+        if base_name:
+            protected.add(base_name)
+    return protected
+
+
 def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> None:
     if not backup_path.is_dir():
         return
@@ -396,6 +539,7 @@ def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> No
     archives = sorted(backup_path.glob(f"{prefix}*{TAR_BACKUP_SUFFIX}"))
     if len(archives) <= keep:
         return
+    protected = _protected_full_base_names(backup_path) if prefix == TAR_BACKUP_PREFIX else set()
     kept = 0
     for archive in reversed(archives):
         if not archive.is_file():
@@ -405,6 +549,8 @@ def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> No
             continue
         if kept < keep:
             kept += 1
+            continue
+        if archive.name in protected:
             continue
         archive.unlink(missing_ok=True)
         Path(f"{archive}.sha256").unlink(missing_ok=True)
@@ -428,11 +574,193 @@ def is_delta_tar_backup(archive_path: str | Path) -> bool:
     return False
 
 
+def is_diff_tar_backup(archive_path: str | Path) -> bool:
+    archive = Path(archive_path)
+    if archive.name.startswith(DIFF_BACKUP_PREFIX):
+        return True
+    try:
+        with tarfile.open(archive, "r:gz") as tf:
+            first = next(iter(tf), None)
+            if first is not None and _strip_dot_slash(first.name) == DIFF_MANIFEST_NAME:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def get_tar_backup_kind(archive_path: str | Path) -> str:
+    if is_diff_tar_backup(archive_path):
+        return "diff"
+    if is_delta_tar_backup(archive_path):
+        return "delta"
+    return "full"
+
+
+def _find_latest_verified_full(backup_path: Path) -> Path | None:
+    fulls = sorted(
+        (p for p in backup_path.glob(f"{TAR_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}") if p.is_file()),
+        key=lambda x: x.stat().st_mtime,
+        reverse=True,
+    )
+    for cand in fulls:
+        ok, _ = verify_tar_backup(cand)
+        if ok:
+            return cand
+    return None
+
+
+def create_differential_tar_backup(
+    server_dir: str | Path,
+    backup_dir: str | Path,
+    *,
+    keep: int = 10,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Create a verified differential backup (changes/deletions since the latest Full backup).
+
+    If no verified Full backup exists yet, automatically creates a Full baseline backup instead.
+    Returns metadata dict: {archive, kind ('diff'|'full'|'unchanged'), base_archive, changed_count, deleted_count, msg}.
+    """
+    server_path = Path(server_dir).expanduser().resolve()
+    backup_path = Path(backup_dir).expanduser().resolve()
+    if not server_path.is_dir():
+        raise RuntimeError(f"Server directory not found: {server_path}")
+    backup_path.mkdir(parents=True, exist_ok=True)
+
+    base_full = _find_latest_verified_full(backup_path)
+    if base_full is None:
+        if progress_cb is not None:
+            progress_cb(0, "No full base backup yet — creating Full baseline...")
+        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+        return {
+            "archive": arc,
+            "kind": "full",
+            "base_archive": arc.name,
+            "changed_count": 0,
+            "deleted_count": 0,
+            "msg": f"Full baseline backup created: {arc.name}",
+        }
+
+    if progress_cb is not None:
+        progress_cb(5, f"Comparing changes against {base_full.name}...")
+    base_index = _read_full_backup_index(base_full)
+    entries = _collect_server_entries(server_path)
+    if not entries:
+        raise RuntimeError(f"No server files found to back up in {server_path}")
+
+    cur_meta = _hash_server_entries(
+        entries,
+        base_files=base_index,
+        progress_cb=progress_cb,
+        pct_start=10,
+        pct_span=35,
+        label="Checking",
+    )
+
+    changed_rel: list[str] = []
+    changed_hashes: dict[str, str] = {}
+    for rel_posix, info in sorted(cur_meta.items()):
+        b = base_index.get(rel_posix)
+        if not b or str(b.get("sha256") or "").lower() != info["sha256"]:
+            changed_rel.append(rel_posix)
+            changed_hashes[rel_posix] = info["sha256"]
+
+    deleted_rel = sorted(rel for rel in base_index.keys() if rel not in cur_meta)
+    if not changed_rel and not deleted_rel:
+        if progress_cb is not None:
+            progress_cb(100, f"No changes since {base_full.name}")
+        return {
+            "archive": None,
+            "kind": "unchanged",
+            "base_archive": base_full.name,
+            "changed_count": 0,
+            "deleted_count": 0,
+            "msg": f"No changes since last Full backup ({base_full.name})",
+        }
+
+    name = _unique_tar_name(backup_path, DIFF_BACKUP_PREFIX)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-diff-bkp-", dir=str(backup_path)))
+    stage_archive = stage_dir / name
+    stage_checksum = stage_dir / f"{name}.sha256"
+    manifest_stage = stage_dir / DIFF_MANIFEST_NAME
+
+    try:
+        meta = {
+            "type": "diff_backup",
+            "version": 1,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "base_archive": base_full.name,
+            "base_sha256": sha256_file(base_full).lower(),
+            "changed_files": changed_hashes,
+            "deleted_files": deleted_rel,
+        }
+        manifest_stage.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+
+        total_chg = max(1, len(changed_rel))
+        with tarfile.open(stage_archive, "w:gz", compresslevel=5) as tf:
+            tf.add(manifest_stage, arcname=f"./{DIFF_MANIFEST_NAME}", recursive=False)
+            for idx, rel_posix in enumerate(changed_rel, 1):
+                fp = server_path / _validate_rel_posix(rel_posix)
+                tf.add(fp, arcname=f"./{rel_posix}", recursive=False)
+                if progress_cb is not None and (idx % 10 == 0 or idx == len(changed_rel)):
+                    progress_cb(45 + int((idx / total_chg) * 35), f"Packing {idx}/{len(changed_rel)} changed...")
+
+        arc = _finalize_tar_archive(
+            stage_dir,
+            stage_archive,
+            stage_checksum,
+            backup_path,
+            name,
+            prefix=DIFF_BACKUP_PREFIX,
+            keep=keep,
+            progress_cb=progress_cb,
+        )
+        # Re-prune full archives safely if an older full just lost its last surviving diff child.
+        _prune_verified_archives(backup_path, prefix=TAR_BACKUP_PREFIX, keep=keep)
+        return {
+            "archive": arc,
+            "kind": "diff",
+            "base_archive": base_full.name,
+            "changed_count": len(changed_rel),
+            "deleted_count": len(deleted_rel),
+            "msg": f"{arc.name} ({len(changed_rel)} changed, {len(deleted_rel)} deleted vs {base_full.name})",
+        }
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+
+def create_smart_backup(
+    server_dir: str | Path,
+    backup_dir: str | Path,
+    *,
+    mode: str = "diff",
+    keep: int = 10,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Create either a 'diff' (changes-only) or 'full' ('all') verified server backup."""
+    norm_mode = str(mode or "diff").strip().lower()
+    if norm_mode in ("all", "full"):
+        arc = create_verified_tar_backup(server_dir, backup_dir, keep=keep, progress_cb=progress_cb)
+        return {
+            "archive": arc,
+            "kind": "full",
+            "base_archive": arc.name,
+            "changed_count": 0,
+            "deleted_count": 0,
+            "msg": f"Full backup created: {arc.name}",
+        }
+    return create_differential_tar_backup(server_dir, backup_dir, keep=keep, progress_cb=progress_cb)
+
+
 def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> List[Dict[str, Any]]:
     p = Path(backup_dir).expanduser()
     if not p.is_dir():
         return []
-    candidates: list[tuple[str, Path]] = [("full", a) for a in p.glob(f"{TAR_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}")]
+    candidates: list[tuple[str, Path]] = [
+        ("full", a) for a in p.glob(f"{TAR_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}")
+    ]
+    candidates.extend(("diff", a) for a in p.glob(f"{DIFF_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"))
     if include_delta:
         candidates.extend(("delta", a) for a in p.glob(f"{DELTA_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"))
     candidates.sort(key=lambda item: item[1].stat().st_mtime if item[1].exists() else 0.0, reverse=True)
@@ -441,16 +769,22 @@ def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> 
         if not a.is_file():
             continue
         verified, reason = verify_tar_backup(a)
-        out.append({
+        row: Dict[str, Any] = {
             "name": a.name,
             "path": str(a),
             "kind": kind,
-            "size_mb": round(a.stat().st_size / (1024 * 1024), 2 if kind == "delta" else 1),
+            "size_mb": round(a.stat().st_size / (1024 * 1024), 2 if kind in ("delta", "diff") else 1),
             "mtime": a.stat().st_mtime,
             "time": datetime.fromtimestamp(a.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
             "verified": verified,
             "verify_msg": reason,
-        })
+        }
+        if kind == "diff":
+            meta = _read_tar_manifest(a, DIFF_MANIFEST_NAME) or {}
+            base_name = str(meta.get("base_archive") or "").strip()
+            row["base_archive"] = base_name
+            row["base_verified"] = bool(base_name and verify_tar_backup(p / base_name)[0])
+        out.append(row)
     return out
 
 
@@ -592,13 +926,141 @@ def restore_delta_backup(
         return False, f"Delta restore failed safely: {e}"
 
 
+def _extract_tar_to_stage(archive: Path, stage_dir: Path) -> None:
+    """Validate and safely extract regular backup members into `stage_dir`, skipping internal manifests."""
+    with tarfile.open(archive, "r:gz") as tf:
+        safe_members: list[tarfile.TarInfo] = []
+        for member in tf.getmembers():
+            rel = Path(member.name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Unsafe path in backup archive: {member.name}")
+            if member.issym() or member.islnk():
+                raise ValueError(f"Refusing link member in archive: {member.name}")
+            clean_posix = _strip_dot_slash(member.name)
+            if clean_posix in BACKUP_METADATA_FILES:
+                continue
+            safe_members.append(member)
+        try:
+            tf.extractall(stage_dir, members=safe_members, filter="data")
+        except TypeError:
+            tf.extractall(stage_dir, members=safe_members)
+
+
+def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Path) -> None:
+    if server_path.exists():
+        # Keep machine-specific launch scripts if present
+        for script_name in ("start.sh", "start.bat", "run.sh", "run.bat"):
+            local_script = server_path / script_name
+            staged_script = stage_dir / script_name
+            if local_script.is_file() and not staged_script.exists():
+                shutil.copy2(local_script, staged_script)
+        shutil.move(str(server_path), str(rollback_dir))
+    shutil.move(str(stage_dir), str(server_path))
+    if rollback_dir.exists():
+        safe_rmtree(rollback_dir)
+
+
+def restore_diff_backup(
+    archive_path: str | Path,
+    server_dir: str | Path,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> tuple[bool, str]:
+    """Restore a differential backup by verifying and combining its Base Full archive + diff overlay."""
+    archive = Path(archive_path).expanduser().resolve()
+    server_path = Path(server_dir).expanduser().resolve()
+    ok, msg = verify_tar_backup(archive)
+    if not ok:
+        return False, msg
+
+    meta = _read_tar_manifest(archive, DIFF_MANIFEST_NAME)
+    if not isinstance(meta, dict) or meta.get("type") != "diff_backup":
+        return False, f"Invalid differential backup manifest in {archive.name}"
+
+    base_name = str(meta.get("base_archive") or "").strip()
+    base_sha = str(meta.get("base_sha256") or "").strip().lower()
+    changed_files = meta.get("changed_files") if isinstance(meta.get("changed_files"), dict) else {}
+    deleted_files = [str(x) for x in (meta.get("deleted_files") or [])]
+
+    if not base_name:
+        return False, f"Differential backup {archive.name} is missing base_archive metadata."
+    base_path = (archive.parent / Path(base_name).name).resolve()
+    base_ok, base_msg = verify_tar_backup(base_path)
+    if not base_ok:
+        return False, f"Base full backup missing or corrupt ({base_name}): {base_msg}"
+    if base_sha and sha256_file(base_path).lower() != base_sha:
+        return False, f"Base full backup SHA-256 mismatch ({base_name}) — refusing unsafe diff restore."
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-restore-", dir=str(server_path.parent)))
+    diff_stage = Path(tempfile.mkdtemp(prefix=".mcserver-diff-extract-", dir=str(server_path.parent)))
+    rollback_dir = server_path.parent / f".mcserver-rollback-{int(time.time())}"
+    try:
+        if progress_cb is not None:
+            progress_cb(15, f"Extracting base backup {base_path.name}...")
+        _extract_tar_to_stage(base_path, stage_dir)
+
+        if progress_cb is not None:
+            progress_cb(50, f"Applying differential overlay ({len(changed_files)} changed, {len(deleted_files)} deleted)...")
+        for rel_str in deleted_files:
+            rel_p = _validate_rel_posix(rel_str)
+            target = (stage_dir / rel_p).resolve()
+            if target != stage_dir and stage_dir not in target.parents:
+                raise ValueError(f"Unsafe delete path in diff manifest: {rel_str}")
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+                parent = target.parent
+                while parent != stage_dir and parent.is_dir():
+                    try:
+                        if any(parent.iterdir()):
+                            break
+                        parent.rmdir()
+                        parent = parent.parent
+                    except OSError:
+                        break
+
+        _extract_tar_to_stage(archive, diff_stage)
+        for rel_str, exp_sha in changed_files.items():
+            rel_p = _validate_rel_posix(str(rel_str))
+            src = (diff_stage / rel_p).resolve()
+            if src != diff_stage and diff_stage not in src.parents:
+                raise ValueError(f"Unsafe changed path in diff manifest: {rel_str}")
+            if not src.is_file():
+                raise RuntimeError(f"Missing changed file in diff archive: {rel_str}")
+            if exp_sha and sha256_file(src).lower() != str(exp_sha).lower():
+                raise RuntimeError(f"Differential file hash mismatch: {rel_str}")
+            dest = (stage_dir / rel_p).resolve()
+            if dest != stage_dir and stage_dir not in dest.parents:
+                raise ValueError(f"Unsafe target path in diff manifest: {rel_str}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
+
+        if progress_cb is not None:
+            progress_cb(80, "Swapping staged server state...")
+        _swap_staged_server_dir(stage_dir, server_path, rollback_dir)
+        safe_rmtree(diff_stage)
+        if progress_cb is not None:
+            progress_cb(100, "Differential backup restored and verified.")
+        return True, f"Restored {archive.name} (base {base_path.name})"
+    except Exception as e:
+        if rollback_dir.exists() and not server_path.exists():
+            try:
+                shutil.move(str(rollback_dir), str(server_path))
+            except Exception:
+                pass
+        safe_rmtree(stage_dir)
+        safe_rmtree(diff_stage)
+        return False, f"Differential restore failed: {e}"
+
+
 def restore_tar_backup(
     archive_path: str | Path,
     server_dir: str | Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> tuple[bool, str]:
     archive = Path(archive_path).expanduser().resolve()
-    if is_delta_tar_backup(archive):
+    kind = get_tar_backup_kind(archive)
+    if kind == "diff":
+        return restore_diff_backup(archive, server_dir, progress_cb=progress_cb)
+    if kind == "delta":
         return restore_delta_backup(archive, server_dir, progress_cb=progress_cb)
     server_path = Path(server_dir).expanduser().resolve()
     ok, msg = verify_tar_backup(archive)
@@ -610,31 +1072,11 @@ def restore_tar_backup(
     try:
         if progress_cb is not None:
             progress_cb(20, "Extracting verified backup into staging...")
-        with tarfile.open(archive, "r:gz") as tf:
-            for member in tf.getmembers():
-                rel = Path(member.name)
-                if rel.is_absolute() or ".." in rel.parts:
-                    raise ValueError(f"Unsafe path in backup archive: {member.name}")
-                if member.issym() or member.islnk():
-                    raise ValueError(f"Refusing link member in archive: {member.name}")
-            try:
-                tf.extractall(stage_dir, filter="data")
-            except TypeError:
-                tf.extractall(stage_dir)
+        _extract_tar_to_stage(archive, stage_dir)
 
         if progress_cb is not None:
             progress_cb(70, "Swapping staged server state...")
-        if server_path.exists():
-            # Keep machine-specific launch scripts if present
-            for script_name in ("start.sh", "start.bat", "run.sh", "run.bat"):
-                local_script = server_path / script_name
-                staged_script = stage_dir / script_name
-                if local_script.is_file() and not staged_script.exists():
-                    shutil.copy2(local_script, staged_script)
-            shutil.move(str(server_path), str(rollback_dir))
-        shutil.move(str(stage_dir), str(server_path))
-        if rollback_dir.exists():
-            safe_rmtree(rollback_dir)
+        _swap_staged_server_dir(stage_dir, server_path, rollback_dir)
         if progress_cb is not None:
             progress_cb(100, "Backup restored and verified.")
         return True, f"Restored from {archive.name}"

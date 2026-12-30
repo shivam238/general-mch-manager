@@ -1264,13 +1264,16 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
     if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and sys.stdin.isatty():
         default_yes = uptime_s >= 3600
         default_ch = "Y" if default_yes else "N"
-        ans = input(f"Create verified local backup? [Y/N] (default {default_ch}): ").strip().upper() or default_ch
+        ans = input(f"Create verified local backup (changes-only)? [Y/N] (default {default_ch}): ").strip().upper() or default_ch
         if ans == "Y":
             print("Creating verified backup...")
-            b_code, b_resp = _local_post(cfg, "/v1/local/backup", {}, timeout=600.0)
+            b_code, b_resp = _local_post(cfg, "/v1/local/backup", {"mode": "diff"}, timeout=600.0)
             if b_code == 200 and b_resp.get("ok"):
                 backup_name = str(b_resp.get("name") or "")
-                print(f"[ OK ] Verified backup created: {backup_name}")
+                if backup_name:
+                    print(f"[ OK ] Verified backup created: {backup_name}")
+                else:
+                    print(f"[ OK ] {b_resp.get('msg') or 'No changes since last Full backup.'}")
             else:
                 print(f"[WARN] Backup failed: {b_resp.get('msg')}")
 
@@ -1281,7 +1284,15 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
     return 0
 
 
-def cmd_win_backup(cfg: dict[str, Any]) -> int:
+def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
+    args_list = list(rest or [])
+    mode = "diff"
+    if len(args_list) == 1 and args_list[0].lower() in ("all", "--all", "full", "--full"):
+        mode = "full"
+    elif args_list:
+        print("[FAIL] Usage: mcserver backup [all]", file=sys.stderr)
+        return 2
+
     rt = inspect_minecraft_runtime(
         cfg["server_dir"],
         server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
@@ -1292,18 +1303,28 @@ def cmd_win_backup(cfg: dict[str, Any]) -> int:
         print("[FAIL] Minecraft is currently running. Run 'mcserver off' first for a consistent backup.", file=sys.stderr)
         return 1
     if not ui_is_live():
-        print("\n========== MANUAL BACKUP ==========")
-    arc, bkp_s = run_with_progress_box(
-        "MC SERVER • BACKUP",
-        lambda cb: backup_manager.create_verified_tar_backup(
+        lbl_hdr = "FULL BACKUP" if mode == "full" else "INCREMENTAL BACKUP"
+        print(f"\n========== {lbl_hdr} ==========")
+    res, bkp_s = run_with_progress_box(
+        "MC SERVER • FULL BACKUP" if mode == "full" else "MC SERVER • BACKUP",
+        lambda cb: backup_manager.create_smart_backup(
             cfg["server_dir"],
             cfg["backups_dir"],
+            mode=mode,
             keep=int(cfg.get("backup_retention", 10)),
             progress_cb=cb,
         ),
-        label="Verified Archive",
+        label="Full Archive" if mode == "full" else "Diff Archive",
     )
-    print(format_status_row("ok", "Backup Verified", Path(arc).name, f"{bkp_s:.2f}s", msg_width=0) if ui_is_live() else f"[ OK ] Backup verified: {arc}")
+    kind = str(res.get("kind") or "")
+    arc = res.get("archive")
+    if kind == "unchanged":
+        msg = str(res.get("msg") or "No changes since last Full backup.")
+        print(format_status_row("skip", "Backup Skipped", msg, f"{bkp_s:.2f}s", msg_width=0) if ui_is_live() else f"[ OK ] {msg}")
+        return 0
+    arc_name = Path(arc).name if arc else "-"
+    detail = res.get("msg") or arc_name
+    print(format_status_row("ok", "Backup Verified", detail, f"{bkp_s:.2f}s", msg_width=0) if ui_is_live() else f"[ OK ] Verified backup: {detail}")
     return 0
 
 
@@ -1338,8 +1359,18 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
         print("\n========== AVAILABLE BACKUPS ==========")
         for idx, arc in enumerate(archives[:15], 1):
             badge = "verified" if arc.get("verified") else "unverified"
-            kind_lbl = "Delta Pre-Sync" if arc.get("kind") == "delta" else "Full"
-            print(f"  [{idx:2d}] [{kind_lbl}] {arc['name']} ({arc['size_mb']} MB, {badge})")
+            kind = arc.get("kind")
+            if kind == "delta":
+                kind_lbl = "Delta Pre-Sync"
+                extra = ""
+            elif kind == "diff":
+                kind_lbl = "Diff"
+                base_n = arc.get("base_archive") or "?"
+                extra = f", base={base_n}" if arc.get("base_verified") else f", MISSING BASE={base_n}"
+            else:
+                kind_lbl = "Full"
+                extra = ""
+            print(f"  [{idx:2d}] [{kind_lbl}] {arc['name']} ({arc['size_mb']} MB, {badge}{extra})")
         pick = input("Choose backup number to restore (or Enter to cancel): ").strip()
         if not pick:
             print("Restore cancelled.")
@@ -2090,7 +2121,7 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     if cmd == "status":
         return cmd_status(cfg, brief=False)
     if cmd == "backup":
-        return cmd_win_backup(cfg)
+        return cmd_win_backup(cfg, rest)
     if cmd == "restore":
         return cmd_win_restore(cfg, rest)
     if cmd == "console":

@@ -59,7 +59,8 @@ flowchart LR
 - **Multi-Server Profile Support:** `mcserver setup --new-profile`, `mcserver servers`, `mcserver use <profile>`, and `--server <name>` / `-s <name>`. Auto-migrates single-server configs, allocates unique `agent_port`s, and isolates shared Azure containers with `cloud_prefix = clusters/<cluster_id>/`.
 - **Fast Verified Backups & Restores:**
   - Instant **Delta Pre-Sync Backups** (`pre-sync-delta-*.tar.gz`) before incoming syncs (`--no-backup` to skip)
-  - Full `.tar.gz` + `.sha256` snapshots via `mcserver backup` & atomic rollback restore via `mcserver restore`
+  - Differential changes-only snapshots via `mcserver backup` & full `.tar.gz` + `.sha256` snapshots via `mcserver backup all`
+  - Atomic rollback restore via `mcserver restore` (supports Full, Differential, and Pre-Sync Delta backups)
   - Safe manifest-aware Azure cleanup via `mcserver cloud-cleanup --keep N --dry-run`
 - **Security & Moderation:**
   - All P2P & Cloud HTTP requests use HMAC-SHA256 signatures + timestamp/nonce replay protection (`±120s`).
@@ -111,7 +112,7 @@ cd passmyworld-cli
 | `mcserver off` / `stop` | Graceful save + stop, clean up providers, optional backup, & Cloud push |
 | `mcserver restart` / `full restart` | Restart server preserving active providers |
 | `mcserver status` | Boxed status dashboard (host, lock, ports, Cloud state, online peers) |
-| `mcserver backup` / `restore [index]` | Create full verified backup or restore any Full / Delta backup |
+| `mcserver backup [all]` / `restore [index]` | Create changes-only diff backup (`all` for full) or restore Full / Diff / Delta |
 | `mcserver servers` / `use <profile>` | List server profiles or switch active server (`--server <name>` for one-shot) |
 | `mcserver server-remove <profile>` | Remove a saved profile (preserves Minecraft world files on disk) |
 | `mcserver pair-init [--invite\|--append]` | Generate a multi-host invite token |

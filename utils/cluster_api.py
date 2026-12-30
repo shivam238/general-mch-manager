@@ -574,12 +574,21 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 _send_json(handler, {"ok": False, "msg": "Stop server before creating backup."}, code=409)
                 return True
             try:
-                arc = backup_manager.create_verified_tar_backup(
+                b_mode = str((body or {}).get("mode") or "diff").strip().lower()
+                res = backup_manager.create_smart_backup(
                     cfg["server_dir"],
                     cfg["backups_dir"],
+                    mode=b_mode,
                     keep=int(cfg.get("backup_retention", 10)),
                 )
-                _send_json(handler, {"ok": True, "archive": str(arc), "name": arc.name})
+                arc_p = res.get("archive")
+                _send_json(handler, {
+                    "ok": True,
+                    "kind": res.get("kind"),
+                    "archive": str(arc_p) if arc_p else "",
+                    "name": arc_p.name if arc_p else "",
+                    "msg": res.get("msg") or "",
+                })
             except Exception as e:
                 _send_json(handler, {"ok": False, "msg": str(e)}, code=500)
             return True

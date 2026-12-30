@@ -777,8 +777,8 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
     monitor.append(("mcserver help", "Show this command reference"))
 
     sync_bkp = [
-        ("mcserver backup", "Create verified full .tar.gz + .sha256 backup"),
-        ("mcserver restore [archive|index]", "Restore verified Full or Pre-Sync Delta backup safely"),
+        ("mcserver backup [all]", "Create changes-only backup (or 'all' for full)"),
+        ("mcserver restore [archive|index]", "Restore Full, Diff, or Delta backup safely"),
         ("mcserver handover", "Sync latest server state & take exclusive ownership"),
         ("mcserver sync-push", "Upload stopped local server delta to Cloud & mark synced"),
         ("mcserver cloud-cleanup [--keep N]", "Prune old unreferenced Azure blobs (--dry-run ok)"),

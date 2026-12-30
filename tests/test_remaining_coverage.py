@@ -515,6 +515,124 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertIn("Server ready", buf_fb.getvalue())
         self.assertIn("Detached from console", buf_fb.getvalue())
 
+    def test_differential_backup_all_pruning_and_restore(self):
+        import tarfile
+        import mc_cli
+        from utils import backup_manager
+        from utils.cluster_state import save_cluster_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = root / "state"
+            srv = root / "srv"
+            bkp = root / "backups"
+            (srv / "world").mkdir(parents=True)
+            (srv / "mods").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"LVL_V1")
+            (srv / "world" / "old_file.txt").write_text("remove me later", encoding="utf-8")
+            (srv / "mods" / "big.jar").write_bytes(b"MOD_BYTES_" * 2000)
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st), "MCSERVER_PLAIN_UI": "1"}), \
+                 mock.patch("sys.stdout", io.StringIO()), \
+                 mock.patch("sys.stderr", io.StringIO()):
+                save_cluster_config({
+                    "enabled": False,
+                    "node_id": "test-node",
+                    "node_name": "TestNode",
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                    "server_jar": "server.jar",
+                    "mc_port": 39991,
+                    "backup_retention": 10,
+                })
+                # Invalid flag rejected cleanly with exit code 2
+                self.assertEqual(mc_cli.main(["backup", "bogus"]), 2)
+
+                # 1. First `mcserver backup` with no base creates Full baseline automatically
+                self.assertEqual(mc_cli.main(["backup"]), 0)
+                fulls = list(bkp.glob("minecraft-server-*.tar.gz"))
+                self.assertEqual(len(fulls), 1)
+                base_arc = fulls[0]
+
+                # 2. Running `mcserver backup` again with zero changes skips creating duplicate archive
+                self.assertEqual(mc_cli.main(["backup"]), 0)
+                self.assertEqual(list(bkp.glob("diff-backup-*.tar.gz")), [])
+
+                # 3. Modify + add + delete -> `mcserver backup` creates a small diff-backup excluding unchanged mods/big.jar
+                (srv / "world" / "level.dat").write_bytes(b"LVL_V2_UPDATED")
+                (srv / "world" / "new_region.mca").write_bytes(b"NEW_REGION")
+                (srv / "world" / "old_file.txt").unlink()
+                self.assertEqual(mc_cli.main(["backup"]), 0)
+                diffs = list(bkp.glob("diff-backup-*.tar.gz"))
+                self.assertEqual(len(diffs), 1)
+                diff_arc = diffs[0]
+                with tarfile.open(diff_arc, "r:gz") as tf:
+                    names = [backup_manager._strip_dot_slash(m.name) for m in tf.getmembers()]
+                self.assertIn(".mc-diff-manifest.json", names)
+                self.assertIn("world/level.dat", names)
+                self.assertIn("world/new_region.mca", names)
+                self.assertNotIn("mods/big.jar", names)
+
+                # 4. Corrupt server further, then restore via `mcserver restore 1` (newest = diff_arc)
+                (srv / "world" / "level.dat").write_bytes(b"BROKEN_LVL")
+                (srv / "world" / "extra_junk.txt").write_text("should disappear", encoding="utf-8")
+                (srv / "world" / "new_region.mca").unlink()
+                self.assertEqual(mc_cli.main(["restore", "1"]), 0)
+                self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"LVL_V2_UPDATED")
+                self.assertEqual((srv / "world" / "new_region.mca").read_bytes(), b"NEW_REGION")
+                self.assertFalse((srv / "world" / "old_file.txt").exists())
+                self.assertFalse((srv / "world" / "extra_junk.txt").exists())
+                self.assertTrue((srv / "mods" / "big.jar").is_file())
+                self.assertFalse((srv / ".mc-backup-manifest.json").exists())
+                self.assertFalse((srv / ".mc-diff-manifest.json").exists())
+
+                # 5. Tampering diff sha256 or hiding base refuses restore WITHOUT harming server
+                sha_p = Path(f"{diff_arc}.sha256")
+                orig_sha_txt = sha_p.read_text(encoding="utf-8")
+                sha_p.write_text("0" * 64 + f"  {diff_arc.name}\n", encoding="utf-8")
+                ok_bad, _ = backup_manager.restore_tar_backup(diff_arc, srv)
+                self.assertFalse(ok_bad)
+                sha_p.write_text(orig_sha_txt, encoding="utf-8")
+
+                # Temporarily hide base full archive -> diff restore must refuse cleanly
+                hidden_base = root / "hidden_base.tar.gz"
+                shutil.move(str(base_arc), str(hidden_base))
+                ok_nobase, msg_nobase = backup_manager.restore_tar_backup(diff_arc, srv)
+                self.assertFalse(ok_nobase)
+                self.assertIn("base", msg_nobase.lower())
+                shutil.move(str(hidden_base), str(base_arc))
+
+                # 6. `mcserver backup all` creates an explicit Full archive; keep=1 must preserve `base_arc` while `diff_arc` exists!
+                backup_manager.create_smart_backup(srv, bkp, mode="all", keep=1)
+                self.assertTrue(base_arc.is_file())
+                fulls_after = sorted(bkp.glob("minecraft-server-*.tar.gz"))
+                self.assertEqual(len(fulls_after), 2)
+
+                # Once a newer diff supersedes & prunes `diff_arc` (keep=1), old `base_arc` can be pruned cleanly
+                (srv / "world" / "level.dat").write_bytes(b"LVL_V3")
+                diff2_res = backup_manager.create_smart_backup(srv, bkp, mode="diff", keep=1)
+                self.assertEqual(diff2_res["kind"], "diff")
+                self.assertFalse(diff_arc.exists())
+                self.assertFalse(base_arc.exists())
+
+                # 7. Legacy Full archive (without .mc-backup-manifest.json) also works as diff base
+                leg_arc = root / "legacy-bkp" / "minecraft-server-2026-01-01_00-00-00.tar.gz"
+                leg_arc.parent.mkdir(parents=True)
+                with tarfile.open(leg_arc, "w:gz") as tf:
+                    tf.add(srv / "world" / "level.dat", arcname="./world/level.dat")
+                Path(f"{leg_arc}.sha256").write_text(
+                    f"{backup_manager.sha256_file(leg_arc)}  {leg_arc.name}\n",
+                    encoding="utf-8",
+                )
+                (srv / "world" / "level.dat").write_bytes(b"LVL_V4_LEGACY_DIFF")
+                leg_diff = backup_manager.create_smart_backup(srv, leg_arc.parent, mode="diff", keep=5)
+                self.assertEqual(leg_diff["kind"], "diff")
+                self.assertEqual(leg_diff["base_archive"], leg_arc.name)
+                (srv / "world" / "level.dat").write_bytes(b"SCRATCHED")
+                ok_ld, msg_ld = backup_manager.restore_tar_backup(leg_diff["archive"], srv)
+                self.assertTrue(ok_ld, msg_ld)
+                self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"LVL_V4_LEGACY_DIFF")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
