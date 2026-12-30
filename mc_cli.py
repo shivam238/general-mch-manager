@@ -1332,7 +1332,6 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
 
     code_st, st = _local_get(cfg, "/v1/local/status")
     was_running = bool(code_st == 200 and (st.get("managed_running") or (st.get("runtime") or {}).get("running")))
-    uptime_s = int(st.get("uptime_s") or 0) if code_st == 200 else 0
 
     _set_local_operation(cfg, "stopping", "Stopping Minecraft server...")
     try:
@@ -1406,9 +1405,7 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
 
         backup_name = ""
         if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and sys.stdin.isatty():
-            default_yes = uptime_s >= 3600
-            default_ch = "Y" if default_yes else "N"
-            ans = input(f"Create verified local backup (changes-only)? [Y/N] (default {default_ch}): ").strip().upper() or default_ch
+            ans = input("Create verified local backup (changes-only)? [y/N] (default N): ").strip().upper() or "N"
             if ans == "Y":
                 print("Creating verified backup...")
                 b_code, b_resp = _local_post(cfg, "/v1/local/backup", {"mode": "diff"}, timeout=600.0)
