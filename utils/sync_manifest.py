@@ -341,17 +341,21 @@ def verify_manifest_digest(manifest: dict[str, Any]) -> bool:
 def compute_sync_plan(
     remote_manifest: dict[str, Any],
     local_server_dir: str | Path,
+    *,
+    cached_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compare remote manifest against local server_dir by size + SHA-256."""
+    """Compare remote manifest against local server_dir cleanly using optional stat cache + parallel SHA-256."""
     if not verify_manifest_digest(remote_manifest):
         raise ValueError("Remote sync manifest checksum is invalid or corrupted.")
 
     root = Path(local_server_dir).expanduser()
     root.mkdir(parents=True, exist_ok=True)
     remote_files: dict[str, dict[str, Any]] = remote_manifest.get("files") or {}
+    cached_files: dict[str, Any] = (cached_manifest.get("files") or {}) if isinstance(cached_manifest, dict) else {}
 
     to_download: list[dict[str, Any]] = []
     unchanged: list[str] = []
+    need_hash: list[tuple[str, Path, int, str]] = []
     download_bytes = 0
 
     for rel_posix, meta in sorted(remote_files.items()):
@@ -362,8 +366,19 @@ def compute_sync_plan(
 
         if dest.is_file() and not dest.is_symlink():
             try:
-                if dest.stat().st_size == expected_size and sha256_file(dest).lower() == expected_sha:
-                    unchanged.append(rel_posix)
+                st = dest.stat()
+                if int(st.st_size) == expected_size:
+                    pm = cached_files.get(rel_posix)
+                    mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                    if (
+                        isinstance(pm, dict)
+                        and int(pm.get("size", -1)) == expected_size
+                        and int(pm.get("mtime_ns", -2)) == mtime_ns
+                        and str(pm.get("sha256") or "").lower() == expected_sha
+                    ):
+                        unchanged.append(rel_posix)
+                        continue
+                    need_hash.append((rel_posix, dest, expected_size, expected_sha))
                     continue
             except OSError:
                 pass
@@ -373,6 +388,39 @@ def compute_sync_plan(
             "sha256": expected_sha,
         })
         download_bytes += expected_size
+
+    if len(need_hash) == 1:
+        rel_posix, dest, expected_size, expected_sha = need_hash[0]
+        matched = False
+        try:
+            matched = sha256_file(dest).lower() == expected_sha
+        except OSError:
+            matched = False
+        if matched:
+            unchanged.append(rel_posix)
+        else:
+            to_download.append({"path": rel_posix, "size": expected_size, "sha256": expected_sha})
+            download_bytes += expected_size
+    elif need_hash:
+        import concurrent.futures
+
+        def _check_one(item: tuple[str, Path, int, str]) -> tuple[str, int, str, bool]:
+            rel_posix, dest, expected_size, expected_sha = item
+            try:
+                return rel_posix, expected_size, expected_sha, (sha256_file(dest).lower() == expected_sha)
+            except OSError:
+                return rel_posix, expected_size, expected_sha, False
+
+        workers = min(8, max(2, (os.cpu_count() or 4)), len(need_hash))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for rel_posix, expected_size, expected_sha, matched in pool.map(_check_one, need_hash):
+                if matched:
+                    unchanged.append(rel_posix)
+                else:
+                    to_download.append({"path": rel_posix, "size": expected_size, "sha256": expected_sha})
+                    download_bytes += expected_size
+        to_download.sort(key=lambda x: x["path"])
+        unchanged.sort()
 
     to_delete: list[str] = []
     for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
@@ -494,12 +542,28 @@ def apply_staged_sync(
     files_stage = stage_root / "files"
     remote_files: dict[str, dict[str, Any]] = remote_manifest.get("files") or {}
 
-    _emit(5, f"Checking {len(plan['to_download'])} staged file(s)...")
+    to_dl = list(plan.get("to_download") or [])
+    _emit(5, f"Checking {len(to_dl)} staged file(s)...")
     # 1. Pre-flight check: verify every file in plan['to_download'] is staged and valid
-    for item in plan["to_download"]:
-        rel_posix = item["path"]
-        if not stage_has_verified_file(stage_root, rel_posix, int(item["size"]), str(item["sha256"])):
-            return False, f"Staged file missing or corrupt before apply: {rel_posix}"
+    if len(to_dl) > 1:
+        import concurrent.futures
+
+        def _check_staged(item: dict[str, Any]) -> str | None:
+            rp = item["path"]
+            if not stage_has_verified_file(stage_root, rp, int(item["size"]), str(item["sha256"])):
+                return rp
+            return None
+
+        workers = min(8, max(2, (os.cpu_count() or 4)), len(to_dl))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for bad_rel in pool.map(_check_staged, to_dl):
+                if bad_rel is not None:
+                    return False, f"Staged file missing or corrupt before apply: {bad_rel}"
+    else:
+        for item in to_dl:
+            rel_posix = item["path"]
+            if not stage_has_verified_file(stage_root, rel_posix, int(item["size"]), str(item["sha256"])):
+                return False, f"Staged file missing or corrupt before apply: {rel_posix}"
 
     if rollback_root.exists():
         shutil.rmtree(rollback_root, ignore_errors=True)
@@ -549,22 +613,51 @@ def apply_staged_sync(
                 except OSError:
                     break
 
-        # 6. Post-apply end-to-end verification of EVERY file in manifest
+        # 6. Post-apply verification: full SHA-256 on applied updates + presence/size check on untouched files
+        applied_set = {str(item["path"]) for item in to_dl}
+        to_hash_verify: list[tuple[str, Path, int, str]] = []
         total_verify = max(1, len(remote_files))
         last_verify_pct = -1
-        for idx, (rel_posix, meta) in enumerate(remote_files.items(), 1):
+        checked_stat = 0
+        for rel_posix, meta in remote_files.items():
             rel_p = validate_rel_posix(rel_posix)
             fp = root / rel_p
+            exp_sz = int(meta["size"])
             if not fp.is_file():
                 raise RuntimeError(f"Post-apply verification failed: missing {rel_posix}")
-            if fp.stat().st_size != int(meta["size"]):
+            if fp.stat().st_size != exp_sz:
                 raise RuntimeError(f"Post-apply verification failed: size mismatch {rel_posix}")
-            if sha256_file(fp).lower() != str(meta["sha256"]).lower():
-                raise RuntimeError(f"Post-apply verification failed: SHA-256 mismatch {rel_posix}")
-            pct = 35 + int((idx / total_verify) * 63)
-            if pct != last_verify_pct or idx == len(remote_files):
-                last_verify_pct = pct
-                _emit(pct, f"Verifying {idx}/{len(remote_files)} files...")
+            if rel_posix in applied_set:
+                to_hash_verify.append((rel_posix, fp, exp_sz, str(meta["sha256"]).lower()))
+            else:
+                checked_stat += 1
+
+        if len(to_hash_verify) > 1:
+            import concurrent.futures
+
+            def _verify_applied(item: tuple[str, Path, int, str]) -> str | None:
+                rp, fp, _sz, exp_sha = item
+                if sha256_file(fp).lower() != exp_sha:
+                    return rp
+                return None
+
+            workers = min(8, max(2, (os.cpu_count() or 4)), len(to_hash_verify))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx_h, bad_rp in enumerate(pool.map(_verify_applied, to_hash_verify), 1):
+                    if bad_rp is not None:
+                        raise RuntimeError(f"Post-apply verification failed: SHA-256 mismatch {bad_rp}")
+                    done_v = checked_stat + idx_h
+                    pct = 35 + int((done_v / total_verify) * 63)
+                    if pct != last_verify_pct or done_v == len(remote_files):
+                        last_verify_pct = pct
+                        _emit(pct, f"Verifying {done_v}/{len(remote_files)} files...")
+        else:
+            for idx_h, (rp, fp, _sz, exp_sha) in enumerate(to_hash_verify, 1):
+                if sha256_file(fp).lower() != exp_sha:
+                    raise RuntimeError(f"Post-apply verification failed: SHA-256 mismatch {rp}")
+                done_v = checked_stat + idx_h
+                pct = 35 + int((done_v / total_verify) * 63)
+                _emit(pct, f"Verifying {done_v}/{len(remote_files)} files...")
 
         _emit(100, "Sync applied and verified.")
 

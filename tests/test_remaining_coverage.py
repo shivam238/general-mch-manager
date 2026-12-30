@@ -1121,6 +1121,109 @@ class RemainingCoverageTests(unittest.TestCase):
             self.assertIn("pushing_cloud", op_seq)
             self.assertEqual(op_seq[-1], "idle")
 
+    def test_sync_plan_and_apply_cache_hit_and_parallel_scale_benchmark(self):
+        import time as _t
+        from utils import sync_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            dst = root / "dst"
+            (src / "mods").mkdir(parents=True)
+            (src / "world").mkdir(parents=True)
+            (dst / "mods").mkdir(parents=True)
+            (dst / "world").mkdir(parents=True)
+
+            # Create 1500 unchanged files + 3 updated files
+            for i in range(1500):
+                data = f"MOD_PAYLOAD_{i:04d}".encode("utf-8")
+                (src / "mods" / f"mod_{i:04d}.jar").write_bytes(data)
+                (dst / "mods" / f"mod_{i:04d}.jar").write_bytes(data)
+            (src / "world" / "level.dat").write_bytes(b"WORLD_NEW_A")
+            (src / "world" / "r.0.0.mca").write_bytes(b"CHUNK_NEW_B")
+            (src / "server.properties").write_text("motd=new\n", encoding="utf-8")
+            (dst / "world" / "level.dat").write_bytes(b"WORLD_OLD_A")
+            (dst / "server.properties").write_text("motd=old\n", encoding="utf-8")
+
+            m_src = sync_manifest.build_manifest(src)
+            m_dst_old = sync_manifest.build_manifest(dst)
+
+            # 1. With cached_manifest, compute_sync_plan hashes ONLY cache-miss candidates (never all 1500 cached mods!)
+            hashed_files = []
+            orig_sha = sync_manifest.sha256_file
+
+            def _track_sha(p, *a, **kw):
+                hashed_files.append(Path(p).name)
+                return orig_sha(p, *a, **kw)
+
+            with mock.patch.object(sync_manifest, "sha256_file", side_effect=_track_sha):
+                plan = sync_manifest.compute_sync_plan(m_src, dst, cached_manifest=m_dst_old)
+
+            self.assertEqual(len(plan["unchanged"]), 1500)
+            self.assertEqual(len(plan["to_download"]), 3)
+            self.assertLessEqual(len(hashed_files), 2, f"Expected near-zero hashes, saw {hashed_files}")
+
+            # 2. Stage the 3 changed files and run apply_staged_sync -> hashes ONLY those 3 updated files, not 1500!
+            tid = "xfer-scale-test"
+            stage_root = sync_manifest.staging_dir_for(dst, tid)
+            for item in plan["to_download"]:
+                sync_manifest.write_staged_file_from_stream(
+                    stage_root,
+                    item["path"],
+                    int(item["size"]),
+                    str(item["sha256"]),
+                    [(src / item["path"]).read_bytes()],
+                )
+
+            hashed_apply = []
+
+            def _track_apply_sha(p, *a, **kw):
+                hashed_apply.append(Path(p).name)
+                return orig_sha(p, *a, **kw)
+
+            t0 = _t.monotonic()
+            with mock.patch.object(sync_manifest, "sha256_file", side_effect=_track_apply_sha):
+                ok_a, msg_a = sync_manifest.apply_staged_sync(dst, tid, m_src, plan)
+            dt = _t.monotonic() - t0
+            self.assertTrue(ok_a, msg_a)
+            self.assertLess(dt, 3.0)
+            self.assertLessEqual(len(hashed_apply), 6)  # 3 pre-flight + 3 post-apply = 6 (NOT 3000!)
+            self.assertEqual((dst / "world" / "level.dat").read_bytes(), b"WORLD_NEW_A")
+            self.assertEqual((dst / "world" / "r.0.0.mca").read_bytes(), b"CHUNK_NEW_B")
+
+    def test_kick_and_leave_respect_authoritative_cloud_owner(self):
+        import mc_cli
+        from utils.cluster_state import load_cluster_config, save_cluster_config, save_ownership
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp) / "state"
+            srv = Path(tmp) / "srv"
+            srv.mkdir()
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}), \
+                 mock.patch("sys.stdout", io.StringIO()), \
+                 mock.patch("sys.stderr", io.StringIO()):
+                cfg = save_cluster_config({
+                    "enabled": True, "cluster_id": "cloud-smp", "node_id": "n2", "node_name": "N2",
+                    "cluster_secret": "h" * 64, "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "bkp"), "mc_port": 26569,
+                    "cloud_coordinator_url": "https://w.example",
+                    "cloud_blob_sas_url": "https://b.example/c?sig=1",
+                    "peers": {"n1": {"endpoints": ["127.0.0.1:1"]}, "n3": {"endpoints": ["127.0.0.1:2"]}},
+                })
+                # Local ownership stale as n2, but Cloud moved to n3 -> leave MUST succeed cleanly!
+                save_ownership({
+                    "cluster_id": "cloud-smp", "epoch": 2, "owner_id": "n2",
+                    "owner_name": "N2", "mc_state": "stopped", "transfer_state": "idle",
+                })
+                with mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(True, "OK", {"owner_id": "n3", "epoch": 3, "mc_state": "stopped", "sync_state": "synced"})), \
+                     mock.patch.object(mc_cli, "_post_signed_to_peer", return_value=(True, "ok")), \
+                     mock.patch.object(mc_cli, "remove_cloud_peer", return_value=(True, "ok", {})):
+                    # Still cannot kick active Cloud owner n3 without --force
+                    self.assertEqual(mc_cli.cmd_kick(cfg, "n3"), 1)
+                    # Can leave cleanly because Cloud ownership already moved to n3 (and is synced)
+                    self.assertEqual(mc_cli.cmd_leave(cfg), 0)
+                    self.assertFalse(load_cluster_config()["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

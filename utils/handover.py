@@ -601,7 +601,11 @@ def perform_handover_to_me(
 
         # Step 6: Compute incremental delta & download missing/changed files into staging
         progress(35, "Computing incremental file delta...")
-        plan = compute_sync_plan(manifest, cfg["server_dir"])
+        plan = compute_sync_plan(
+            manifest,
+            cfg["server_dir"],
+            cached_manifest=load_manifest_cache(manifest_stat_cache_path(cfg)),
+        )
         stage_root = staging_dir_for(cfg["server_dir"], transfer_id)
         stage_root.mkdir(parents=True, exist_ok=True)
 

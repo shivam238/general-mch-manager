@@ -904,9 +904,16 @@ def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int
         return 1
 
     own = load_ownership(cfg)
-    if own.get("owner_id") == pid and not force:
+    active_owner = str(own.get("owner_id") or "")
+    active_epoch = own.get("epoch")
+    if cloud_configured(cfg):
+        ok_cs, _, cs = fetch_cloud_state(cfg)
+        if ok_cs and cs.get("owner_id"):
+            active_owner = str(cs.get("owner_id") or "")
+            active_epoch = cs.get("epoch") or active_epoch
+    if active_owner == pid and not force:
         print(
-            f"[FAIL] '{pid}' currently holds active ownership (epoch {own.get('epoch')}).\n"
+            f"[FAIL] '{pid}' currently holds active ownership (epoch {active_epoch}).\n"
             "Take hosting back first ('mcserver on' or 'mcserver recover --confirm-peer-offline'), or pass --force.",
             file=sys.stderr,
         )
@@ -979,7 +986,16 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
     my_id = cfg["node_id"]
     own = load_ownership(cfg)
     peers = dict(cfg.get("peers") or {})
-    if cfg.get("enabled") and own.get("owner_id") == my_id and peers and not force_abandon:
+    still_sole_unsynced_owner = bool(cfg.get("enabled") and own.get("owner_id") == my_id and peers)
+    if still_sole_unsynced_owner and cloud_configured(cfg):
+        ok_cs, _, cs = fetch_cloud_state(cfg)
+        if ok_cs:
+            c_owner = str(cs.get("owner_id") or "")
+            c_mc = str(cs.get("mc_state") or "stopped")
+            c_sync = str(cs.get("sync_state") or "")
+            if (c_owner and c_owner != my_id) or (c_mc == "stopped" and c_sync == "synced"):
+                still_sole_unsynced_owner = False
+    if still_sole_unsynced_owner and not force_abandon:
         print(
             "[FAIL] You currently hold active server ownership.\n"
             "Have another friend run 'mcserver on' / 'mcserver handover' first so they have the latest world,\n"
