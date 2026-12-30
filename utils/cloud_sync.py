@@ -673,6 +673,7 @@ def push_server_to_cloud(
     cfg: dict[str, Any],
     *,
     backup_file: str = "",
+    allow_empty: bool = False,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Hash local server_dir, upload missing objects/<sha256>, upload manifest, mark DO synced."""
@@ -693,6 +694,19 @@ def push_server_to_cloud(
         progress_cb=lambda p, m: progress(5 + int(p * 0.2), m),
         cached_manifest=load_manifest_cache(cache_path),
     )
+    files_map = manifest.get("files") or {}
+    if not allow_empty:
+        if not files_map:
+            return False, "Refusing to push an empty server directory to Cloud (0 synced files).", {}
+        jar_name = str(cfg.get("server_jar") or "").strip()
+        has_jar = bool(jar_name and jar_name in files_map)
+        has_world = any(k.endswith("/level.dat") or k == "level.dat" for k in files_map)
+        if not has_jar and not has_world:
+            return (
+                False,
+                f"Refusing to push incomplete server directory to Cloud (missing '{jar_name or 'server.jar'}' and world/level.dat).",
+                {},
+            )
     save_manifest_cache(cache_path, manifest)
     manifest_sha = manifest["manifest_sha256"]
 

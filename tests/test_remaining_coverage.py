@@ -909,6 +909,49 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         mock_post.assert_called_once_with(cfg)
 
+    def test_refuse_empty_cloud_push_and_rollback_failed_start_lock(self):
+        import mc_cli
+        from utils import cloud_sync
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            srv.mkdir()
+            cfg = {
+                "enabled": True,
+                "node_id": "samyank-win11",
+                "node_name": "Samyank",
+                "server_dir": str(srv),
+                "backups_dir": str(Path(tmp) / "backups"),
+                "server_jar": "fabric-server-launch.jar",
+                "cloud_coordinator_url": "https://w.example",
+                "cloud_blob_sas_url": "https://b.example/c?sig=1",
+                "cluster_secret": "e" * 64,
+            }
+            # 1a. Empty directory refused
+            ok0, msg0, _ = cloud_sync.push_server_to_cloud(cfg)
+            self.assertFalse(ok0)
+            self.assertIn("empty", msg0.lower())
+
+            # 1b. Incomplete directory (e.g. only eula.txt, missing jar and level.dat) refused
+            (srv / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+            ok1, msg1, _ = cloud_sync.push_server_to_cloud(cfg)
+            self.assertFalse(ok1)
+            self.assertIn("incomplete", msg1.lower())
+
+            # 2. cmd_win_on rolls back Cloud 'running' lock when /v1/local/start fails
+            with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                 mock.patch.object(mc_cli, "_local_get", return_value=(500, {})), \
+                 mock.patch.object(mc_cli, "cmd_pre_start", return_value=0), \
+                 mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
+                 mock.patch.object(mc_cli, "_local_post", return_value=(500, {"ok": False, "msg": "Error: Unable to access jarfile fabric-server-launch.jar"})), \
+                 mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
+                 mock.patch.object(mc_cli, "mark_cloud_stopped", return_value=(True, "ok", {})) as mock_stop, \
+                 mock.patch("sys.stdout", io.StringIO()), \
+                 mock.patch("sys.stderr", io.StringIO()):
+                rc = mc_cli.cmd_win_on(cfg, ["local"])
+            self.assertEqual(rc, 1)
+            mock_stop.assert_called_once_with(cfg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

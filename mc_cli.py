@@ -327,8 +327,11 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                         return 1
                     print(format_status_row("ok", "Cloud Sync", msg_pull, msg_width=0) if ui_is_live() else f"[ OK ] {msg_pull}")
         elif c_epoch > 0 and c_owner == my_id and c_sync_state == "synced" and c_manifest:
-            # If we somehow missed a cloud update, pull if local doesn't have a world
-            if not (Path(cfg["server_dir"]).expanduser() / "world").is_dir():
+            # If we somehow missed a cloud update, pull if local doesn't have a world or jar
+            srv_p = Path(cfg["server_dir"]).expanduser()
+            jar_name = str(cfg.get("server_jar") or "").strip()
+            missing_jar = bool(jar_name and not (srv_p / jar_name).is_file())
+            if not (srv_p / "world").is_dir() or missing_jar:
                 if not ui_is_live():
                     print("[INFO] Restoring world from cloud...")
                 (ok_pull, msg_pull), _ = run_with_progress_box(
@@ -1033,6 +1036,24 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
     print()
 
 
+def _rollback_failed_cloud_start(cfg: dict[str, Any]) -> None:
+    """Release Cloud 'running' lock cleanly if local Minecraft failed immediately to boot."""
+    if not (cfg.get("enabled") and cloud_configured(cfg)):
+        return
+    try:
+        mark_cloud_stopped(cfg)
+    except Exception:
+        pass
+    try:
+        with cluster_mutex(timeout_seconds=5.0):
+            own = load_ownership(cfg)
+            own["mc_state"] = "stopped"
+            own["transfer_state"] = "idle"
+            save_ownership(own)
+    except Exception:
+        pass
+
+
 def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     skip_backup = False
     clean_args: list[str] = []
@@ -1147,6 +1168,7 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
         )
         if code != 200 or not resp.get("ok"):
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            _rollback_failed_cloud_start(cfg)
             return 1
         prov_res = resp.get("providers") or {}
         print_startup_summary(
@@ -1167,6 +1189,7 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     code, resp = _local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
     if code != 200 or not resp.get("ok"):
         print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+        _rollback_failed_cloud_start(cfg)
         return 1
 
     prov_res = resp.get("providers") or {}
@@ -1218,6 +1241,7 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
         (code, resp), elapsed_stop = run_with_live_box("MC SERVER • SHUTDOWN", _stop_call, _stop_rows)
         if code != 200 or not resp.get("ok"):
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            _rollback_failed_cloud_start(cfg)
             return 1
         playit_clean = _stop_systemd_playit_if_needed()
         print()
@@ -1262,6 +1286,7 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
         code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
         if code != 200 or not resp.get("ok"):
             print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            _rollback_failed_cloud_start(cfg)
             return 1
         playit_clean = _stop_systemd_playit_if_needed()
         if playit_clean:
