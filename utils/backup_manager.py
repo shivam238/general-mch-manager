@@ -134,8 +134,8 @@ def _tar_exclude_filter(rel_parts: tuple[str, ...]) -> bool:
     return False
 
 
-def verify_tar_backup(archive_path: str | Path) -> tuple[bool, str]:
-    """Verify .tar.gz backup using its .sha256 sidecar and full tar readability."""
+def verify_tar_backup(archive_path: str | Path, *, deep: bool = True) -> tuple[bool, str]:
+    """Verify .tar.gz backup using its .sha256 sidecar (and full tar stream when `deep=True`)."""
     archive = Path(archive_path)
     checksum_file = Path(f"{archive}.sha256")
     if not archive.is_file() or archive.stat().st_size <= 0:
@@ -158,9 +158,10 @@ def verify_tar_backup(archive_path: str | Path) -> tuple[bool, str]:
         actual = sha256_file(archive).lower()
         if actual != expected:
             return False, f"SHA-256 mismatch for {archive.name}"
-        with tarfile.open(archive, "r:gz") as tf:
-            for member in tf:
-                _ = member.name
+        if deep:
+            with tarfile.open(archive, "r:gz") as tf:
+                for member in tf:
+                    _ = member.name
         return True, "Verified"
     except Exception as e:
         return False, f"Backup verification failed: {e}"
@@ -490,10 +491,25 @@ def _read_tar_manifest(archive: Path, manifest_name: str) -> dict[str, Any] | No
 
 
 def _read_full_backup_index(archive: Path) -> dict[str, dict[str, Any]]:
-    """Read embedded file index from a full backup, or compute member SHA-256s for legacy full archives."""
+    """Read embedded file index from a full backup, or compute/cache member SHA-256s for legacy archives."""
     meta = _read_tar_manifest(archive, BACKUP_MANIFEST_NAME)
     if isinstance(meta, dict) and isinstance(meta.get("files"), dict):
         return dict(meta["files"])
+
+    cache_path = archive.with_name(f".{archive.name}.index.json")
+    try:
+        st = archive.stat()
+        if cache_path.is_file() and not cache_path.is_symlink():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and int(cached.get("size", -1)) == int(st.st_size)
+                and int(cached.get("mtime_ns", -1)) == int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                and isinstance(cached.get("files"), dict)
+            ):
+                return dict(cached["files"])
+    except Exception:
+        pass
 
     index: dict[str, dict[str, Any]] = {}
     with tarfile.open(archive, "r:gz") as tf:
@@ -513,6 +529,21 @@ def _read_full_backup_index(archive: Path) -> dict[str, dict[str, Any]]:
                     break
                 h.update(chunk)
             index[rel_posix] = {"sha256": h.hexdigest().lower(), "size": int(member.size), "mtime_ns": -1}
+
+    try:
+        st = archive.stat()
+        tmp_cache = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+        tmp_cache.write_text(
+            json.dumps({
+                "size": int(st.st_size),
+                "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+                "files": index,
+            }, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp_cache, cache_path)
+    except Exception:
+        pass
     return index
 
 
@@ -522,7 +553,7 @@ def _protected_full_base_names(backup_path: Path) -> set[str]:
     for diff_arc in backup_path.glob(f"{DIFF_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"):
         if not diff_arc.is_file():
             continue
-        ok, _ = verify_tar_backup(diff_arc)
+        ok, _ = verify_tar_backup(diff_arc, deep=False)
         if not ok:
             continue
         meta = _read_tar_manifest(diff_arc, DIFF_MANIFEST_NAME)
@@ -544,7 +575,7 @@ def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> No
     for archive in reversed(archives):
         if not archive.is_file():
             continue
-        ok, _ = verify_tar_backup(archive)
+        ok, _ = verify_tar_backup(archive, deep=False)
         if not ok:
             continue
         if kept < keep:
@@ -554,6 +585,7 @@ def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> No
             continue
         archive.unlink(missing_ok=True)
         Path(f"{archive}.sha256").unlink(missing_ok=True)
+        archive.with_name(f".{archive.name}.index.json").unlink(missing_ok=True)
 
 
 def prune_tar_backups(backup_dir: str | Path, keep: int = 10) -> None:
@@ -603,7 +635,7 @@ def _find_latest_verified_full(backup_path: Path) -> Path | None:
         reverse=True,
     )
     for cand in fulls:
-        ok, _ = verify_tar_backup(cand)
+        ok, _ = verify_tar_backup(cand, deep=False)
         if ok:
             return cand
     return None
@@ -765,10 +797,11 @@ def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> 
         candidates.extend(("delta", a) for a in p.glob(f"{DELTA_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}"))
     candidates.sort(key=lambda item: item[1].stat().st_mtime if item[1].exists() else 0.0, reverse=True)
     out: List[Dict[str, Any]] = []
+    verified_cache: dict[str, tuple[bool, str]] = {}
     for kind, a in candidates:
         if not a.is_file():
             continue
-        verified, reason = verify_tar_backup(a)
+        verified, reason = verified_cache.setdefault(a.name, verify_tar_backup(a, deep=False))
         row: Dict[str, Any] = {
             "name": a.name,
             "path": str(a),
@@ -783,7 +816,8 @@ def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> 
             meta = _read_tar_manifest(a, DIFF_MANIFEST_NAME) or {}
             base_name = str(meta.get("base_archive") or "").strip()
             row["base_archive"] = base_name
-            row["base_verified"] = bool(base_name and verify_tar_backup(p / base_name)[0])
+            b_ok = verified_cache.setdefault(base_name, verify_tar_backup(p / base_name, deep=False))[0] if base_name else False
+            row["base_verified"] = bool(b_ok)
         out.append(row)
     return out
 
