@@ -463,6 +463,58 @@ class RemainingCoverageTests(unittest.TestCase):
             ["sudo", "systemctl", "stop", "playit.service"],
         ])
 
+    def test_console_separate_window_launch_and_fallback(self):
+        import mc_cli
+
+        cfg = {
+            "node_id": "shivam-fedora",
+            "cluster_id": "darkeeidea-smp",
+            "profile_name": "darkeeidea-smp",
+            "allow_console": True,
+            "agent_port": 19999,
+        }
+        launched = []
+
+        def fake_popen(cmd, **_kwargs):
+            launched.append(cmd)
+            p = mock.Mock()
+            p.poll.return_value = 0
+            return p
+
+        with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
+             mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
+             mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Done!"]})), \
+             mock.patch.object(mc_cli, "find_profile", return_value={"profile": "darkeeidea-smp"}), \
+             mock.patch.object(mc_cli.os, "name", "posix"), \
+             mock.patch.object(mc_cli.shutil, "which", side_effect=lambda b: "/usr/bin/ptyxis" if b == "ptyxis" else None), \
+             mock.patch.object(mc_cli.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(mc_cli.time, "sleep", return_value=None), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+            rc = mc_cli.cmd_win_console(cfg, force_window=True)
+
+        self.assertEqual(rc, 0)
+        self.assertIn("Opened Minecraft console in a new window", buf.getvalue())
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(launched[0][:4], ["/usr/bin/ptyxis", "--new-window", "-T", "Minecraft Console (darkeeidea-smp)"])
+        self.assertIn("--server", launched[0])
+        self.assertIn("--inline", launched[0])
+        self.assertIn("--pause-on-stop", launched[0])
+
+        # Fallback inline when no GUI terminal emulator exists
+        with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
+             mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
+             mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Server ready"]})), \
+             mock.patch.object(mc_cli.os, "name", "posix"), \
+             mock.patch.object(mc_cli.shutil, "which", return_value=None), \
+             mock.patch("sys.stdin", io.StringIO(".detach\n")), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as buf_fb:
+            rc_fb = mc_cli.cmd_win_console(cfg, force_window=True)
+
+        self.assertEqual(rc_fb, 0)
+        self.assertIn("Could not open separate console window", buf_fb.getvalue())
+        self.assertIn("Server ready", buf_fb.getvalue())
+        self.assertIn("Detached from console", buf_fb.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

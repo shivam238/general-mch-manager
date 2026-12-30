@@ -1371,7 +1371,82 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
     return 0
 
 
-def cmd_win_console(cfg: dict[str, Any]) -> int:
+def _build_console_child_cmd(cfg: dict[str, Any], *, server_override: str = "") -> tuple[list[str], dict[str, str]]:
+    py_exe = sys.executable
+    if os.name == "nt" and py_exe.lower().endswith("pythonw.exe"):
+        pe = Path(py_exe).with_name("python.exe")
+        if pe.is_file():
+            py_exe = str(pe)
+    cmd = [py_exe, str(Path(__file__).resolve())]
+    prof_name = str(server_override or cfg.get("profile_name") or "").strip()
+    if prof_name and find_profile(prof_name):
+        cmd.extend(["--server", prof_name])
+    cmd.extend(["console", "--inline", "--pause-on-stop"])
+    env = os.environ.copy()
+    env["MC_CLUSTER_STATE_DIR"] = str(get_cluster_state_dir().resolve())
+    return cmd, env
+
+
+def _open_console_window(cfg: dict[str, Any], *, server_override: str = "") -> tuple[bool, str]:
+    title = f"Minecraft Console ({cfg.get('cluster_id') or cfg.get('profile_name') or 'mcserver'})"
+    child_cmd, child_env = _build_console_child_cmd(cfg, server_override=server_override)
+
+    if os.name == "nt":
+        try:
+            cflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+            subprocess.Popen(
+                child_cmd,
+                cwd=str(Path(__file__).resolve().parent),
+                env=child_env,
+                creationflags=cflags,
+            )
+            return True, "Windows console window launched"
+        except Exception as e:
+            return False, str(e)
+
+    candidates: list[tuple[str, list[str]]] = [
+        ("ptyxis", ["--new-window", "-T", title, "--", *child_cmd]),
+        ("gnome-terminal", [f"--title={title}", "--", *child_cmd]),
+        ("kgx", ["--title", title, "-e", *child_cmd]),
+        ("konsole", ["-p", f"tabtitle={title}", "-e", *child_cmd]),
+        ("xfce4-terminal", ["--title", title, "-x", *child_cmd]),
+        ("mate-terminal", ["--title", title, "-x", *child_cmd]),
+        ("kitty", ["--title", title, *child_cmd]),
+        ("alacritty", ["--title", title, "-e", *child_cmd]),
+        ("xterm", ["-T", title, "-e", *child_cmd]),
+    ]
+    for bin_name, extra_args in candidates:
+        exe = shutil.which(bin_name)
+        if not exe:
+            continue
+        try:
+            proc = subprocess.Popen(
+                [exe, *extra_args],
+                cwd=str(Path(__file__).resolve().parent),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            time.sleep(0.2)
+            rc = proc.poll()
+            if rc is not None and rc != 0:
+                continue
+            return True, f"Opened in {bin_name}"
+        except Exception:
+            continue
+    return False, "No supported GUI terminal emulator found"
+
+
+def cmd_win_console(
+    cfg: dict[str, Any],
+    *,
+    inline: bool = False,
+    force_window: bool = False,
+    pause_on_stop: bool = False,
+    server_override: str = "",
+) -> int:
     if not is_console_allowed(cfg):
         print("[FAIL] Console access is disabled on this host.", file=sys.stderr)
         return 1
@@ -1383,12 +1458,31 @@ def cmd_win_console(cfg: dict[str, Any]) -> int:
         print("[FAIL] Minecraft server is not running.", file=sys.stderr)
         return 1
 
+    has_gui = (os.name == "nt") or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    want_window = (not inline) and (force_window or (has_gui and sys.stdin.isatty() and sys.stdout.isatty()))
+    if want_window:
+        ok_win, msg_win = _open_console_window(cfg, server_override=server_override)
+        if ok_win:
+            print("[ OK ] Opened Minecraft console in a new window (close or '.detach' anytime — server stays running).")
+            return 0
+        print(f"[WARN] Could not open separate console window ({msg_win}); attaching inline.")
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(
+                f"Minecraft Console ({cfg.get('cluster_id') or cfg.get('profile_name') or 'mcserver'})"
+            )
+        except Exception:
+            pass
+
     print("========== MINECRAFT CONSOLE (type commands; Ctrl+C or '.detach' to exit console) ==========")
     seen = list(st.get("logs") or [])
     for line in seen:
         print(line)
 
     stop_evt = threading.Event()
+    server_stopped_evt = threading.Event()
 
     def _poll() -> None:
         nonlocal seen
@@ -1397,6 +1491,7 @@ def cmd_win_console(cfg: dict[str, Any]) -> int:
                 c, d = _local_get(cfg, "/v1/local/console/logs?n=150", timeout=2.5)
                 if c != 200 or not d.get("running"):
                     print("\n[INFO] Minecraft server stopped.")
+                    server_stopped_evt.set()
                     stop_evt.set()
                     break
                 cur = list(d.get("logs") or [])
@@ -1430,7 +1525,13 @@ def cmd_win_console(cfg: dict[str, Any]) -> int:
         pass
     finally:
         stop_evt.set()
-    print("\nDetached from console (server continues running).")
+    if pause_on_stop and server_stopped_evt.is_set() and sys.stdin.isatty():
+        try:
+            input("\nPress Enter to close console window...")
+        except Exception:
+            pass
+    else:
+        print("\nDetached from console (server continues running).")
     return 0
 
 
@@ -1953,7 +2054,16 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     if cmd == "restore":
         return cmd_win_restore(cfg, rest)
     if cmd == "console":
-        return cmd_win_console(cfg)
+        inline = any(a in ("--inline", "--here", "--attach") for a in rest)
+        force_win = any(a in ("--window", "--new-window") for a in rest)
+        pause_exit = ("--pause-on-stop" in rest)
+        return cmd_win_console(
+            cfg,
+            inline=inline,
+            force_window=force_win,
+            pause_on_stop=pause_exit,
+            server_override=server_override,
+        )
 
     print(f"Unknown command: {' '.join(args)}", file=sys.stderr)
     print_win_help(cfg)

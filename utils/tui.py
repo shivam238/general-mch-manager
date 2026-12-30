@@ -773,7 +773,7 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
         ("mcserver status", "Show local server, ports, cloud lock & peer agent state"),
     ]
     if allow_console:
-        monitor.append(("mcserver console", "Attach to live Minecraft server console"))
+        monitor.append(("mcserver console", "Open live Minecraft console in a new window"))
     monitor.append(("mcserver help", "Show this command reference"))
 
     sync_bkp = [
