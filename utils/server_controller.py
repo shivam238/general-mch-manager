@@ -259,7 +259,27 @@ class ServerController:
             if (stdin := proc.stdin) is not None:
                 stdin.write("\nstop\n")
                 stdin.flush()
-            proc.wait(timeout=max(10.0, float(timeout_seconds)))
+            deadline = time.monotonic() + max(10.0, float(timeout_seconds))
+            is_win = platform.system() == "Windows"
+            pause_sent = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if is_win and not pause_sent:
+                    recent = " ".join(self._recent_logs()).lower()
+                    if "press any key to continue" in recent:
+                        try:
+                            if (stdin := proc.stdin) is not None:
+                                stdin.write("\n")
+                                stdin.flush()
+                            pause_sent = True
+                        except Exception:
+                            pass
+                try:
+                    proc.wait(timeout=min(0.5, max(0.05, deadline - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         except Exception:
             if not force_kill_on_timeout:
                 return False

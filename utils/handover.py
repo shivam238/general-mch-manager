@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import platform
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -226,9 +228,9 @@ def handle_handover_prepare(
         own["joining_addresses"] = {}
         save_ownership(own)
 
-        # Create verified backup before transferring hosting
+        # Create fast incremental/differential safety backup before transferring hosting
         try:
-            backup_archive = backup_manager.create_verified_tar_backup(
+            bkp_res = backup_manager.create_handover_safety_backup(
                 cfg["server_dir"],
                 cfg["backups_dir"],
                 keep=int(cfg.get("backup_retention", 10)),
@@ -257,10 +259,17 @@ def handle_handover_prepare(
         manifest_cache = Path(cfg["backups_dir"]).parent / ".mc-last-manifest.json"
         manifest_cache.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
 
+        backup_archive = bkp_res.get("archive")
+        backup_name = (
+            backup_archive.name
+            if backup_archive is not None
+            else str(bkp_res.get("base_archive") or own.get("last_backup_file") or "")
+        )
         own["transfer_state"] = "transferring"
-        own["last_backup_file"] = backup_archive.name
+        if backup_name:
+            own["last_backup_file"] = backup_name
         own["last_manifest_sha256"] = manifest["manifest_sha256"]
-        append_history(own, "handover_prepared", f"to={requester_id} backup={backup_archive.name}")
+        append_history(own, "handover_prepared", f"to={requester_id} backup={backup_name or 'unchanged'}")
         save_ownership(own)
 
         return 200, {
@@ -269,7 +278,7 @@ def handle_handover_prepare(
             "epoch": cur_epoch,
             "owner_id": my_id,
             "owner_name": cfg["node_name"],
-            "backup_file": backup_archive.name,
+            "backup_file": backup_name,
             "manifest": manifest,
         }
 
@@ -384,6 +393,17 @@ def _signed_post(
     return r.status_code, data
 
 
+_dl_thread_local = threading.local()
+
+
+def _get_download_client():
+    sess = getattr(_dl_thread_local, "session", None)
+    if sess is None and requests is not None and hasattr(requests, "Session"):
+        sess = requests.Session()
+        _dl_thread_local.session = sess
+    return sess if sess is not None else requests
+
+
 def _download_file_verified(
     cfg: dict[str, Any],
     endpoint: str,
@@ -401,7 +421,8 @@ def _download_file_verified(
     body = json.dumps({"path": rel_posix}, separators=(",", ":")).encode("utf-8")
     headers = sign_cluster_headers(cfg["cluster_secret"], "POST", path, body, sender_id=cfg["node_id"])
     headers["Content-Type"] = "application/json"
-    with requests.post(f"http://{endpoint}{path}", data=body, headers=headers, stream=True, timeout=timeout) as r:
+    client = _get_download_client()
+    with client.post(f"http://{endpoint}{path}", data=body, headers=headers, stream=True, timeout=timeout) as r:
         if r.status_code != 200:
             raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code}): {r.text[:200]}")
         write_staged_file_from_stream(
@@ -556,8 +577,8 @@ def perform_handover_to_me(
         ):
             reuse_tid = str(p_own["transfer_id"])
 
-        # Step 3-5: Prepare on current owner (stop MC, confirm Java exit, backup, manifest)
-        progress(15, f"Stopping Minecraft on '{owner_id}', backing up, and hashing server files...")
+        # Step 3-5: Prepare on current owner (stop MC, confirm Java exit, fast safety backup, manifest)
+        progress(15, f"Stopping '{owner_id}' & preparing delta manifest...")
         status_code, prep = _signed_post(
             cfg,
             endpoint,
@@ -587,26 +608,42 @@ def perform_handover_to_me(
         to_dl = plan["to_download"]
         total_dl_bytes = max(1, int(plan["download_bytes"]))
         done_bytes = 0
+        done_count = 0
+        last_pct = -1
+        dl_lock = threading.Lock()
         progress(
             40,
             f"Syncing {len(to_dl)} changed file(s) ({round(plan['download_bytes'] / (1024 * 1024), 2)} MB), "
             f"{len(plan['unchanged'])} unchanged...",
         )
 
-        try:
-            for idx, item in enumerate(to_dl, 1):
-                _download_file_verified(
-                    cfg,
-                    endpoint,
-                    stage_root,
-                    item["path"],
-                    int(item["size"]),
-                    str(item["sha256"]),
-                )
+        def _fetch_one(item: dict[str, Any]) -> None:
+            nonlocal done_bytes, done_count, last_pct
+            _download_file_verified(
+                cfg,
+                endpoint,
+                stage_root,
+                item["path"],
+                int(item["size"]),
+                str(item["sha256"]),
+            )
+            with dl_lock:
                 done_bytes += int(item["size"])
+                done_count += 1
                 pct = 40 + int((done_bytes / total_dl_bytes) * 40)
-                if idx % 10 == 0 or idx == len(to_dl):
-                    progress(pct, f"Downloaded & verified {idx}/{len(to_dl)} file(s)...")
+                if pct != last_pct or done_count == len(to_dl):
+                    last_pct = pct
+                    progress(pct, f"Downloaded & verified {done_count}/{len(to_dl)} file(s)...")
+
+        try:
+            if len(to_dl) > 1:
+                workers = min(8, len(to_dl))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [pool.submit(_fetch_one, item) for item in to_dl]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+            elif to_dl:
+                _fetch_one(to_dl[0])
         except Exception as e:
             # Do NOT discard staging so next retry can resume already-verified files!
             return (

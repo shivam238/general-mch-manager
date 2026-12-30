@@ -286,12 +286,17 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                 if not ok_rsv:
                     print(f"[FAIL] {msg_rsv}", file=sys.stderr)
                     return 1
-                print(f"[INFO] Minecraft is currently running on {c_owner_name} ({c_owner}). Starting safe live handover...")
-                ok_h, msg_h, new_own = perform_handover_to_me(
-                    cfg,
-                    expected_owner_id=c_owner,
-                    progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
-                    backup_mode=("off" if skip_backup else None),
+                if not ui_is_live():
+                    print(f"[INFO] Minecraft is currently running on {c_owner_name} ({c_owner}). Starting safe live handover...")
+                (ok_h, msg_h, new_own), _ = run_with_progress_box(
+                    f"MC SERVER • HANDOVER ({c_owner_name} -> {cfg['node_name']})",
+                    lambda cb: perform_handover_to_me(
+                        cfg,
+                        expected_owner_id=c_owner,
+                        progress_cb=cb,
+                        backup_mode=("off" if skip_backup else None),
+                    ),
+                    label="Live Handover",
                 )
                 if not ok_h:
                     print(f"[FAIL] {msg_h}", file=sys.stderr)
@@ -299,7 +304,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                 if new_own.get("last_manifest_sha256"):
                     c_manifest = str(new_own["last_manifest_sha256"])
                 skip_peer_poll = c_owner
-                print(f"[ OK ] {msg_h}")
+                print(format_status_row("ok", "Live Handover", msg_h, msg_width=0) if ui_is_live() else f"[ OK ] {msg_h}")
             elif c_sync_state != "synced" or not c_manifest:
                 # Previous owner stopped without finishing cloud upload; try P2P handover if reachable
                 ok_p, _, _ = query_peer_status(cfg, c_owner, timeout=4.0)
@@ -519,28 +524,32 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
         save_ownership(own)
 
     if cloud_configured(cfg):
-        mark_cloud_stopped(cfg)
-        if not ui_is_live():
-            print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
-        (ok_push, msg_push, cstate), push_s = run_with_progress_box(
-            "MC SERVER • CLOUD SYNC",
-            lambda cb: push_server_to_cloud(cfg, backup_file=str(own.get("last_backup_file") or ""), progress_cb=cb),
-            label="Cloud Upload",
-        )
-        if not ok_push:
-            print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
-            print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
-            return 1
-        with cluster_mutex(timeout_seconds=10.0):
-            own2 = load_ownership(cfg)
-            own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
-            own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
-            save_ownership(own2)
-        if ui_is_live():
-            print(format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
-            print()
-        else:
-            print(f"[ OK ] {msg_push}")
+        _set_local_operation(cfg, "pushing_cloud", "Uploading updated server to Cloud")
+        try:
+            mark_cloud_stopped(cfg)
+            if not ui_is_live():
+                print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
+            (ok_push, msg_push, cstate), push_s = run_with_progress_box(
+                "MC SERVER • CLOUD SYNC",
+                lambda cb: push_server_to_cloud(cfg, backup_file=str(own.get("last_backup_file") or ""), progress_cb=cb),
+                label="Cloud Upload",
+            )
+            if not ok_push:
+                print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
+                print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
+                return 1
+            with cluster_mutex(timeout_seconds=10.0):
+                own2 = load_ownership(cfg)
+                own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
+                own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
+                save_ownership(own2)
+            if ui_is_live():
+                print(format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
+                print()
+            else:
+                print(f"[ OK ] {msg_push}")
+        finally:
+            _set_local_operation(cfg, "idle")
     return 0
 
 
@@ -1306,96 +1315,100 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
     was_running = bool(code_st == 200 and (st.get("managed_running") or (st.get("runtime") or {}).get("running")))
     uptime_s = int(st.get("uptime_s") or 0) if code_st == 200 else 0
 
-    if was_running and ui_is_live():
-        def _stop_call() -> tuple[int, dict[str, Any]]:
-            return _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+    _set_local_operation(cfg, "stopping", "Stopping Minecraft server...")
+    try:
+        if was_running and ui_is_live():
+            def _stop_call() -> tuple[int, dict[str, Any]]:
+                return _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
 
-        def _stop_rows(el: float, tick: int) -> list[str]:
-            st_kind = "warn_spin" if el > 20 else "spin"
-            msg = "Saving chunks & stopping..." if el <= 20 else "Saving worlds (slow)..."
-            return [
-                format_status_row(st_kind, "Minecraft Server", msg, tick=tick),
-                format_status_row("spin", "Providers", "Stopping providers (TS preserved)...", tick=tick),
-            ]
+            def _stop_rows(el: float, tick: int) -> list[str]:
+                st_kind = "warn_spin" if el > 20 else "spin"
+                msg = "Saving chunks & stopping..." if el <= 20 else "Saving worlds (slow)..."
+                return [
+                    format_status_row(st_kind, "Minecraft Server", msg, tick=tick),
+                    format_status_row("spin", "Providers", "Stopping providers (TS preserved)...", tick=tick),
+                ]
 
-        (code, resp), elapsed_stop = run_with_live_box("MC SERVER • SHUTDOWN", _stop_call, _stop_rows)
-        if code != 200 or not resp.get("ok"):
-            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-            _rollback_failed_cloud_start(cfg)
-            return 1
-        playit_clean = _stop_systemd_playit_if_needed()
-        print()
-        print(format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s", msg_width=0))
-        if playit_clean:
-            print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)", msg_width=0))
-        else:
-            print(format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
-    else:
-        if not was_running:
-            code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=60.0)
+            (code, resp), elapsed_stop = run_with_live_box("MC SERVER • SHUTDOWN", _stop_call, _stop_rows)
             if code != 200 or not resp.get("ok"):
                 print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                _rollback_failed_cloud_start(cfg)
                 return 1
             playit_clean = _stop_systemd_playit_if_needed()
-            if ui_is_live():
-                print()
-                print(format_status_row("skip", "Minecraft Server", "Already stopped", msg_width=0))
-                if playit_clean:
-                    print(format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)", msg_width=0))
-                else:
-                    print(format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
-                print()
+            print()
+            print(format_status_row("ok", "Minecraft Server", "Saved & stopped safely", f"{elapsed_stop:.2f}s", msg_width=0))
+            if playit_clean:
+                print(format_status_row("ok", "Providers", "Stopped (personal Tailscale preserved)", msg_width=0))
             else:
-                if playit_clean:
-                    print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
-                else:
-                    print("\n[WARN] Minecraft is already stopped, but playit.service is still running.")
-            if cfg.get("enabled") and cloud_configured(cfg):
-                ok_cs, _msg_cs, cs = fetch_cloud_state(cfg)
-                if (
-                    ok_cs
-                    and str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
-                    and (str(cs.get("mc_state") or "") == "running" or str(cs.get("sync_state") or "") != "synced")
-                ):
-                    print("[INFO] Cloud still marks your session as running/dirty — syncing & releasing Cloud lock...")
-                    return cmd_post_stop(cfg)
-            return 0
-
-        print("\n========== SHUTDOWN ==========")
-        print("Sending graceful save-all + stop to Minecraft...")
-        code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
-        if code != 200 or not resp.get("ok"):
-            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-            _rollback_failed_cloud_start(cfg)
-            return 1
-        playit_clean = _stop_systemd_playit_if_needed()
-        if playit_clean:
-            print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+                print(format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
         else:
-            print("[WARN] Minecraft stopped safely, but playit.service is still running (personal Tailscale preserved).")
-
-    backup_name = ""
-    if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and sys.stdin.isatty():
-        default_yes = uptime_s >= 3600
-        default_ch = "Y" if default_yes else "N"
-        ans = input(f"Create verified local backup (changes-only)? [Y/N] (default {default_ch}): ").strip().upper() or default_ch
-        if ans == "Y":
-            print("Creating verified backup...")
-            b_code, b_resp = _local_post(cfg, "/v1/local/backup", {"mode": "diff"}, timeout=600.0)
-            if b_code == 200 and b_resp.get("ok"):
-                backup_name = str(b_resp.get("name") or "")
-                if backup_name:
-                    print(f"[ OK ] Verified backup created: {backup_name}")
+            if not was_running:
+                code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=60.0)
+                if code != 200 or not resp.get("ok"):
+                    print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                    return 1
+                playit_clean = _stop_systemd_playit_if_needed()
+                if ui_is_live():
+                    print()
+                    print(format_status_row("skip", "Minecraft Server", "Already stopped", msg_width=0))
+                    if playit_clean:
+                        print(format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)", msg_width=0))
+                    else:
+                        print(format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
+                    print()
                 else:
-                    print(f"[ OK ] {b_resp.get('msg') or 'No changes since last Full backup.'}")
-            else:
-                print(f"[WARN] Backup failed: {b_resp.get('msg')}")
+                    if playit_clean:
+                        print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
+                    else:
+                        print("\n[WARN] Minecraft is already stopped, but playit.service is still running.")
+                if cfg.get("enabled") and cloud_configured(cfg):
+                    ok_cs, _msg_cs, cs = fetch_cloud_state(cfg)
+                    if (
+                        ok_cs
+                        and str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
+                        and (str(cs.get("mc_state") or "") == "running" or str(cs.get("sync_state") or "") != "synced")
+                    ):
+                        print("[INFO] Cloud still marks your session as running/dirty — syncing & releasing Cloud lock...")
+                        return cmd_post_stop(cfg)
+                return 0
 
-    if was_running:
-        rc_post = cmd_post_stop(cfg)
-        if rc_post != 0:
-            return rc_post
-    return 0
+            print("\n========== SHUTDOWN ==========")
+            print("Sending graceful save-all + stop to Minecraft...")
+            code, resp = _local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+            if code != 200 or not resp.get("ok"):
+                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                _rollback_failed_cloud_start(cfg)
+                return 1
+            playit_clean = _stop_systemd_playit_if_needed()
+            if playit_clean:
+                print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+            else:
+                print("[WARN] Minecraft stopped safely, but playit.service is still running (personal Tailscale preserved).")
+
+        backup_name = ""
+        if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and sys.stdin.isatty():
+            default_yes = uptime_s >= 3600
+            default_ch = "Y" if default_yes else "N"
+            ans = input(f"Create verified local backup (changes-only)? [Y/N] (default {default_ch}): ").strip().upper() or default_ch
+            if ans == "Y":
+                print("Creating verified backup...")
+                b_code, b_resp = _local_post(cfg, "/v1/local/backup", {"mode": "diff"}, timeout=600.0)
+                if b_code == 200 and b_resp.get("ok"):
+                    backup_name = str(b_resp.get("name") or "")
+                    if backup_name:
+                        print(f"[ OK ] Verified backup created: {backup_name}")
+                    else:
+                        print(f"[ OK ] {b_resp.get('msg') or 'No changes since last Full backup.'}")
+                else:
+                    print(f"[WARN] Backup failed: {b_resp.get('msg')}")
+
+        if was_running:
+            rc_post = cmd_post_stop(cfg)
+            if rc_post != 0:
+                return rc_post
+        return 0
+    finally:
+        _set_local_operation(cfg, "idle")
 
 
 def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
@@ -2179,10 +2192,14 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         if c_owner and c_owner != cfg["node_id"] and cstate.get("sync_state") == "synced" and "--force-seed" not in rest:
             print(f"[FAIL] Cloud already holds synced state from '{c_owner}'. Use 'mcserver on' to pull, or '--force-seed' if you are intentionally seeding.", file=sys.stderr)
             return 1
-        ok_p, msg_p, cstate2 = push_server_to_cloud(
-            cfg,
-            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
-        )
+        _set_local_operation(cfg, "pushing_cloud", "Pushing server state to Cloud")
+        try:
+            ok_p, msg_p, cstate2 = push_server_to_cloud(
+                cfg,
+                progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+            )
+        finally:
+            _set_local_operation(cfg, "idle")
         if not ok_p:
             print(f"[FAIL] {msg_p}", file=sys.stderr)
             return 1

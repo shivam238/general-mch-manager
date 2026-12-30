@@ -312,7 +312,7 @@ class RemainingCoverageTests(unittest.TestCase):
                 cfg = save_cluster_config({
                     "enabled": True, "node_id": "node-a", "node_name": "NodeA",
                     "cluster_secret": "e" * 64, "server_dir": str(srv),
-                    "backups_dir": str(Path(tmp) / "bkp"),
+                    "backups_dir": str(Path(tmp) / "bkp"), "mc_port": 26567,
                     "peers": {"node-b": {"endpoints": ["127.0.0.1:1"]}, "node-c": {"endpoints": ["127.0.0.1:2"]}},
                 })
                 save_ownership({
@@ -1043,6 +1043,83 @@ class RemainingCoverageTests(unittest.TestCase):
             self.assertEqual(len({len(ln) for ln in st_lines}), 1)
             self.assertIn("SYNCING/STARTING (Cloud Download (Shivam), 9m 28s)", "".join(st_lines))
             self.assertIn("Cloud Lease:", plain_st)
+
+    def test_fast_handover_safety_backup_and_off_operation_lease(self):
+        import tarfile
+        import mc_cli
+        from utils import backup_manager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "server"
+            bkp = root / "backups"
+            (srv / "world").mkdir(parents=True)
+            (srv / "mods").mkdir(parents=True)
+            (srv / "config").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"WORLD_V1")
+            (srv / "mods" / "heavy-mod.jar").write_bytes(b"M" * 4096)
+            (srv / "config" / "voicechat.toml").write_text("port=24454\n", encoding="utf-8")
+            (srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+
+            # 1. No full base yet + total > threshold => fast world+config delta (skips heavy mod jar!)
+            res1 = backup_manager.create_handover_safety_backup(
+                srv, bkp, keep=5, full_threshold_bytes=512
+            )
+            self.assertEqual(res1["kind"], "delta")
+            arc1 = res1["archive"]
+            self.assertIsNotNone(arc1)
+            self.assertTrue(arc1.name.startswith(backup_manager.DELTA_BACKUP_PREFIX))
+            with tarfile.open(arc1, "r:gz") as tf:
+                names = {m.name.lstrip("./") for m in tf.getmembers()}
+            self.assertIn("world/level.dat", names)
+            self.assertIn("config/voicechat.toml", names)
+            self.assertNotIn("mods/heavy-mod.jar", names)
+
+            # Mutate world then verify restore_tar_backup restores world cleanly from handover delta
+            (srv / "world" / "level.dat").write_bytes(b"WORLD_CORRUPTED")
+            ok_r, msg_r = backup_manager.restore_tar_backup(arc1, srv)
+            self.assertTrue(ok_r, msg_r)
+            self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"WORLD_V1")
+
+            # 2. When Full baseline exists => creates fast diff backup on changed world only
+            full_arc = backup_manager.create_verified_tar_backup(srv, bkp, keep=5)
+            self.assertTrue(full_arc.is_file())
+            (srv / "world" / "level.dat").write_bytes(b"WORLD_V2_MODIFIED")
+            res2 = backup_manager.create_handover_safety_backup(srv, bkp, keep=5)
+            self.assertEqual(res2["kind"], "diff")
+            self.assertTrue(res2["archive"].name.startswith(backup_manager.DIFF_BACKUP_PREFIX))
+
+            # 3. cmd_win_off broadcasts stopping -> pushing_cloud -> idle cleanly
+            cfg = {
+                "enabled": True,
+                "cluster_id": "darkeeidea-smp",
+                "mc_port": 26568,
+                "node_id": "samyank-win11",
+                "node_name": "Samyank",
+                "server_dir": str(srv),
+                "backups_dir": str(bkp),
+                "server_jar": "fabric-server-launch.jar",
+                "cloud_coordinator_url": "https://w.example",
+                "cloud_blob_sas_url": "https://b.example/c?sig=1",
+                "cluster_secret": "g" * 64,
+            }
+            op_seq = []
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(root / "state")}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                 mock.patch.object(mc_cli, "_local_get", return_value=(200, {"managed_running": True, "runtime": {"running": True}, "uptime_s": 50})), \
+                 mock.patch.object(mc_cli, "_local_post", return_value=(200, {"ok": True})), \
+                 mock.patch.object(mc_cli, "_set_local_operation", side_effect=lambda _c, s, *a, **k: op_seq.append(s)), \
+                 mock.patch.object(mc_cli, "_stop_systemd_playit_if_needed", return_value=True), \
+                 mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
+                 mock.patch.object(mc_cli, "mark_cloud_stopped", return_value=(True, "ok", {})), \
+                 mock.patch.object(mc_cli, "push_server_to_cloud", return_value=(True, "ok", {"epoch": 50, "manifest_sha256": "abc"})), \
+                 mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO):
+                rc_off = mc_cli.cmd_win_off(cfg, skip_backup_prompt=True)
+            self.assertEqual(rc_off, 0)
+            self.assertIn("stopping", op_seq)
+            self.assertIn("pushing_cloud", op_seq)
+            self.assertEqual(op_seq[-1], "idle")
 
 
 if __name__ == "__main__":

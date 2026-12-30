@@ -259,10 +259,19 @@ class OfflineAutoSyncWatcher:
                     self._settled_ticks = 0
                     return "clean"
 
-                ok_p, msg_p, cstate2 = push_server_to_cloud(
-                    cfg,
-                    backup_file=str(own.get("last_backup_file") or ""),
+                state_dir = get_cluster_state_dir()
+                set_active_operation(
+                    state_dir,
+                    state="pushing_cloud",
+                    detail="Auto-syncing offline changes to Cloud",
                 )
+                try:
+                    ok_p, msg_p, cstate2 = push_server_to_cloud(
+                        cfg,
+                        backup_file=str(own.get("last_backup_file") or ""),
+                    )
+                finally:
+                    set_active_operation(state_dir, state="idle")
                 if not ok_p:
                     return f"error:{msg_p}"
                 own2 = load_ownership(cfg)

@@ -101,8 +101,8 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 "jordan-pc",          # Node ID
                 str(srv),             # Server folder
                 "1",                  # Pick JAR #1
-                "25565",              # TCP port
-                "24454",              # UDP port
+                "26565",              # TCP port (isolated from live 25565)
+                "26564",              # UDP port
                 "2G",                 # Min RAM
                 "4G",                 # Max RAM
                 "N",                  # Do not allow friends console
@@ -204,7 +204,7 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 self.assertEqual(run_cli(st_a, [
                     "wizard", "--role", "host", "--cluster", "KickTest",
                     "--my-name", "Admin", "--my-id", "admin-pc",
-                    "--server-path", str(srv_a), "--non-interactive",
+                    "--server-path", str(srv_a), "--mc-port", "26841", "--non-interactive",
                 ]).returncode, 0)
                 tok1 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", "20841", "--invite"]).stdout).group(1)
                 st_b.mkdir(parents=True, exist_ok=True)
@@ -621,6 +621,7 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                     "smp_root": str(smp),
                     "server_dir": str(srv),
                     "backups_dir": str(bkp),
+                    "mc_port": 26566,
                     "cluster_secret": "a" * 64,
                     "cloud_coordinator_url": "https://coord.example",
                     "cloud_blob_sas_url": "https://blob.example/container?sv=mock",

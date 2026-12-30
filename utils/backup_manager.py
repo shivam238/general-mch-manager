@@ -785,6 +785,152 @@ def create_smart_backup(
     return create_differential_tar_backup(server_dir, backup_dir, keep=keep, progress_cb=progress_cb)
 
 
+HANDOVER_FULL_FALLBACK_BYTES = 256 * 1024 * 1024
+_WORLD_CFG_EXTS = {".properties", ".json", ".yml", ".yaml", ".toml", ".txt", ".cfg", ".conf"}
+_WORLD_CFG_MAX_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _is_world_or_config_entry(rel_posix: str, size: int, world_roots: set[str]) -> bool:
+    parts = rel_posix.split("/")
+    top = parts[0]
+    if top in world_roots:
+        return True
+    if top == "config" and size <= _WORLD_CFG_MAX_FILE_BYTES:
+        return True
+    if len(parts) == 1 and size <= _WORLD_CFG_MAX_FILE_BYTES:
+        return Path(parts[0]).suffix.lower() in _WORLD_CFG_EXTS
+    return False
+
+
+def _create_world_config_delta_snapshot(
+    server_path: Path,
+    backup_path: Path,
+    entries: list[tuple[Path, str, int, int]],
+    *,
+    keep: int = 10,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Create a fast verified delta snapshot of only world directories & small config files."""
+    world_exact = {w.strip() for w in get_world_dirs(server_path) if w.strip()}
+    world_lower = {w.lower() for w in world_exact}
+    selected = [
+        item for item in entries
+        if _is_world_or_config_entry(item[1], item[2], world_exact)
+        or item[1].split("/", 1)[0].lower() in world_lower
+    ]
+    if not selected:
+        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+        return {
+            "archive": arc,
+            "kind": "full",
+            "base_archive": arc.name,
+            "changed_count": 0,
+            "deleted_count": 0,
+            "msg": f"Full backup created: {arc.name}",
+        }
+
+    backup_path.mkdir(parents=True, exist_ok=True)
+    name = _unique_tar_name(backup_path, DELTA_BACKUP_PREFIX)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-delta-bkp-", dir=str(backup_path)))
+    stage_archive = stage_dir / name
+    stage_checksum = stage_dir / f"{name}.sha256"
+    manifest_stage = stage_dir / DELTA_MANIFEST_NAME
+    try:
+        hashed = _hash_server_entries(
+            selected,
+            progress_cb=progress_cb,
+            pct_start=0,
+            pct_span=35,
+            label="Hashing world/config",
+        )
+        backed_up_rel = sorted(hashed.keys())
+        meta = {
+            "type": "pre_sync_delta",
+            "subtype": "handover_world_snapshot",
+            "version": 1,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "transfer_id": "handover",
+            "backed_up_files": backed_up_rel,
+            "newly_added": [],
+            "file_hashes": {k: hashed[k]["sha256"] for k in backed_up_rel},
+        }
+        manifest_stage.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+
+        total_sel = max(1, len(selected))
+        with tarfile.open(stage_archive, "w:gz", compresslevel=3) as tf:
+            tf.add(manifest_stage, arcname=f"./{DELTA_MANIFEST_NAME}", recursive=False)
+            for idx, (fp, rel_posix, _sz, _mt) in enumerate(selected, 1):
+                tf.add(fp, arcname=f"./{rel_posix}", recursive=False)
+                if progress_cb is not None and (idx % 15 == 0 or idx == total_sel):
+                    progress_cb(35 + int((idx / total_sel) * 45), f"Packing {idx}/{total_sel} world/config...")
+
+        arc = _finalize_tar_archive(
+            stage_dir,
+            stage_archive,
+            stage_checksum,
+            backup_path,
+            name,
+            prefix=DELTA_BACKUP_PREFIX,
+            keep=keep,
+            progress_cb=progress_cb,
+            pct_checksum=84,
+            pct_verify=92,
+        )
+        return {
+            "archive": arc,
+            "kind": "delta",
+            "base_archive": "",
+            "changed_count": len(backed_up_rel),
+            "deleted_count": 0,
+            "msg": f"{arc.name} ({len(backed_up_rel)} world/config files)",
+        }
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+
+def create_handover_safety_backup(
+    server_dir: str | Path,
+    backup_dir: str | Path,
+    *,
+    keep: int = 10,
+    full_threshold_bytes: int = HANDOVER_FULL_FALLBACK_BYTES,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> Dict[str, Any]:
+    """Create a fast pre-handover safety snapshot without re-archiving GBs of unchanged mods/jars."""
+    server_path = Path(server_dir).expanduser().resolve()
+    backup_path = Path(backup_dir).expanduser().resolve()
+    if not server_path.is_dir():
+        raise RuntimeError(f"Server directory not found: {server_path}")
+    backup_path.mkdir(parents=True, exist_ok=True)
+
+    if _find_latest_verified_full(backup_path) is not None:
+        return create_differential_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+
+    entries = _collect_server_entries(server_path)
+    if not entries:
+        raise RuntimeError(f"No server files found to back up in {server_path}")
+    total_bytes = sum(sz for _, _, sz, _ in entries)
+    if total_bytes <= int(full_threshold_bytes):
+        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+        return {
+            "archive": arc,
+            "kind": "full",
+            "base_archive": arc.name,
+            "changed_count": 0,
+            "deleted_count": 0,
+            "msg": f"Full backup created: {arc.name}",
+        }
+
+    return _create_world_config_delta_snapshot(
+        server_path,
+        backup_path,
+        entries,
+        keep=keep,
+        progress_cb=progress_cb,
+    )
+
+
 def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> List[Dict[str, Any]]:
     p = Path(backup_dir).expanduser()
     if not p.is_dir():
