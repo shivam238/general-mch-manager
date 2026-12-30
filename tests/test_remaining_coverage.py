@@ -1560,12 +1560,21 @@ class RemainingCoverageTests(unittest.TestCase):
         up_bat = REPO_ROOT / "update.bat"
         self.assertTrue(up_sh.is_file())
         self.assertTrue(up_bat.is_file())
-        bat_txt = up_bat.read_text(encoding="utf-8")
+        bat_bytes = up_bat.read_bytes()
+        self.assertIn(b"\r\n", bat_bytes)
+        self.assertNotIn(b"\n", bat_bytes.replace(b"\r\n", b""), "update.bat must use CRLF line endings")
+        cmd_bytes = (REPO_ROOT / "windows" / "mcserver.cmd").read_bytes()
+        self.assertNotIn(b"\n", cmd_bytes.replace(b"\r\n", b""), "mcserver.cmd must use CRLF line endings")
+        bat_txt = bat_bytes.decode("utf-8")
         self.assertIn("#PS_START", bat_txt)
         self.assertIn("100.64.0.0/10", bat_txt)
         self.assertIn("archive/refs/heads", bat_txt)
         self.assertIn("install-windows.ps1", bat_txt)
         self.assertIn("alreadyInstalled", bat_txt)
+        self.assertIn(r'-jar\s+.*($jarRegex)', bat_txt)
+        self.assertIn("ErrorActionPreference = 'Continue'", bat_txt)
+        self.assertIn('"/c `"`"$env:SELF`"', bat_txt)
+        self.assertIn("local agent failed to start", bat_txt)
 
         if shutil.which("bash"):
             r_bn = subprocess.run(["bash", "-n", str(up_sh)], capture_output=True, text=True, check=False)

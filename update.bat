@@ -59,9 +59,9 @@ $alreadyInstalled = (-not $forceInstall) -and $hasState
 Write-Host ''
 Write-Host '==========================================================' -ForegroundColor White
 if ($alreadyInstalled) {
-    Write-Host '  passmyworld-cli — Windows Updater' -ForegroundColor White
+    Write-Host '  passmyworld-cli - Windows Updater' -ForegroundColor White
 } else {
-    Write-Host '  passmyworld-cli — Windows 1-Click Installer' -ForegroundColor White
+    Write-Host '  passmyworld-cli - Windows 1-Click Installer' -ForegroundColor White
 }
 Write-Host '==========================================================' -ForegroundColor White
 Write-Host ''
@@ -72,7 +72,7 @@ if (-not $alreadyInstalled -and -not $isAdmin -and -not $noElevate -and [Environ
     $ans = Read-Host 'Run first-time Windows setup as Administrator? [Y/n] (recommended for Firewall, Tailscale & clock sync)'
     if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Yy]') {
         try {
-            $elevArgs = "/c `"$env:SELF`" $($env:MCH_UPDATE_ARGS) --no-elevate"
+            $elevArgs = "/c `"`"$env:SELF`" $($env:MCH_UPDATE_ARGS) --no-elevate`""
             $p = Start-Process -FilePath 'cmd.exe' -ArgumentList $elevArgs -Verb RunAs -Wait -PassThru
             exit $p.ExitCode
         } catch {
@@ -105,6 +105,7 @@ foreach ($cp in $cfgCandidates) {
     }
 }
 $jarRegex = ($jarPatterns | Select-Object -Unique) -join '|'
+$jarRegex = "-jar\s+.*($jarRegex)|(?:win_args|unix_args)\.txt"
 
 $portOpen = $false
 foreach ($pt in $mcPorts) {
@@ -177,13 +178,20 @@ try {
         }
     } elseif ($hasGit -and (Test-Path -LiteralPath (Join-Path $scriptDir '.git'))) {
         Write-Step "Pulling latest '$branch' via git in '$scriptDir'..."
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         try {
-            & git -C $scriptDir pull --ff-only origin $branch
-            if ($LASTEXITCODE -eq 0) {
-                $commitLabel = (& git -C $scriptDir rev-parse --short HEAD 2>$null).Trim()
+            & git -C $scriptDir pull --ff-only origin $branch 2>$null
+            $pullRc = $LASTEXITCODE
+            if ($pullRc -eq 0) {
+                $revOut = & git -C $scriptDir rev-parse --short HEAD 2>$null
+                if ($LASTEXITCODE -eq 0 -and $revOut) { $commitLabel = "$revOut".Trim() }
                 $stagedSrc = $scriptDir
             }
-        } catch {}
+        } catch {
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
     }
 
     if (-not $stagedSrc) {
@@ -218,7 +226,7 @@ try {
         if (-not (Test-Path -LiteralPath $instPs1)) {
             throw 'Missing windows\install-windows.ps1 in downloaded package.'
         }
-        Write-Step 'Fresh PC detected — launching Windows installer + Setup Wizard...'
+        Write-Step 'Fresh PC detected - launching Windows installer + Setup Wizard...'
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instPs1 @installArgs
         $instRc = $LASTEXITCODE
         if ($instRc -eq 0) {
@@ -277,10 +285,21 @@ try {
         Write-Step "Updating installed repo atomically at '$repoLink'..."
         $pulledGit = $false
         if ((Test-Path -LiteralPath (Join-Path $repoLink '.git')) -and $hasGit -and -not $sourceOverride) {
-            & git -C $repoLink pull --ff-only origin $branch 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                $pulledGit = $true
-                if (-not $commitLabel) { $commitLabel = (& git -C $repoLink rev-parse --short HEAD 2>$null).Trim() }
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & git -C $repoLink pull --ff-only origin $branch 2>$null
+                $pullRc = $LASTEXITCODE
+                if ($pullRc -eq 0) {
+                    $pulledGit = $true
+                    if (-not $commitLabel) {
+                        $revOut = & git -C $repoLink rev-parse --short HEAD 2>$null
+                        if ($LASTEXITCODE -eq 0 -and $revOut) { $commitLabel = "$revOut".Trim() }
+                    }
+                }
+            } catch {
+            } finally {
+                $ErrorActionPreference = $prevPref
             }
         }
         if (-not $pulledGit) {
@@ -327,12 +346,19 @@ try {
         } catch {}
     }
 
-    if (-not $noRestart -and $pythonExe) {
+    if (-not $noRestart) {
+        if (-not $pythonExe) {
+            throw 'Files updated, but Python executable could not be located to restart local agent.'
+        }
         Write-Step 'Starting updated local agent...'
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         & $pythonExe (Join-Path $repoLink 'mc_cli.py') agent start
+        $agentRc = $LASTEXITCODE
         $ErrorActionPreference = $prevPref
+        if ($agentRc -ne 0) {
+            throw "Files updated, but local agent failed to start (exit code $agentRc). Run 'mcserver agent start'."
+        }
         $agentStoppedForUpdate = $false
     }
 

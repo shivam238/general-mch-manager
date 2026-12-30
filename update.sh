@@ -83,8 +83,9 @@ PY
 
     local ports="${meta_out%%|||*}"
     local extra_jars="${meta_out#*|||}"
-    local jar_regex='fabric-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|forge.*\.jar|neoforge.*\.jar|minecraft_server.*\.jar'
-    [[ -n "$extra_jars" ]] && jar_regex="${jar_regex}|${extra_jars}"
+    local pat_list='fabric-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|forge.*\.jar|neoforge.*\.jar|minecraft_server.*\.jar|server\.jar'
+    [[ -n "$extra_jars" ]] && pat_list="${pat_list}|${extra_jars}"
+    local jar_regex="-jar[[:space:]]+.*(${pat_list})|unix_args\.txt"
 
     if pgrep -f "$jar_regex" >/dev/null 2>&1; then
         return 1
@@ -123,11 +124,14 @@ fi
 restart_agent() {
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
         systemctl --user daemon-reload 2>/dev/null || true
-        systemctl --user restart mc-host-agent.service >/dev/null 2>&1 && return 0 || true
+        if systemctl --user restart mc-host-agent.service >/dev/null 2>&1; then
+            return 0
+        fi
     fi
     if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/mc_cli.py" ]]; then
-        python3 "$REPO_INSTALL/mc_cli.py" agent start >/dev/null 2>&1 || true
+        python3 "$REPO_INSTALL/mc_cli.py" agent start >/dev/null 2>&1 && return 0
     fi
+    return 1
 }
 
 # 2. Fetch or locate latest source into verified staging directory
@@ -304,10 +308,15 @@ if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/requirements.txt" 
 fi
 
 if (( NO_RESTART == 0 )); then
-    restart_agent
+    if ! restart_agent; then
+        echo "[FAIL] Files updated, but mc-host-agent failed to restart. Check 'mcserver agent start'." >&2
+        exit 1
+    fi
     AGENT_STOPPED_FOR_UPDATE=0
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
         echo "[ OK  ] Restarted systemd user service: mc-host-agent.service"
+    else
+        echo "[ OK  ] Restarted background mc-host-agent."
     fi
 fi
 
