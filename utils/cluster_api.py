@@ -309,24 +309,48 @@ class OfflineAutoSyncWatcher:
                 save_ownership(own)
                 expired_cloud_push = bool(cfg.get("enabled") and cloud_configured(cfg))
 
+            cloud_sync_ok = True
+            cloud_sync_err = ""
             if expired_cloud_push:
+                cloud_sync_ok = False
                 set_active_operation(state_dir, state="pushing_cloud", detail="Syncing expired pause session to Cloud")
                 try:
-                    ok_ms, _msg_ms, cs_stopped = mark_cloud_stopped(cfg)
-                    if ok_ms:
+                    ok_ms, msg_ms, cs_stopped = mark_cloud_stopped(cfg)
+                    if not ok_ms:
+                        cloud_sync_err = f"mark-stopped failed: {msg_ms}"
+                    else:
                         push_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
                         if isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None:
                             push_kw["expected_epoch"] = int(cs_stopped["epoch"])
-                        ok_p, _msg_p, cstate2 = push_server_to_cloud(cfg, **push_kw)
+                        ok_p, msg_p, cstate2 = push_server_to_cloud(cfg, **push_kw)
                         if ok_p:
+                            cloud_sync_ok = True
                             with cluster_mutex(timeout_seconds=10.0):
                                 own2 = load_ownership(cfg)
                                 own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
                                 own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or "")
                                 save_ownership(own2)
+                        else:
+                            cloud_sync_err = str(msg_p or "Cloud push failed")
+                except Exception as exc_sync:
+                    cloud_sync_err = str(exc_sync)
                 finally:
                     set_active_operation(state_dir, state="idle")
-            print("[mc-agent] Pause timeout expired; active providers stopped.", flush=True)
+                if not cloud_sync_ok:
+                    print(
+                        f"[WARN ] [mc-agent] Pause timeout expired & providers stopped, "
+                        f"but Cloud sync FAILED ({cloud_sync_err}). Run 'mcserver sync-push' before shutting down PC.",
+                        flush=True,
+                    )
+                    try:
+                        with cluster_mutex(timeout_seconds=2.0):
+                            own_err = load_ownership(cfg)
+                            append_history(own_err, "pause_expired_cloud_sync_failed", cloud_sync_err[:200])
+                            save_ownership(own_err)
+                    except Exception:
+                        pass
+            if not expired_cloud_push or cloud_sync_ok:
+                print("[mc-agent] Pause timeout expired; active providers stopped.", flush=True)
             return "pause_expired"
         except TimeoutError:
             return "busy"

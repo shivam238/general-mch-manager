@@ -476,11 +476,17 @@ try {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 } catch {}
 
-if (Test-Path $repoLink) {
-    Remove-Item -Force -Recurse $repoLink -ErrorAction SilentlyContinue
+$resolvedRepoRoot = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
+$resolvedRepoLink = [System.IO.Path]::GetFullPath($repoLink).TrimEnd('\')
+if ($resolvedRepoRoot -ieq $resolvedRepoLink) {
+    Write-Warn "Running installer directly from installed location ($repoLink); preserving repo files."
+} else {
+    if (Test-Path $repoLink) {
+        Remove-Item -Force -Recurse $repoLink -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Force -Path $repoLink | Out-Null
+    Copy-Item -Path (Join-Path $repoRoot "*") -Destination $repoLink -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $repoLink | Out-Null
-Copy-Item -Path (Join-Path $repoRoot "*") -Destination $repoLink -Recurse -Force
 if (-not (Test-Path (Join-Path $repoLink "mc_cli.py"))) {
     throw "Failed to copy mc_cli.py into '$repoLink'."
 }

@@ -207,13 +207,18 @@ mkdir -p "$SERVER_DIR" "$BACKUPS_DIR"
 # 5. Copy portable repo & install mcserver wrapper
 echo "[SETUP] Installing portable mcserver CLI to '$LOCAL_BIN/mcserver'..."
 pkill -f "$REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
+RESOLVED_REPO_ROOT="$(realpath -m "$REPO_ROOT" 2>/dev/null || readlink -f "$REPO_ROOT" 2>/dev/null || printf '%s' "$REPO_ROOT")"
 RESOLVED_REPO_INSTALL="$(realpath -m "$REPO_INSTALL" 2>/dev/null || readlink -f "$REPO_INSTALL" 2>/dev/null || printf '%s' "$REPO_INSTALL")"
 if [[ -n "$RESOLVED_REPO_INSTALL" && "$RESOLVED_REPO_INSTALL" != "$REPO_INSTALL" ]]; then
     pkill -f "$RESOLVED_REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
 fi
-rm -rf "$REPO_INSTALL"
-mkdir -p "$REPO_INSTALL"
-cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
+if [[ "$RESOLVED_REPO_ROOT" == "$RESOLVED_REPO_INSTALL" || "$REPO_ROOT" == "$REPO_INSTALL" ]]; then
+    echo "[INFO ] Running installer from existing installed location ($REPO_INSTALL); preserving repo files."
+else
+    rm -rf "$REPO_INSTALL"
+    mkdir -p "$REPO_INSTALL"
+    cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
+fi
 install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
 if [[ -f "$REPO_INSTALL/linux/passmyworld-launch.sh" ]]; then
     install -m 755 "$REPO_INSTALL/linux/passmyworld-launch.sh" "$LOCAL_BIN/passmyworld-launch"

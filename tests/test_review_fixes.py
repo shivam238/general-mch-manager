@@ -2023,6 +2023,8 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                 }
                 with mock.patch.object(s3_client, "BLOCK_THRESHOLD_BYTES", 100), \
                      mock.patch.object(s3_client, "BLOCK_CHUNK_BYTES", 120), \
+                     mock.patch.object(cloud_sync, "reserve_cloud_start", return_value=(True, "ok", {})), \
+                     mock.patch.object(cloud_sync, "release_cloud_reservation"), \
                      mock.patch.object(cloud_sync, "mark_cloud_synced", side_effect=lambda c, manifest_sha256, **_: (True, "ok", {"epoch": 2, "manifest_sha256": manifest_sha256})):
                     ok_p, msg_p, st_p = cloud_sync.push_server_to_cloud(cfg_push)
                 self.assertTrue(ok_p, msg_p)
@@ -2070,7 +2072,9 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                 self.assertTrue(any("Credential=ADMIN_KEY/" in a for a in del_auths), "Expected DELETE to use admin key")
 
                 # Failing list_objects must abort push instead of re-uploading all files blindly
-                with mock.patch.object(s3_client, "list_objects", side_effect=RuntimeError("S3 network error")):
+                with mock.patch.object(s3_client, "list_objects", side_effect=RuntimeError("S3 network error")), \
+                     mock.patch.object(cloud_sync, "reserve_cloud_start", return_value=(True, "ok", {})), \
+                     mock.patch.object(cloud_sync, "release_cloud_reservation"):
                     ok_fail, msg_fail, _ = cloud_sync.push_server_to_cloud(cfg_push)
                 self.assertFalse(ok_fail)
                 self.assertIn("Failed to list existing S3 objects", msg_fail)
@@ -3624,6 +3628,109 @@ class PauseAndResumeTests(unittest.TestCase):
         self.assertIn("passmyworld-linux.sh", wf_sync)
         self.assertIn("passmyworld-windows.bat", wf_sync)
         self.assertIn("gh release upload", wf_sync)
+
+        # Bug 1 & 2: utils/cli_lifecycle.py imports json + subprocess (paused peer profile detected & _exec_temp_script works)
+        with tempfile.TemporaryDirectory() as tmp_p:
+            p2_state = Path(tmp_p) / "p2"
+            p2_state.mkdir()
+            (p2_state / "cluster_ownership.json").write_text(json.dumps({"mc_state": "paused"}), encoding="utf-8")
+            with (
+                mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}),
+                mock.patch(
+                    "mc_cli.list_server_profiles",
+                    return_value=[{"profile": "p2", "state_dir": str(p2_state), "config": {"server_dir": "/tmp/p2srv"}}],
+                ),
+            ):
+                self.assertTrue(cli_lifecycle._any_local_mc_running({"server_dir": "/tmp/p1srv"}))
+
+            scr_p = Path(tmp_p) / ("t.bat" if os.name == "nt" else "t.sh")
+            scr_p.write_text("@echo off\r\nexit /b 0\r\n" if os.name == "nt" else "#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            self.assertEqual(cli_lifecycle._exec_temp_script(scr_p, [], label="t", replace_process=False), 0)
+
+        # Bug 3: installers guard against rm/Remove-Item when invoked directly from installed repo dir
+        sh_inst = (root / "linux" / "install-linux.sh").read_text(encoding="utf-8")
+        ps_inst = (root / "windows" / "install-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn('if [[ "$RESOLVED_REPO_ROOT" == "$RESOLVED_REPO_INSTALL"', sh_inst)
+        self.assertIn('if ($resolvedRepoRoot -ieq $resolvedRepoLink)', ps_inst)
+
+        # Bug 4: push_server_to_cloud acquires & releases pushing reservation, and refuses when cleanup holds lock
+        with tempfile.TemporaryDirectory() as tmp_c:
+            srv_c = Path(tmp_c) / "srv"
+            (srv_c / "world").mkdir(parents=True)
+            (srv_c / "world" / "level.dat").write_bytes(b"LVL")
+            (srv_c / "server.jar").write_bytes(b"JAR")
+            cfg_c = {
+                "enabled": True,
+                "cluster_id": "c1",
+                "node_id": "host-a",
+                "node_name": "HostA",
+                "cluster_secret": "s" * 64,
+                "cloud_coordinator_url": "https://w.example",
+                "cloud_blob_sas_url": "https://b.example/c?sig=1",
+                "server_dir": str(srv_c),
+                "backups_dir": str(Path(tmp_c) / "bkp"),
+                "server_jar": "server.jar",
+            }
+            with mock.patch.object(cloud_sync, "reserve_cloud_start", return_value=(False, "HostB is already cloud_cleanup", {})):
+                ok_blk, msg_blk, _ = cloud_sync.push_server_to_cloud(cfg_c)
+            self.assertFalse(ok_blk)
+            self.assertIn("cloud_cleanup", msg_blk)
+
+            rsv_events: list[str] = []
+            with (
+                mock.patch.object(cloud_sync, "reserve_cloud_start", side_effect=lambda *_a, **kw: (rsv_events.append(f"reserve:{kw.get('phase')}"), (True, "ok", {}))[1]),
+                mock.patch.object(cloud_sync, "release_cloud_reservation", side_effect=lambda *_a: rsv_events.append("release")),
+                mock.patch.object(cloud_sync, "_list_existing_object_blobs", side_effect=RuntimeError("boom")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    cloud_sync.push_server_to_cloud(cfg_c)
+            self.assertEqual(rsv_events, ["reserve:pushing", "release"])
+
+        # Bug 5 & CI suggestion: pause expiry warns on Cloud sync failure & CI enforces ruff F821
+        ci_txt = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("ruff check --select F821 .", ci_txt)
+
+        from utils import cluster_api
+        with tempfile.TemporaryDirectory() as tmp_exp:
+            state_d = Path(tmp_exp)
+            srv_e = Path(tmp_exp) / "srv"
+            srv_e.mkdir()
+            cfg_e = {
+                "enabled": True,
+                "cluster_id": "c-exp",
+                "node_id": "host-a",
+                "node_name": "HostA",
+                "cluster_secret": "s" * 64,
+                "cloud_coordinator_url": "https://w.example",
+                "cloud_blob_sas_url": "https://b.example/c?sig=1",
+                "server_dir": str(srv_e),
+                "server_jar": "server.jar",
+                "mc_port": 25565,
+            }
+            own_e = {
+                "owner_id": "host-a",
+                "owner_name": "HostA",
+                "epoch": 5,
+                "mc_state": "paused",
+                "paused_force": False,
+                "paused_until_epoch": time.time() - 30.0,
+            }
+            with (
+                mock.patch("utils.cluster_api.get_cluster_state_dir", return_value=state_d),
+                mock.patch("utils.cluster_api.cluster_mutex"),
+                mock.patch("utils.cluster_api.load_cluster_config", return_value=cfg_e),
+                mock.patch("utils.cluster_api.load_ownership", return_value=dict(own_e)),
+                mock.patch("utils.cluster_api.save_ownership") as mock_save_own,
+                mock.patch("utils.cluster_api.inspect_minecraft_runtime", return_value={"running": False}),
+                mock.patch("utils.cluster_api.win_providers.stop_all"),
+                mock.patch("utils.cloud_sync.mark_cloud_stopped", return_value=(False, "coordinator offline", {})),
+                mock.patch("sys.stdout", new=io.StringIO()) as out_exp,
+            ):
+                worker = cluster_api.OfflineAutoSyncWatcher(mock.MagicMock(is_running=lambda: False))
+                self.assertEqual(worker._expire_paused_session_if_due(), "pause_expired")
+            self.assertIn("Cloud sync FAILED", out_exp.getvalue())
+            saved_events = [e["event"] for e in mock_save_own.call_args_list[-1].args[0].get("history", [])]
+            self.assertIn("pause_expired_cloud_sync_failed", saved_events)
 
 
 if __name__ == "__main__":

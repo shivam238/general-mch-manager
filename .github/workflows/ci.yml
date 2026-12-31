@@ -29,7 +29,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt pytest pytest-xdist
+        run: python -m pip install -r requirements.txt pytest pytest-xdist ruff
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -44,6 +44,7 @@ jobs:
           done
           node --check cloudflare_worker/worker.js
           python -m py_compile mc_cli.py mc_agent.py setup_wizard.py utils/*.py tests/*.py
+          ruff check --select F821 .
           python - <<'PY'
           from pathlib import Path
           for rel in ("update.bat", "setup.bat", "uninstall.bat", "windows/setup.bat", "windows/uninstall-mch-manager.bat", "windows/mcserver.cmd", "windows/passmyworld-launch.cmd"):

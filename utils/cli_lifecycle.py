@@ -1,7 +1,9 @@
 """Native server start/stop/restart, backup/restore, and console command handlers."""
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path

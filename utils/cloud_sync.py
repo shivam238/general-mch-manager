@@ -788,18 +788,26 @@ def cleanup_cloud_storage(
         if orphaned_objects:
             done_del = 0
             last_pct = -1
+            last_renew = time.monotonic()
             lock = threading.Lock()
             total_del = len(orphaned_objects)
 
             def _del_one(item: tuple[str, int]) -> None:
-                nonlocal done_del, last_pct
+                nonlocal done_del, last_pct, last_renew
                 _do_delete(item[0])
+                should_renew = False
                 with lock:
                     done_del += 1
+                    now_m = time.monotonic()
+                    if now_m - last_renew >= 120.0:
+                        last_renew = now_m
+                        should_renew = True
                     pct = 75 + int((done_del / total_del) * 23)
                     if pct != last_pct or done_del == total_del:
                         last_pct = pct
                         progress(pct, f"Deleted {done_del}/{total_del} orphaned object(s)...")
+                if should_renew:
+                    reserve_cloud_start(cfg, phase="cloud_cleanup", detail="Pruning unreferenced cloud blobs", ttl_s=900)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 futs = [pool.submit(_del_one, it) for it in orphaned_objects]
@@ -885,84 +893,107 @@ def push_server_to_cloud(
         if sha not in unique_blobs:
             unique_blobs[sha] = (server_dir / validate_rel_posix(rel_posix), sz)
 
-    progress(28, "Checking which files are already synced in cloud...")
-    obj_prefix = _scoped_blob(cfg, "objects/")
-    has_pref = bool(str(cfg.get("cloud_prefix") or "").strip().strip("/"))
-    if storage_kind == "s3":
-        try:
-            raw_s3 = s3_client.list_objects(_http_session(), cfg, prefix=obj_prefix)
-        except Exception as exc:
-            return False, f"Failed to list existing S3 objects before push: {exc}", {}
-        existing = {k: int(v.get("size", -1)) for k, v in raw_s3.items()}
-    else:
-        existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
-
-    to_upload: list[tuple[str, Path, int]] = []
-    upload_bytes = 0
-    for sha, (fp, sz) in unique_blobs.items():
-        bname = f"{obj_prefix}{sha}"
-        if existing.get(bname) == sz:
-            continue
-        to_upload.append((sha, fp, sz))
-        upload_bytes += sz
-
-    total_up = max(1, upload_bytes)
-    done_bytes = 0
-    done_count = 0
-    last_reported_pct = -1
-    lock = threading.Lock()
-    progress(
-        35,
-        f"Uploading {len(to_upload)} changed/new object(s) ({round(upload_bytes / (1024 * 1024), 2)} MB), "
-        f"{len(unique_blobs) - len(to_upload)} already in cloud...",
-    )
-
-    def _upload_one(item: tuple[str, Path, int]) -> None:
-        nonlocal done_bytes, done_count, last_reported_pct
-        sha, fp, sz = item
-        bname = f"{obj_prefix}{sha}"
-        if storage_kind == "s3":
-            s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
-        else:
-            _upload_blob_file(sas_url, bname, fp, sz)
-        with lock:
-            done_bytes += sz
-            done_count += 1
-            pct = 35 + int((done_bytes / total_up) * 52)
-            if pct != last_reported_pct or done_count == len(to_upload):
-                last_reported_pct = pct
-                progress(
-                    pct,
-                    f"Uploaded {done_count}/{len(to_upload)} files "
-                    f"({round(done_bytes / (1024 * 1024), 1)}/{round(upload_bytes / (1024 * 1024), 1)} MB)...",
-                )
-
-    if to_upload:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-            futs = [pool.submit(_upload_one, it) for it in to_upload]
-            for fut in concurrent.futures.as_completed(futs):
-                fut.result()
-
-    progress(90, "Uploading verified manifest to cloud...")
-    manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
-    manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha}.json")
-    if storage_kind == "s3":
-        s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json")
-    else:
-        _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
-
-    progress(95, "Updating Cloudflare Durable Object lock state...")
-    ok_m, msg_m, state = mark_cloud_synced(
+    ok_rsv, msg_rsv, st_rsv = reserve_cloud_start(
         cfg,
-        manifest_sha256=manifest_sha,
-        backup_file=backup_file,
-        expected_epoch=expected_epoch,
+        phase="pushing",
+        detail="Uploading server snapshot to Cloud",
+        ttl_s=900,
     )
-    if not ok_m:
-        return False, f"Cloud manifest uploaded, but DO mark-synced failed: {msg_m}", state
+    if not ok_rsv:
+        return False, f"Refused cloud push: {msg_rsv}", st_rsv
 
-    progress(100, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} skipped)")
-    return True, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} cached)", state
+    try:
+        progress(28, "Checking which files are already synced in cloud...")
+        obj_prefix = _scoped_blob(cfg, "objects/")
+        has_pref = bool(str(cfg.get("cloud_prefix") or "").strip().strip("/"))
+        if storage_kind == "s3":
+            try:
+                raw_s3 = s3_client.list_objects(_http_session(), cfg, prefix=obj_prefix)
+            except Exception as exc:
+                return False, f"Failed to list existing S3 objects before push: {exc}", {}
+            existing = {k: int(v.get("size", -1)) for k, v in raw_s3.items()}
+        else:
+            existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
+
+        to_upload: list[tuple[str, Path, int]] = []
+        upload_bytes = 0
+        for sha, (fp, sz) in unique_blobs.items():
+            bname = f"{obj_prefix}{sha}"
+            if existing.get(bname) == sz:
+                continue
+            to_upload.append((sha, fp, sz))
+            upload_bytes += sz
+
+        total_up = max(1, upload_bytes)
+        done_bytes = 0
+        done_count = 0
+        last_reported_pct = -1
+        last_renew = time.monotonic()
+        lock = threading.Lock()
+        progress(
+            35,
+            f"Uploading {len(to_upload)} changed/new object(s) ({round(upload_bytes / (1024 * 1024), 2)} MB), "
+            f"{len(unique_blobs) - len(to_upload)} already in cloud...",
+        )
+
+        def _upload_one(item: tuple[str, Path, int]) -> None:
+            nonlocal done_bytes, done_count, last_reported_pct, last_renew
+            sha, fp, sz = item
+            bname = f"{obj_prefix}{sha}"
+            if storage_kind == "s3":
+                s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
+            else:
+                _upload_blob_file(sas_url, bname, fp, sz)
+            should_renew = False
+            with lock:
+                done_bytes += sz
+                done_count += 1
+                now_m = time.monotonic()
+                if now_m - last_renew >= 120.0:
+                    last_renew = now_m
+                    should_renew = True
+                pct = 35 + int((done_bytes / total_up) * 52)
+                if pct != last_reported_pct or done_count == len(to_upload):
+                    last_reported_pct = pct
+                    progress(
+                        pct,
+                        f"Uploaded {done_count}/{len(to_upload)} files "
+                        f"({round(done_bytes / (1024 * 1024), 1)}/{round(upload_bytes / (1024 * 1024), 1)} MB)...",
+                    )
+            if should_renew:
+                reserve_cloud_start(cfg, phase="pushing", detail="Uploading server snapshot to Cloud", ttl_s=900)
+
+        if to_upload:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                futs = [pool.submit(_upload_one, it) for it in to_upload]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+        if time.monotonic() - last_renew >= 120.0:
+            reserve_cloud_start(cfg, phase="pushing", detail="Uploading server snapshot to Cloud", ttl_s=900)
+
+        progress(90, "Uploading verified manifest to cloud...")
+        manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+        manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha}.json")
+        if storage_kind == "s3":
+            s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json")
+        else:
+            _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
+
+        progress(95, "Updating Cloudflare Durable Object lock state...")
+        ok_m, msg_m, state = mark_cloud_synced(
+            cfg,
+            manifest_sha256=manifest_sha,
+            backup_file=backup_file,
+            expected_epoch=expected_epoch,
+        )
+        if not ok_m:
+            return False, f"Cloud manifest uploaded, but DO mark-synced failed: {msg_m}", state
+
+        progress(100, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} skipped)")
+        return True, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} cached)", state
+    finally:
+        release_cloud_reservation(cfg)
 
 
 def pull_server_from_cloud(
