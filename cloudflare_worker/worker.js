@@ -501,9 +501,12 @@ export class ClusterLockDO extends DurableObject {
         const sameOwner = pending.node_id === reqId;
         const leaseConflict = Boolean(pending.lease_id && reqLease && pending.lease_id !== reqLease);
         if (!sameOwner || leaseConflict) {
+          const remMs = Math.max(0, Number(pending.expires_at_ms || 0) - Date.now());
+          const remMin = Math.max(1, Math.ceil(remMs / 60000));
+          const waitHint = remMs > 0 ? ` — retry in ~${remMin}m if crashed` : "";
           return jsonResp({
             ok: false,
-            msg: `${pending.node_name || pending.node_id} is already ${pending.phase || "starting"} (${pending.detail || "sync in progress"}).`,
+            msg: `${pending.node_name || pending.node_id} is already ${pending.phase || "starting"} (${pending.detail || "sync in progress"}${waitHint}).`,
             state,
           }, 409);
         }

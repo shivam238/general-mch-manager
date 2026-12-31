@@ -207,6 +207,9 @@ def acquire_cloud_lock(
     return True, "Acquired cloud lock", st
 
 
+_LEASE_THREAD_STATE = threading.local()
+
+
 def reserve_cloud_start(
     cfg: dict[str, Any],
     *,
@@ -234,6 +237,7 @@ def reserve_cloud_start(
         payload=payload,
         timeout=8.0,
     )
+    _LEASE_THREAD_STATE.last_reserve_code = int(code)
     st = dict(data.get("state") or {})
     if code == 404:
         return True, "Legacy coordinator without reserve endpoint", st
@@ -287,9 +291,10 @@ class _CloudLeaseHeartbeat:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def _call_reserve(self) -> tuple[bool, str, dict[str, Any]]:
+    def _call_reserve_with_code(self) -> tuple[bool, int | None, str, dict[str, Any]]:
+        _LEASE_THREAD_STATE.last_reserve_code = None
         try:
-            return reserve_cloud_start(
+            res = reserve_cloud_start(
                 self.cfg,
                 phase=self.phase,
                 detail=self.detail,
@@ -297,12 +302,14 @@ class _CloudLeaseHeartbeat:
                 lease_id=self.lease_id,
             )
         except TypeError:
-            return reserve_cloud_start(
+            res = reserve_cloud_start(
                 self.cfg,
                 phase=self.phase,
                 detail=self.detail,
                 ttl_s=self.ttl_s,
             )
+        code = getattr(_LEASE_THREAD_STATE, "last_reserve_code", None)
+        return bool(res[0]), code, str(res[1]), res[2]
 
     def _call_release(self) -> None:
         try:
@@ -313,12 +320,18 @@ class _CloudLeaseHeartbeat:
     def _beat(self) -> None:
         consecutive_failures = 0
         while not self._stop.wait(self.renew_interval_s):
-            ok_r, msg_r, _ = self._call_reserve()
+            ok_r, code_r, msg_r, _ = self._call_reserve_with_code()
             if ok_r:
                 consecutive_failures = 0
                 continue
             consecutive_failures += 1
-            if "HTTP 0" not in msg_r and "timed out" not in msg_r.lower():
+            # Retry transient network failures (code == 0) and 5xx server errors; abort immediately on real rejections (e.g. 409).
+            is_transient = (
+                (code_r == 0 or (isinstance(code_r, int) and 500 <= code_r < 600))
+                if code_r is not None
+                else ("HTTP 0" in msg_r or "timed out" in msg_r.lower())
+            )
+            if not is_transient:
                 self.lost_error = msg_r or "Cloud reservation rejected during renewal"
                 return
             if consecutive_failures >= 3:
@@ -328,7 +341,7 @@ class _CloudLeaseHeartbeat:
     def acquire(self) -> tuple[bool, str, dict[str, Any]]:
         if not self.enabled:
             return True, "", {}
-        ok, msg, st = self._call_reserve()
+        ok, _code, msg, st = self._call_reserve_with_code()
         self.acquire_msg = msg
         self.acquire_state = st
         if not ok:

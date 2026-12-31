@@ -3831,7 +3831,24 @@ class PauseAndResumeTests(unittest.TestCase):
             hb.close()
         self.assertIn("stolen lease", hb.lost_error)
 
-        # Worker same-node lease_id isolation (Node.js runtime check against ClusterLockDO)
+        # Transient network/5xx renewal errors (e.g. DNS failure HTTP 0, 503) MUST retry instead of aborting on 1 blip
+        blip_seq = iter([
+            (True, 200, {"ok": True, "state": {}}),
+            (False, 0, {"ok": False, "msg": "DNS lookup failed"}),
+            (False, 503, {"ok": False, "msg": "Service unavailable"}),
+            (True, 200, {"ok": True, "state": {}}),
+        ])
+        with (
+            mock.patch.object(cloud_sync, "_do_request", side_effect=lambda *_a, **_kw: next(blip_seq, (True, 200, {"ok": True, "state": {}}))),
+            mock.patch.object(cloud_sync, "release_cloud_reservation"),
+        ):
+            hb_net = cloud_sync._CloudLeaseHeartbeat(cfg_c, phase="pushing", detail="test", renew_interval_s=0.04)
+            self.assertTrue(hb_net.acquire()[0])
+            time.sleep(0.18)
+            hb_net.close()
+        self.assertEqual(hb_net.lost_error, "")
+
+        # Worker same-node lease_id isolation + 409 retry wait hint (Node.js runtime check against ClusterLockDO)
         node_bin = shutil.which("node")
         if node_bin:
             worker_js = root / "cloudflare_worker" / "worker.js"
@@ -3875,7 +3892,9 @@ env = {{ CLUSTER_SECRET: {json.dumps(sec_l)}, CLUSTER_DO: {{ getByName: () => ({
 doInst.env = env;
 const hit = (u, h, b) => worker.fetch(new Request('https://w.example' + u, {{ method: 'POST', headers: h, body: b }}), env);
 assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h1)}, {json.dumps(b1)})).status, 200);
-assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2a)}, {json.dumps(b2a)})).status, 409);
+const conflictResp = await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2a)}, {json.dumps(b2a)});
+assert.equal(conflictResp.status, 409);
+assert.match((await conflictResp.json()).msg, /retry in ~\\d+m/);
 assert.equal((await hit('/v1/cluster/test-smp/release-reserve', {json.dumps(h3)}, {json.dumps(b3)})).status, 200);
 assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2b)}, {json.dumps(b2b)})).status, 409);
 assert.equal((await hit('/v1/cluster/test-smp/release-reserve', {json.dumps(h4)}, {json.dumps(b4)})).status, 200);
