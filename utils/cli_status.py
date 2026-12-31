@@ -107,6 +107,8 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
         h_provs = set(active_host.get("active_providers") or [])
         if h_addrs.get("playit"):
             print(f"  Join (Playit.gg):    {h_addrs['playit']}")
+            if h_addrs.get("playit_ip") and h_addrs["playit_ip"] != h_addrs["playit"]:
+                print(f"  Playit Direct IP:    {h_addrs['playit_ip']}")
         elif "playit" not in h_provs and not active_host["is_self"] and active_host.get("reachable"):
             print("  Join (Playit.gg):    Not active on host (Tailscale only)")
         if h_addrs.get("tailscale"):

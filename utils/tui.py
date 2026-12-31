@@ -594,7 +594,11 @@ def print_startup_summary(
     if "playit" in providers:
         playit_ok = bool((results.get("playit") or {}).get("ok"))
         if playit_ok:
-            addr_rows.append(f"  {BOLD}Playit.gg:{RESET}         {GREEN}{addrs.get('playit') or 'Running (check Playit dashboard)'}{RESET}")
+            pl_val = str(addrs.get("playit") or "Running (check Playit dashboard)")
+            addr_rows.append(f"  {BOLD}Playit.gg:{RESET}         {GREEN}{pl_val}{RESET}")
+            pl_ip = str(addrs.get("playit_ip") or "").strip()
+            if pl_ip and pl_ip != pl_val:
+                addr_rows.append(f"  {BOLD}Playit Direct IP:{RESET}  {GREEN}{pl_ip}{RESET}")
         else:
             addr_rows.append(f"  {BOLD}Playit.gg:{RESET}         {YELLOW}Not running (start failed){RESET}")
     if "tailscale" in providers and ts_info.get("ipv4"):
@@ -680,7 +684,13 @@ def resolve_active_host_info(
             if rt.get("udp_voicechat_open"):
                 addrs.setdefault("voicechat_tailscale", f"{ts['ipv4']}:{vc_port} (UDP)")
         if playit_running and playit_address:
-            addrs.setdefault("playit", str(playit_address).strip())
+            if "playit" not in addrs or (":" not in str(addrs["playit"]) and not addrs.get("playit_ip")):
+                from utils.providers_win import resolve_playit_join_endpoints
+                ep_pl = resolve_playit_join_endpoints(str(addrs.get("playit") or playit_address).strip())
+                if ep_pl.get("playit"):
+                    addrs["playit"] = ep_pl["playit"]
+                if ep_pl.get("playit_ip"):
+                    addrs.setdefault("playit_ip", ep_pl["playit_ip"])
         addrs.setdefault("local", f"localhost:{mc_port}")
         return {
             "is_self": True,
@@ -702,6 +712,13 @@ def resolve_active_host_info(
         p_meta = peers_cfg.get(pid) if isinstance(peers_cfg, dict) else {}
         pname = str((p_meta or {}).get("name") or po.get("owner_name") or pid)
         addrs = dict(po.get("joining_addresses") or {})
+        if addrs.get("playit") and (":" not in str(addrs["playit"]) or not addrs.get("playit_ip")):
+            from utils.providers_win import resolve_playit_join_endpoints
+            ep_pl = resolve_playit_join_endpoints(str(addrs["playit"]).strip())
+            if ep_pl.get("playit"):
+                addrs["playit"] = ep_pl["playit"]
+            if ep_pl.get("playit_ip"):
+                addrs.setdefault("playit_ip", ep_pl["playit_ip"])
         if "tailscale" not in addrs:
             ep_raw = str(pdata.get("_endpoint") or "")
             ep_ip = ep_raw.rsplit(":", 1)[0] if ":" in ep_raw else ep_raw
@@ -789,6 +806,8 @@ def print_status_box(
         provs = set(active_host.get("active_providers") or [])
         if addrs.get("playit"):
             h_rows.extend(_kv_wrapped_rows("Join (Playit):", str(addrs["playit"]), inner_width=inner, label_col=lbl_w, value_prefix=f"{GREEN}{BOLD}", value_suffix=RESET))
+            if addrs.get("playit_ip") and str(addrs["playit_ip"]) != str(addrs["playit"]):
+                h_rows.extend(_kv_wrapped_rows("Playit Direct IP:", str(addrs["playit_ip"]), inner_width=inner, label_col=lbl_w, value_prefix=f"{GREEN}{BOLD}", value_suffix=RESET))
         elif "playit" not in provs and not active_host["is_self"] and active_host.get("reachable"):
             h_rows.extend(_kv_wrapped_rows("Join (Playit):", "Not active on host (Tailscale only)", inner_width=inner, label_col=lbl_w, value_prefix=DIM, value_suffix=RESET))
         if addrs.get("tailscale"):

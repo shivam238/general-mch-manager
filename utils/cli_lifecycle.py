@@ -105,6 +105,8 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
         playit_ok = bool(((prov_res or {}).get("results") or {}).get("playit", {}).get("ok"))
         pl_disp = (addrs.get("playit") or "Running (check Playit dashboard)") if playit_ok else "Not running (start failed)"
         print(f"  Playit.gg:         {pl_disp}")
+        if playit_ok and addrs.get("playit_ip") and addrs["playit_ip"] != pl_disp:
+            print(f"  Playit Direct IP:  {addrs['playit_ip']}")
     if "tailscale" in providers:
         ts = c.collect_tailscale_info()
         if ts.get("ipv4"):

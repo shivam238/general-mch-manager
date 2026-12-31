@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -183,6 +185,177 @@ def _systemd_playit_active() -> bool:
         return False
 
 
+_PLAYIT_HOST_RE = re.compile(r"([a-zA-Z0-9.-]+\.(?:ply\.gg|joinmc\.link)(?::\d+)?)")
+_PLAYIT_IP_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})\b")
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_PLAYIT_DNS_CACHE_LOCK = threading.Lock()
+_PLAYIT_DNS_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def _extract_playit_addr_from_text(text: str) -> str:
+    m = _PLAYIT_HOST_RE.search(text or "")
+    if m:
+        return m.group(1)
+    for m_ip in _PLAYIT_IP_PORT_RE.finditer(text or ""):
+        cand = m_ip.group(1)
+        ip_only = cand.split(":", 1)[0]
+        if ip_only not in ("127.0.0.1", "0.0.0.0"):
+            return cand
+    return ""
+
+
+def _dns_read_name(buf: bytes, off: int) -> tuple[str, int]:
+    labels: list[str] = []
+    jumped = False
+    end_off = off
+    seen: set[int] = set()
+    cur = off
+    while cur < len(buf):
+        if cur in seen:
+            break
+        seen.add(cur)
+        ln = buf[cur]
+        if ln == 0:
+            if not jumped:
+                end_off = cur + 1
+            break
+        if (ln & 0xC0) == 0xC0:
+            if cur + 1 >= len(buf):
+                break
+            ptr = ((ln & 0x3F) << 8) | buf[cur + 1]
+            if not jumped:
+                end_off = cur + 2
+            jumped = True
+            cur = ptr
+            continue
+        cur += 1
+        if cur + ln > len(buf):
+            break
+        labels.append(buf[cur : cur + ln].decode("ascii", errors="replace"))
+        cur += ln
+    return ".".join(labels), end_off
+
+
+def _dns_nameservers() -> list[str]:
+    servers: list[str] = []
+    resolv = Path("/etc/resolv.conf")
+    try:
+        if resolv.is_file():
+            for line in resolv.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if line.startswith("nameserver"):
+                    parts = line.split()
+                    if len(parts) >= 2 and ":" not in parts[1]:
+                        servers.append(parts[1])
+    except OSError:
+        pass
+    for pub in ("1.1.1.1", "8.8.8.8"):
+        if pub not in servers:
+            servers.append(pub)
+    return servers[:3]
+
+
+def _query_minecraft_srv_record(host: str, timeout: float = 0.8) -> tuple[int | None, str]:
+    clean = host.strip().rstrip(".")
+    if not clean or _IPV4_RE.match(clean):
+        return None, ""
+    qname = f"_minecraft._tcp.{clean}"
+    wire_name = b"".join(bytes([len(p)]) + p.encode("ascii", errors="ignore") for p in qname.split(".") if p) + b"\x00"
+    txid = random.randint(1, 0xFFFF)
+    pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + wire_name + struct.pack("!HH", 33, 1)
+
+    for ns in _dns_nameservers():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout)
+            sock.sendto(pkt, (ns, 53))
+            resp, _ = sock.recvfrom(2048)
+        except OSError:
+            continue
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if len(resp) < 12:
+            continue
+        r_id, _flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", resp[:12])
+        if r_id != txid or ancount <= 0:
+            continue
+        off = 12
+        for _ in range(qdcount):
+            _, off = _dns_read_name(resp, off)
+            off += 4
+        for _ in range(ancount):
+            if off >= len(resp):
+                break
+            _, off = _dns_read_name(resp, off)
+            if off + 10 > len(resp):
+                break
+            rtype, _rclass, _ttl, rdlength = struct.unpack("!HHIH", resp[off : off + 10])
+            off += 10
+            if off + rdlength > len(resp):
+                break
+            if rtype == 33 and rdlength >= 7:
+                _prio, _weight, srv_port = struct.unpack("!HHH", resp[off : off + 6])
+                target, _ = _dns_read_name(resp, off + 6)
+                if 1 <= srv_port <= 65535:
+                    return srv_port, target.rstrip(".")
+            off += rdlength
+    return None, ""
+
+
+def _resolve_ipv4_fast(host: str) -> str:
+    clean = host.strip().rstrip(".")
+    if not clean:
+        return ""
+    if _IPV4_RE.match(clean):
+        return clean
+    try:
+        return socket.gethostbyname(clean)
+    except OSError:
+        return ""
+
+
+def resolve_playit_join_endpoints(raw_addr: str, *, ttl_s: float = 120.0) -> dict[str, str]:
+    """Return {'playit': '<host>:<port>', 'playit_ip': '<ipv4>:<port>'} via DNS SRV/A when available."""
+    raw = str(raw_addr or "").strip()
+    if not raw or " " in raw:
+        return {"playit": raw, "playit_ip": ""}
+    now = time.monotonic()
+    with _PLAYIT_DNS_CACHE_LOCK:
+        cached = _PLAYIT_DNS_CACHE.get(raw)
+        if cached and (now - cached[0]) < ttl_s:
+            return dict(cached[1])
+
+    host = raw
+    port_str = ""
+    if ":" in raw and raw.rsplit(":", 1)[1].isdigit():
+        host, port_str = raw.rsplit(":", 1)
+
+    target_host = host
+    if not port_str and not _IPV4_RE.match(host):
+        srv_port, srv_target = _query_minecraft_srv_record(host)
+        if srv_port:
+            port_str = str(srv_port)
+            if srv_target:
+                target_host = srv_target
+
+    display_playit = f"{host}:{port_str}" if port_str and ":" not in raw else raw
+    ip_addr = ""
+    if port_str:
+        resolved_ip = _resolve_ipv4_fast(target_host) or _resolve_ipv4_fast(host)
+        if resolved_ip and resolved_ip != host and not resolved_ip.startswith("127."):
+            ip_addr = f"{resolved_ip}:{port_str}"
+    elif _IPV4_RE.match(host):
+        ip_addr = ""
+
+    out = {"playit": display_playit, "playit_ip": ip_addr}
+    with _PLAYIT_DNS_CACHE_LOCK:
+        _PLAYIT_DNS_CACHE[raw] = (now, dict(out))
+    return out
+
+
 def _query_systemd_playit_address(fallback: str = "") -> str:
     if shutil.which("playit"):
         try:
@@ -195,16 +368,16 @@ def _query_systemd_playit_address(fallback: str = "") -> str:
                 timeout=5,
                 check=False,
             )
-            m = re.search(r"([a-zA-Z0-9.-]+\.(?:ply\.gg|joinmc\.link)(?::\d+)?)", r.stdout or "")
-            if m:
-                return m.group(1)
+            hit = _extract_playit_addr_from_text(r.stdout or "")
+            if hit:
+                return hit
         except Exception:
             pass
     log_path = Path("/var/log/playit/playit.log")
     try:
         if log_path.is_file():
             txt = log_path.read_text(encoding="utf-8", errors="replace")
-            matches = re.findall(r"([a-zA-Z0-9.-]+\.(?:ply\.gg|joinmc\.link)(?::\d+)?)", txt)
+            matches = _PLAYIT_HOST_RE.findall(txt)
             if matches:
                 return matches[-1]
     except Exception:
@@ -296,10 +469,10 @@ class WindowsProviderManager:
             if proc.stdout is None:
                 return
             for line in proc.stdout:
-                m = re.search(r"([a-zA-Z0-9.-]+\.(?:ply\.gg|joinmc\.link)(?::\d+)?)", line)
-                if m:
+                hit = _extract_playit_addr_from_text(line)
+                if hit:
                     with self._lock:
-                        self.playit_address = m.group(1)
+                        self.playit_address = hit
                 if proc.poll() is not None:
                     break
 
@@ -424,7 +597,10 @@ class WindowsProviderManager:
             if ok:
                 active.append("playit")
                 if self.playit_address:
-                    addresses["playit"] = self.playit_address
+                    ep_pl = resolve_playit_join_endpoints(self.playit_address)
+                    addresses["playit"] = ep_pl["playit"] or self.playit_address
+                    if ep_pl.get("playit_ip"):
+                        addresses["playit_ip"] = ep_pl["playit_ip"]
         else:
             self.stop_playit()
 

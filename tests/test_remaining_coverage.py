@@ -2328,6 +2328,77 @@ assert.equal(corruptResp.status, 500);
                     cloud_sync.cleanup_cloud_storage(cfg, keep_manifests=1, dry_run=False)
                 self.assertEqual(calls, [("reserve", "cloud_cleanup"), ("release",)])
 
+    def test_playit_srv_and_direct_ip_port_resolution_and_display(self):
+        import io
+        import os as _os
+        import struct
+        import mc_cli
+        from utils import providers_win, tui
+
+        # 1. Text extractor ignores local loopback and extracts .ply.gg or public IPv4:port
+        self.assertEqual(
+            providers_win._extract_playit_addr_from_text("local 127.0.0.1:25565 -> 147.185.221.225:60686"),
+            "147.185.221.225:60686",
+        )
+        self.assertEqual(
+            providers_win._extract_playit_addr_from_text("tunnel: lr-mystical.tun.ply.gg => 127.0.0.1:25565"),
+            "lr-mystical.tun.ply.gg",
+        )
+
+        # 2. Pure-Python RFC 1035 DNS SRV + IPv4 resolution enriches bare Playit domain with :port + Direct IP:Port
+        providers_win._PLAYIT_DNS_CACHE.clear()
+
+        def _encode_name(host: str) -> bytes:
+            return b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.split(".") if p) + b"\x00"
+
+        class _FakeDnsSock:
+            def __init__(self):
+                self._req = b""
+
+            def settimeout(self, _t):
+                pass
+
+            def sendto(self, data, _addr):
+                self._req = data
+
+            def recvfrom(self, _n):
+                txid = struct.unpack("!H", self._req[:2])[0]
+                qname = _encode_name("_minecraft._tcp.fake-srv.tun.ply.gg")
+                question = qname + struct.pack("!HH", 33, 1)
+                target = _encode_name("fake-srv.tun.ply.gg")
+                rdata = struct.pack("!HHH", 1, 1, 60686) + target
+                # Answer uses compressed name pointer 0xC00C pointing to question QNAME
+                answer = struct.pack("!HHHIH", 0xC00C, 33, 1, 60, len(rdata)) + rdata
+                hdr = struct.pack("!HHHHHH", txid, 0x8180, 1, 1, 0, 0)
+                return hdr + question + answer, ("1.1.1.1", 53)
+
+            def close(self):
+                pass
+
+        with mock.patch("socket.socket", return_value=_FakeDnsSock()), \
+             mock.patch("socket.gethostbyname", return_value="147.185.221.225"):
+            ep = providers_win.resolve_playit_join_endpoints("fake-srv.tun.ply.gg", ttl_s=0)
+        self.assertEqual(ep["playit"], "fake-srv.tun.ply.gg:60686")
+        self.assertEqual(ep["playit_ip"], "147.185.221.225:60686")
+
+        # 3. Both print_startup_summary (TUI) and _print_addresses (plain) show domain:port and Direct IP:Port cleanly
+        cfg = {"cluster_id": "demo-smp", "mc_port": 25565, "voicechat_port": 24454}
+        prov_res = {
+            "results": {"playit": {"ok": True, "msg": "Playit active"}},
+            "addresses": {"playit": "fake-srv.tun.ply.gg:60686", "playit_ip": "147.185.221.225:60686"},
+        }
+        with mock.patch("shutil.get_terminal_size", return_value=_os.terminal_size((96, 35))), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out_box:
+            tui.print_startup_summary(cfg, "crossplay", ["playit"], prov_res, 1234, 1.5, "192.168.1.10", {})
+        box_plain = tui._ANSI_RE.sub("", out_box.getvalue())
+        self.assertIn("fake-srv.tun.ply.gg:60686", box_plain)
+        self.assertIn("147.185.221.225:60686", box_plain)
+
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out_plain:
+            mc_cli._print_addresses(cfg, ["playit"], prov_res)
+        self.assertIn("fake-srv.tun.ply.gg:60686", out_plain.getvalue())
+        self.assertIn("147.185.221.225:60686", out_plain.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
