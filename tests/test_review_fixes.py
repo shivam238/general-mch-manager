@@ -2194,6 +2194,17 @@ class AutoUpdateLaunchCheckTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("SKIP running", buf.getvalue())
 
+            # Different profile running -> _any_local_mc_running detects it via prof["config"]
+            other_srv = Path(tmp) / "other_srv"
+            other_srv.mkdir()
+            profs = [
+                {"profile": "empty", "config": {}},
+                {"profile": "other", "config": {"server_dir": str(other_srv), "server_jar": "paper.jar", "mc_port": 25566}},
+            ]
+            with mock.patch.object(mc_cli, "list_server_profiles", return_value=profs), \
+                 mock.patch.object(mc_cli, "inspect_minecraft_runtime", side_effect=lambda sd, **kw: {"running": str(sd) == str(other_srv)}):
+                self.assertTrue(cli_lifecycle._any_local_mc_running(cfg))
+
 
 if __name__ == "__main__":
     unittest.main()

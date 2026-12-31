@@ -13,16 +13,21 @@ if [[ -x "$MC" ]]; then
         remote_sha="${out#UPDATE }"
         remote_sha="${remote_sha%%[[:space:]]*}"
         if [[ -f "$REPO_INSTALL/update.sh" ]]; then
-            tmp_upd="$(mktemp "${TMPDIR:-/tmp}/pmw-auto-update-XXXXXX.sh")"
-            cp "$REPO_INSTALL/update.sh" "$tmp_upd"
-            chmod +x "$tmp_upd"
-            echo "[AUTO-UPDATE] Updating passmyworld-cli to latest version..."
-            if bash "$tmp_upd"; then
-                if [[ -n "$remote_sha" ]]; then
-                    "$MC" launch-check --record "$remote_sha" >/dev/null 2>&1 || true
+            echo
+            echo "[UPDATE] A new passmyworld-cli update is available (${remote_sha:0:7})."
+            read -r -p "Install update now? [y/N]: " ans || ans=""
+            if [[ "$ans" =~ ^[Yy]$ ]]; then
+                tmp_upd="$(mktemp "${TMPDIR:-/tmp}/pmw-auto-update-XXXXXX.sh")"
+                cp "$REPO_INSTALL/update.sh" "$tmp_upd"
+                chmod +x "$tmp_upd"
+                echo "[AUTO-UPDATE] Updating passmyworld-cli to latest version..."
+                if bash "$tmp_upd"; then
+                    if [[ -n "$remote_sha" ]]; then
+                        "$MC" launch-check --record "$remote_sha" >/dev/null 2>&1 || true
+                    fi
                 fi
+                rm -f "$tmp_upd" 2>/dev/null || true
             fi
-            rm -f "$tmp_upd" 2>/dev/null || true
         fi
     fi
     "$MC" status || true

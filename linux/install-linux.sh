@@ -226,7 +226,7 @@ if [[ -f "$REPO_INSTALL/assets/icon.png" ]]; then
     mkdir -p "$ICON_DST_DIR" "$APPS_DST_DIR"
     install -m 644 "$REPO_INSTALL/assets/icon.png" "$ICON_DST_DIR/passmyworld.png"
     DESKTOP_EXEC="bash -lc \"'$LOCAL_BIN/mcserver' status; echo; exec bash\""
-    [[ -x "$LOCAL_BIN/passmyworld-launch" ]] && DESKTOP_EXEC="$LOCAL_BIN/passmyworld-launch"
+    [[ -x "$LOCAL_BIN/passmyworld-launch" ]] && DESKTOP_EXEC="\"$LOCAL_BIN/passmyworld-launch\""
     cat > "$APPS_DST_DIR/passmyworld.desktop" <<DESKEOF
 [Desktop Entry]
 Type=Application

@@ -891,12 +891,15 @@ def _any_local_mc_running(cfg: dict[str, Any]) -> bool:
         pass
     try:
         for prof in c.list_server_profiles():
-            pcfg = c.load_cluster_config(prof.get("config_path"))
+            pcfg = prof.get("config") or {}
+            sdir = str(pcfg.get("server_dir") or "").strip()
+            if not sdir:
+                continue
             if c.inspect_minecraft_runtime(
-                pcfg["server_dir"],
-                server_jar=pcfg.get("server_jar", "fabric-server-launch.jar"),
-                tmux_session=pcfg.get("tmux_session", "mc-cardboard"),
-                mc_port=int(pcfg.get("mc_port", 25565)),
+                sdir,
+                server_jar=str(pcfg.get("server_jar") or "fabric-server-launch.jar"),
+                tmux_session=str(pcfg.get("tmux_session") or "mc-cardboard"),
+                mc_port=int(pcfg.get("mc_port") or 25565),
             )["running"]:
                 return True
     except Exception:

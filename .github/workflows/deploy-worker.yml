@@ -18,14 +18,21 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Verify Worker JS syntax
-        working-directory: cloudflare_worker
-        run: node --check worker.js
+      - name: Verify Worker JS syntax & tests
+        run: |
+          node --check cloudflare_worker/worker.js
+          python -m pip install -r requirements.txt pytest pytest-xdist
+          python -m pytest -n auto --dist load tests
 
       - name: Deploy Worker via Wrangler (when Cloudflare secrets are set)
         working-directory: cloudflare_worker
@@ -37,4 +44,4 @@ jobs:
             echo "[SKIP] Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in GitHub Repo Settings -> Secrets and variables -> Actions to enable auto-deploy."
             exit 0
           fi
-          npx --yes wrangler deploy
+          npx --yes wrangler@4.177.0 deploy
