@@ -7,6 +7,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -85,8 +86,17 @@ def ui_is_live(min_cols: int = 58, min_rows: int = 8) -> bool:
         return True
 
 
+def _char_display_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
 def _visible_len(text: str) -> int:
-    return len(_ANSI_RE.sub("", text))
+    plain = _ANSI_RE.sub("", text)
+    if plain.isascii():
+        return len(plain)
+    return sum(_char_display_width(ch) for ch in plain)
 
 
 def _box_chars() -> dict[str, str]:
@@ -128,8 +138,20 @@ def _fit_line_for_box(line: str, inner: int) -> tuple[str, int]:
         return line, vis
     ell = "…" if _supports_unicode() else "."
     plain = _ANSI_RE.sub("", line)
-    clipped = plain[: max(1, inner - 1)] + ell
-    return clipped, len(clipped)
+    budget = max(1, inner - 1)
+    if plain.isascii():
+        clipped = plain[:budget] + ell
+        return clipped, len(clipped)
+    out_chars: list[str] = []
+    used = 0
+    for ch in plain:
+        cw = _char_display_width(ch)
+        if used + cw > budget:
+            break
+        out_chars.append(ch)
+        used += cw
+    clipped = "".join(out_chars) + ell
+    return clipped, used + _char_display_width(ell)
 
 
 def box_lines(title: str, rows: list[str], *, width: int = 68, sections: list[list[str]] | None = None) -> list[str]:

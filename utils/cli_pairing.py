@@ -546,7 +546,17 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
 
 def _is_encrypted_endpoint(endpoint: str) -> bool:
     """True for loopback or Tailscale addresses, where plain HTTP is not exposed to the LAN."""
-    host = str(endpoint).rsplit(":", 1)[0].strip("[]").lower()
+    raw = str(endpoint or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("[") and "]:" in raw:
+        host = raw[1:].split("]:", 1)[0].strip().lower()
+    elif raw.startswith("[") and raw.endswith("]"):
+        host = raw[1:-1].strip().lower()
+    elif raw.count(":") == 1:
+        host = raw.split(":", 1)[0].strip().lower()
+    else:
+        host = raw.lower()
     if host == "localhost" or host.endswith(".ts.net"):
         return True
     try:

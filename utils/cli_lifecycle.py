@@ -1742,7 +1742,7 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
         cur_cfg, own, rt = _menu_snapshot(cfg)
         state_kind, options = _build_menu_options(cur_cfg, own, rt)
 
-        def _header_rows() -> list[str]:
+        def _header_rows(cur_cfg: dict[str, Any] = cur_cfg, rt: dict[str, Any] = rt) -> list[str]:
             # Re-read lightweight ownership so paused countdown updates cleanly on poll ticks
             own_live = c.load_ownership(cur_cfg)
             prof_lbl = str(cur_cfg.get("profile_name") or cur_cfg.get("cluster_id") or "default")

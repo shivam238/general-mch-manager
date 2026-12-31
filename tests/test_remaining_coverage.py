@@ -699,6 +699,20 @@ class RemainingCoverageTests(unittest.TestCase):
         self.assertTrue(running)
         self.assertEqual(addr, "live.tun.ply.gg")
 
+    def test_encrypted_endpoint_bare_ipv6_and_tui_wide_chars(self):
+        from utils import cli_pairing, tui
+
+        self.assertTrue(cli_pairing._is_encrypted_endpoint("fd7a:115c:a1e0::1"))
+        self.assertTrue(cli_pairing._is_encrypted_endpoint("[fd7a:115c:a1e0::1]:7842"))
+        self.assertTrue(cli_pairing._is_encrypted_endpoint("100.72.65.38:7842"))
+        self.assertTrue(cli_pairing._is_encrypted_endpoint("my-host.ts.net:7842"))
+        self.assertFalse(cli_pairing._is_encrypted_endpoint("192.168.1.50:7842"))
+
+        self.assertEqual(tui._visible_len("\x1b[32m日本語\x1b[0m"), 6)
+        clipped, width = tui._fit_line_for_box("日本語テスト", 6)
+        self.assertLessEqual(width, 6)
+        self.assertTrue(clipped.endswith(("…", ".")))
+
     def test_playit_ui_status_and_systemd_tty_fallback(self):
         import mc_cli
         from utils import tui
