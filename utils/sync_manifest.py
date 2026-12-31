@@ -462,16 +462,37 @@ def compute_sync_plan(
         unchanged.sort()
 
     local_entries, _ = _scan_persistent_stats(root)
-    to_delete: list[str] = [
-        rel_posix for _, rel_posix, _, _ in local_entries
-        if rel_posix not in remote_files
-    ]
+    unchanged_set = set(unchanged)
+    remote_by_lower: dict[str, list[str]] = {}
+    for r_posix in remote_files:
+        remote_by_lower.setdefault(r_posix.lower(), []).append(r_posix)
+
+    to_delete: list[str] = []
+    to_rename: list[dict[str, str]] = []
+    for _, rel_posix, _, _ in local_entries:
+        if rel_posix in remote_files:
+            continue
+        renamed_to = ""
+        local_fp = root / validate_rel_posix(rel_posix)
+        for cand_remote in remote_by_lower.get(rel_posix.lower(), ()):
+            if cand_remote in unchanged_set:
+                try:
+                    if os.path.samefile(local_fp, root / validate_rel_posix(cand_remote)):
+                        renamed_to = cand_remote
+                        break
+                except OSError:
+                    pass
+        if renamed_to:
+            to_rename.append({"from": rel_posix, "to": renamed_to})
+        else:
+            to_delete.append(rel_posix)
 
     return {
         "to_download": to_download,
         "download_bytes": download_bytes,
         "unchanged": unchanged,
         "to_delete": to_delete,
+        "to_rename": to_rename,
         "empty_dirs": list(remote_manifest.get("empty_dirs") or []),
     }
 
@@ -555,8 +576,31 @@ def _rollback_sync_paths(
     rollback_root: Path,
     remove_rel_paths: list[Path],
     restore_rel_paths: list[Path],
+    rename_pairs: list[tuple[Path, Path]] | None = None,
 ) -> list[str]:
     rollback_errors: list[str] = []
+    for fr_rel, to_rel in reversed(list(rename_pairs or [])):
+        orig = root / fr_rel
+        dst = root / to_rel
+        hop = rollback_root / ".rename_hop" / fr_rel
+        try:
+            if hop.exists() and not hop.is_symlink():
+                orig.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(hop), str(orig))
+            elif dst.exists() and not dst.is_symlink():
+                same = False
+                if orig.exists():
+                    try:
+                        same = os.path.samefile(dst, orig)
+                    except OSError:
+                        same = False
+                if not orig.exists() or same:
+                    hop.parent.mkdir(parents=True, exist_ok=True)
+                    orig.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(hop))
+                    shutil.move(str(hop), str(orig))
+        except Exception as rn_err:
+            rollback_errors.append(f"revert rename {to_rel.as_posix()} -> {fr_rel.as_posix()}: {rn_err}")
     for rel_p in remove_rel_paths:
         target = root / rel_p
         try:
@@ -585,6 +629,17 @@ def _rollback_sync_paths(
     return rollback_errors
 
 
+def _collect_rollback_rels(rb_dir: Path) -> list[Path]:
+    restore_rels: list[Path] = []
+    for cur_r, dirs, files in os.walk(rb_dir, topdown=True, followlinks=False):
+        dirs[:] = [d for d in dirs if d != ".rename_hop"]
+        for fn in files:
+            if fn.startswith(SYNC_JOURNAL_FILENAME):
+                continue
+            restore_rels.append((Path(cur_r) / fn).relative_to(rb_dir))
+    return restore_rels
+
+
 def recover_incomplete_sync_rollbacks(local_server_dir: str | Path) -> tuple[bool, str]:
     """Recover any interrupted `apply_staged_sync` recorded by `.apply-journal.json` (e.g. power cut)."""
     root = Path(local_server_dir).expanduser().resolve()
@@ -611,14 +666,15 @@ def recover_incomplete_sync_rollbacks(local_server_dir: str | Path) -> tuple[boo
                 remove_rels.append(validate_rel_posix(str(s)))
             except ValueError:
                 pass
-        restore_rels: list[Path] = []
-        for cur_r, _dirs, files in os.walk(rb_dir, topdown=True, followlinks=False):
-            for fn in files:
-                if fn.startswith(SYNC_JOURNAL_FILENAME):
-                    continue
-                fp = Path(cur_r) / fn
-                restore_rels.append(fp.relative_to(rb_dir))
-        errs = _rollback_sync_paths(root, rb_dir, remove_rels, restore_rels)
+        restore_rels = _collect_rollback_rels(rb_dir)
+        rename_pairs: list[tuple[Path, Path]] = []
+        for rn in jdata.get("renames") or []:
+            if isinstance(rn, dict):
+                try:
+                    rename_pairs.append((validate_rel_posix(str(rn.get("from") or "")), validate_rel_posix(str(rn.get("to") or ""))))
+                except ValueError:
+                    pass
+        errs = _rollback_sync_paths(root, rb_dir, remove_rels, restore_rels, rename_pairs=rename_pairs)
         if errs:
             return False, f"Incomplete recovery from {rb_dir}: {'; '.join(errs[:3])}"
         journal_p.unlink(missing_ok=True)
@@ -686,11 +742,17 @@ def apply_staged_sync(
     journal_path = rollback_root / SYNC_JOURNAL_FILENAME
 
     new_rels: list[Path] = []
+    rename_pairs: list[tuple[Path, Path]] = []
 
     try:
         _emit(20, f"Applying {len(plan['to_download'])} file update(s)...")
         affected_rels = [validate_rel_posix(item["path"]) for item in plan["to_download"]]
         delete_rels = [validate_rel_posix(p) for p in plan["to_delete"]]
+        rename_pairs = [
+            (validate_rel_posix(str(rn["from"])), validate_rel_posix(str(rn["to"])))
+            for rn in (plan.get("to_rename") or [])
+            if isinstance(rn, dict) and rn.get("from") and rn.get("to")
+        ]
 
         # Only files that did not exist before sync should be unlinked if rollback triggers.
         new_rels = [r for r in affected_rels if not (root / r).is_file()]
@@ -702,6 +764,7 @@ def apply_staged_sync(
                 "transfer_id": transfer_id,
                 "new_files": [r.as_posix() for r in new_rels],
                 "to_delete": [str(p) for p in (plan.get("to_delete") or [])],
+                "renames": [{"from": fr.as_posix(), "to": to.as_posix()} for fr, to in rename_pairs],
             }, separators=(",", ":")))
             jfh.flush()
             os.fsync(jfh.fileno())
@@ -722,6 +785,17 @@ def apply_staged_sync(
             dest = root / rel_p
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
+
+        # 3b. Case-only renames (via hop inside rollback_root so NTFS case collisions apply cleanly)
+        for fr_rel, to_rel in rename_pairs:
+            src_r = root / fr_rel
+            dst_r = root / to_rel
+            if src_r.exists() and not src_r.is_symlink():
+                hop_r = rollback_root / ".rename_hop" / fr_rel
+                hop_r.parent.mkdir(parents=True, exist_ok=True)
+                dst_r.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src_r), str(hop_r))
+                shutil.move(str(hop_r), str(dst_r))
 
         # 4. Create empty persistent directories from manifest
         for ed in plan.get("empty_dirs") or []:
@@ -798,13 +872,8 @@ def apply_staged_sync(
     except BaseException as e:
         # Roll back to pre-apply state (even on KeyboardInterrupt); derive originals from disk so a
         # signal between a move and list bookkeeping can never lose a backed-up file.
-        restore_rels = [
-            (Path(d) / fn).relative_to(rollback_root)
-            for d, _dirs, files in os.walk(rollback_root)
-            for fn in files
-            if not fn.startswith(SYNC_JOURNAL_FILENAME)
-        ]
-        rollback_errors = _rollback_sync_paths(root, rollback_root, new_rels, restore_rels)
+        restore_rels = _collect_rollback_rels(rollback_root)
+        rollback_errors = _rollback_sync_paths(root, rollback_root, new_rels, restore_rels, rename_pairs=rename_pairs)
         journal_path.unlink(missing_ok=True)
         if not rollback_errors:
             shutil.rmtree(rollback_root, ignore_errors=True)

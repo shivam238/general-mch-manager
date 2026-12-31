@@ -1003,7 +1003,7 @@ def pull_server_from_cloud(
     progress(20, "Computing incremental local delta...")
     plan = compute_sync_plan(manifest, server_dir, cached_manifest=load_manifest_cache(manifest_stat_cache_path(cfg)))
     to_dl = plan["to_download"]
-    if not to_dl and not plan["to_delete"]:
+    if not to_dl and not plan["to_delete"] and not plan.get("to_rename"):
         progress(100, "Local server already matches cloud manifest.")
         return True, "Local server already up-to-date with cloud."
 

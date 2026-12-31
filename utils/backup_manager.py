@@ -281,13 +281,16 @@ def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int
                     elif de.is_file(follow_symlinks=False):
                         try:
                             st_f = de.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
+                        except OSError as exc:
+                            raise RuntimeError(
+                                f"Cannot stat server file '{'/'.join(child_parts)}' during backup: {exc}"
+                            ) from exc
                         mtime_ns = int(getattr(st_f, "st_mtime_ns", int(st_f.st_mtime * 1_000_000_000)))
                         rel_posix = "/".join(child_parts)
                         entries.append((Path(de.path), rel_posix, int(st_f.st_size), mtime_ns))
-        except OSError:
-            continue
+        except OSError as exc:
+            rel_dir = "/".join(rel_parts) or "."
+            raise RuntimeError(f"Cannot read server directory '{rel_dir}' during backup: {exc}") from exc
 
         subdirs.sort(key=lambda x: x[0])
         for _, child_p, child_parts in reversed(subdirs):
@@ -1398,8 +1401,8 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
             safe_rmtree(bak_target)
 
     if rollback_dir.exists():
-        # Reclaim excluded top-level runtime/install directories & local machine keys after successful swap.
-        preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json"}
+        # Reclaim excluded top-level runtime/install directories, salvaged rollback files, & local keys after swap.
+        preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json", ".mc-sync-rollback"}
         for name in preserve_names:
             old_item = rollback_dir / name
             dst_item = server_path / name

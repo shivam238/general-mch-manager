@@ -2206,5 +2206,112 @@ class AutoUpdateLaunchCheckTests(unittest.TestCase):
                 self.assertTrue(cli_lifecycle._any_local_mc_running(cfg))
 
 
+class BackupAndCaseRenameSafetyTests(unittest.TestCase):
+    def test_unreadable_server_dir_fails_backup_instead_of_partial_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            bkp = root / "bkp"
+            (srv / "world" / "region").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"LEVEL")
+            (srv / "world" / "region" / "r.0.0.mca").write_bytes(b"REGION")
+
+            real_scandir = os.scandir
+
+            def _deny_region(path="."):
+                if Path(path).name == "region":
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_scandir(path)
+
+            with mock.patch("utils.backup_manager.os.scandir", side_effect=_deny_region):
+                with self.assertRaises(RuntimeError) as ctx:
+                    backup_manager.create_verified_tar_backup(srv, bkp)
+            self.assertIn("region", str(ctx.exception))
+            self.assertEqual(list(bkp.glob("minecraft-server-*.tar.gz")), [])
+
+    def test_restore_preserves_mc_sync_rollback_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            bkp = root / "bkp"
+            (srv / "world").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"V1")
+            (srv / "fabric-server-launch.jar").write_bytes(b"JAR")
+
+            arc = backup_manager.create_verified_tar_backup(srv, bkp)
+
+            rb_saved = srv / ".mc-sync-rollback" / "tx-salvage" / "world" / "salvaged.dat"
+            rb_saved.parent.mkdir(parents=True)
+            rb_saved.write_bytes(b"KEEP_ME")
+
+            ok, msg = backup_manager.restore_tar_backup(arc, srv, force=True)
+            self.assertTrue(ok, msg)
+            self.assertTrue(rb_saved.is_file(), ".mc-sync-rollback salvaged file must survive restore")
+            self.assertEqual(rb_saved.read_bytes(), b"KEEP_ME")
+
+    def test_case_only_rename_moves_instead_of_deleting_on_case_insensitive_fs(self):
+        from utils import sync_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_srv = root / "linux_host"
+            dst_srv = root / "win_host"
+            (src_srv / "mods").mkdir(parents=True)
+            (dst_srv / "mods").mkdir(parents=True)
+            (src_srv / "world").mkdir(parents=True)
+            (dst_srv / "world").mkdir(parents=True)
+            (src_srv / "world" / "level.dat").write_bytes(b"W")
+            (dst_srv / "world" / "level.dat").write_bytes(b"W")
+            (src_srv / "mods" / "A.jar").write_bytes(b"MODBYTES")
+            (dst_srv / "mods" / "a.jar").write_bytes(b"MODBYTES")
+
+            manifest = sync_manifest.build_manifest(src_srv)
+
+            # Simulate NTFS case-insensitive Path("mods/A.jar") resolving to existing "mods/a.jar"
+            orig_is_file = Path.is_file
+            orig_stat = Path.stat
+            orig_samefile = os.path.samefile
+            a_lower = (dst_srv / "mods" / "a.jar").resolve()
+            a_upper = (dst_srv / "mods" / "A.jar").resolve()
+
+            def _ntfs_is_file(self_p):
+                if self_p.resolve() == a_upper and a_lower.exists():
+                    return True
+                return orig_is_file(self_p)
+
+            def _ntfs_stat(self_p, *, follow_symlinks=True):
+                if self_p.resolve() == a_upper and a_lower.exists():
+                    return orig_stat(a_lower, follow_symlinks=follow_symlinks)
+                return orig_stat(self_p, follow_symlinks=follow_symlinks)
+
+            def _ntfs_sha(p):
+                if Path(p).resolve() == a_upper and a_lower.exists():
+                    return sync_manifest.sha256_file(a_lower)
+                return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+            def _ntfs_samefile(p1, p2):
+                s = {Path(p1).resolve(), Path(p2).resolve()}
+                if s == {a_lower, a_upper} and a_lower.exists():
+                    return True
+                return orig_samefile(p1, p2)
+
+            with mock.patch.object(Path, "is_file", _ntfs_is_file), \
+                 mock.patch.object(Path, "stat", _ntfs_stat), \
+                 mock.patch.object(sync_manifest, "sha256_file", side_effect=_ntfs_sha), \
+                 mock.patch.object(sync_manifest.os.path, "samefile", side_effect=_ntfs_samefile):
+                plan = sync_manifest.compute_sync_plan(manifest, dst_srv)
+
+            self.assertEqual(plan["to_delete"], [])
+            self.assertEqual(plan["to_rename"], [{"from": "mods/a.jar", "to": "mods/A.jar"}])
+
+            tid = "tx-case-1"
+            sync_manifest.staging_dir_for(dst_srv, tid).mkdir(parents=True, exist_ok=True)
+            ok, msg = sync_manifest.apply_staged_sync(dst_srv, tid, manifest, plan)
+            self.assertTrue(ok, msg)
+            self.assertTrue((dst_srv / "mods" / "A.jar").is_file())
+            self.assertEqual((dst_srv / "mods" / "A.jar").read_bytes(), b"MODBYTES")
+            self.assertEqual(os.listdir(dst_srv / "mods"), ["A.jar"])
+
+
 if __name__ == "__main__":
     unittest.main()
