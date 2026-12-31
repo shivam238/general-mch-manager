@@ -982,7 +982,7 @@ def restore_delta_backup(
         return False, msg
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-delta-restore-", dir=str(server_path.parent)))
-    rollback_dir = server_path.parent / f".mcserver-delta-rollback-{int(time.time())}"
+    rollback_dir = server_path.parent / f".mcserver-delta-rollback-{int(time.time() * 1000)}"
     moved_for_rollback: list[Path] = []
     placed_files: list[Path] = []
     server_path.mkdir(parents=True, exist_ok=True)
@@ -1087,12 +1087,13 @@ def restore_delta_backup(
             f"({len(backed_up_files)} restored, {len(newly_added)} added-files removed)"
         )
     except Exception as e:
+        rollback_errors: list[str] = []
         for placed in placed_files:
             try:
                 if placed.exists():
                     placed.unlink()
-            except OSError:
-                pass
+            except OSError as rm_err:
+                rollback_errors.append(f"remove staged {placed.name}: {rm_err}")
         for rel_p in moved_for_rollback:
             rb_src = rollback_dir / rel_p
             dest = server_path / rel_p
@@ -1100,9 +1101,15 @@ def restore_delta_backup(
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     shutil.move(str(rb_src), str(dest))
-                except Exception:
-                    pass
+                except Exception as mv_err:
+                    rollback_errors.append(f"restore {rel_p.as_posix()}: {mv_err}")
         safe_rmtree(stage_dir)
+        if rollback_errors:
+            return (
+                False,
+                f"Delta restore failed and rollback was INCOMPLETE ({'; '.join(rollback_errors[:3])}). "
+                f"Original files preserved at: {rollback_dir} ({e})",
+            )
         safe_rmtree(rollback_dir)
         return False, f"Delta restore failed safely: {e}"
 

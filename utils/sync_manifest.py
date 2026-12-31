@@ -566,7 +566,10 @@ def apply_staged_sync(
                 return False, f"Staged file missing or corrupt before apply: {rel_posix}"
 
     if rollback_root.exists():
-        shutil.rmtree(rollback_root, ignore_errors=True)
+        if any(rollback_root.iterdir()):
+            rollback_root = rollback_root.parent / f"{rollback_root.name}-{int(time.time() * 1000)}"
+        else:
+            shutil.rmtree(rollback_root, ignore_errors=True)
     rollback_root.mkdir(parents=True, exist_ok=True)
 
     placed_new_paths: list[Path] = []
@@ -667,13 +670,14 @@ def apply_staged_sync(
         return True, f"Applied and verified {len(remote_files)} files ({len(plan['to_download'])} updated, {len(plan['unchanged'])} unchanged, {len(plan['to_delete'])} removed)."
 
     except Exception as e:
-        # Roll back to pre-apply state
+        # Roll back to pre-apply state; never delete preserved originals if any move fails.
+        rollback_errors: list[str] = []
         for placed in placed_new_paths:
             try:
                 if placed.exists():
                     placed.unlink()
-            except OSError:
-                pass
+            except OSError as rm_err:
+                rollback_errors.append(f"remove staged {placed.name}: {rm_err}")
         for rel_p in backed_up_rel_paths:
             rb_src = rollback_root / rel_p
             dest = root / rel_p
@@ -681,7 +685,13 @@ def apply_staged_sync(
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     shutil.move(str(rb_src), str(dest))
-                except Exception:
-                    pass
+                except Exception as mv_err:
+                    rollback_errors.append(f"restore {rel_p.as_posix()}: {mv_err}")
+        if rollback_errors:
+            return (
+                False,
+                f"Sync apply failed and rollback was INCOMPLETE ({'; '.join(rollback_errors[:3])}). "
+                f"Original files preserved at: {rollback_root} (Error: {e})",
+            )
         shutil.rmtree(rollback_root, ignore_errors=True)
         return False, f"Sync apply failed and rolled back safely: {e}"

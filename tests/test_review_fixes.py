@@ -1,5 +1,8 @@
+import hashlib
 import io
 import os
+import shutil
+import tarfile
 import tempfile
 import threading
 import time
@@ -8,10 +11,12 @@ from pathlib import Path
 from unittest import mock
 
 import mc_cli
-from utils import cli_pairing, cloud_sync, cluster_api, handover
+from utils import backup_manager, cli_pairing, cloud_sync, cluster_api, handover, sync_manifest
 from utils.cluster_state import (
     cluster_mutex,
     get_or_create_local_token,
+    load_cluster_config,
+    merge_remote_peers,
     save_cluster_config,
     save_ownership,
     sign_cluster_headers,
@@ -384,6 +389,152 @@ class RuntimeAndWorkerCompatTests(unittest.TestCase):
                 self.assertTrue(handled)
                 self.assertEqual(h.code, 200)
                 self.assertTrue(mutex_free_during_wait["ok"])
+
+
+class SyncRollbackAndPeerMergeTests(unittest.TestCase):
+    def test_apply_staged_sync_preserves_rollback_on_double_failure_and_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            srv.mkdir()
+            orig_bytes = b"ORIGINAL_CRITICAL_DATA"
+            (srv / "a.dat").write_bytes(orig_bytes)
+
+            new_bytes = b"NEW_DATA_FROM_PEER"
+            new_sha = hashlib.sha256(new_bytes).hexdigest()
+            src_remote = Path(tmp) / "remote_src"
+            src_remote.mkdir()
+            (src_remote / "a.dat").write_bytes(new_bytes)
+            manifest = sync_manifest.build_manifest(src_remote)
+
+            tid = "xfer-double-fail"
+            stage_file = sync_manifest.staging_dir_for(srv, tid) / "files" / "a.dat"
+            stage_file.parent.mkdir(parents=True, exist_ok=True)
+            stage_file.write_bytes(new_bytes)
+
+            plan = {
+                "to_download": [{"path": "a.dat", "size": len(new_bytes), "sha256": new_sha}],
+                "unchanged": [],
+                "to_delete": [],
+                "empty_dirs": [],
+            }
+
+            orig_move = shutil.move
+            calls = {"n": 0}
+
+            def failing_move(src, dst):
+                calls["n"] += 1
+                # 1st move: a.dat -> rollback_root (succeeds)
+                if calls["n"] == 1:
+                    return orig_move(src, dst)
+                # 2nd move (staged -> a.dat) AND 3rd move (rollback_root -> a.dat) fail!
+                raise PermissionError("simulated disk/lock failure")
+
+            with mock.patch("utils.sync_manifest.shutil.move", side_effect=failing_move):
+                ok, msg = sync_manifest.apply_staged_sync(srv, tid, manifest, plan)
+
+            self.assertFalse(ok)
+            self.assertIn("INCOMPLETE", msg)
+            self.assertNotIn("rolled back safely", msg)
+            rb_root = sync_manifest.rollback_dir_for(srv, tid)
+            self.assertTrue((rb_root / "a.dat").is_file())
+            self.assertEqual((rb_root / "a.dat").read_bytes(), orig_bytes)
+
+            # Retry with SAME transfer_id MUST NOT wipe the earlier preserved rollback_root!
+            stage_file.write_bytes(new_bytes)
+            ok2, msg2 = sync_manifest.apply_staged_sync(srv, tid, manifest, plan)
+            self.assertTrue(ok2, msg2)
+            self.assertEqual((rb_root / "a.dat").read_bytes(), orig_bytes)
+            self.assertEqual((srv / "a.dat").read_bytes(), new_bytes)
+
+    def test_restore_delta_backup_preserves_rollback_on_double_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            srv.mkdir()
+            (srv / "world.dat").write_bytes(b"CURRENT_WORLD_BYTES")
+
+            old_data = b"BACKUP_OLD_WORLD"
+            old_sha = hashlib.sha256(old_data).hexdigest()
+            arc = root / "delta.tar.gz"
+            meta = {
+                "type": "pre_sync_delta",
+                "backed_up_files": ["world.dat"],
+                "newly_added": [],
+                "file_hashes": {"world.dat": old_sha},
+            }
+            import json
+            with tarfile.open(arc, "w:gz") as tf:
+                ti_m = tarfile.TarInfo(backup_manager.DELTA_MANIFEST_NAME)
+                mb = json.dumps(meta).encode("utf-8")
+                ti_m.size = len(mb)
+                tf.addfile(ti_m, io.BytesIO(mb))
+
+                ti_w = tarfile.TarInfo("world.dat")
+                ti_w.size = len(old_data)
+                tf.addfile(ti_w, io.BytesIO(old_data))
+            Path(f"{arc}.sha256").write_text(f"{backup_manager.sha256_file(arc)}  delta.tar.gz\n", encoding="utf-8")
+
+            orig_move = shutil.move
+            calls = {"n": 0}
+
+            def failing_move(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return orig_move(src, dst)
+                raise PermissionError("simulated restore/rollback lock")
+
+            with mock.patch("utils.backup_manager.shutil.move", side_effect=failing_move):
+                ok, msg = backup_manager.restore_delta_backup(arc, srv)
+
+            self.assertFalse(ok)
+            self.assertIn("INCOMPLETE", msg)
+            rb_dirs = [p for p in root.iterdir() if p.name.startswith(".mcserver-delta-rollback-")]
+            self.assertEqual(len(rb_dirs), 1)
+            self.assertEqual((rb_dirs[0] / "world.dat").read_bytes(), b"CURRENT_WORLD_BYTES")
+
+    def test_merge_remote_peers_preserves_new_secret_and_filters_revoked_peers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                old_sec = "1" * 64
+                new_sec = "2" * 64
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "smp",
+                    "cluster_secret": old_sec,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "peers": {},
+                    "revoked_peers": [],
+                })
+                stale_cfg = load_cluster_config()
+
+                # Another command rotates secret and kicks 'kicked-peer' on disk while stale_cfg is still held in memory
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "smp",
+                    "cluster_secret": new_sec,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "peers": {},
+                    "revoked_peers": ["kicked-peer"],
+                })
+
+                changed = merge_remote_peers(
+                    stale_cfg,
+                    {
+                        "kicked-peer": {"name": "BadGuy", "endpoints": ["100.64.0.9:7842"], "port": 7842},
+                        "good-peer": {"name": "GoodGuy", "endpoints": ["100.64.0.8:7842"], "port": 7842},
+                    },
+                    persist=True,
+                )
+                self.assertTrue(changed)
+                disk = load_cluster_config()
+                self.assertEqual(disk["cluster_secret"], new_sec)
+                self.assertEqual(disk["revoked_peers"], ["kicked-peer"])
+                self.assertNotIn("kicked-peer", disk["peers"])
+                self.assertIn("good-peer", disk["peers"])
+                self.assertNotIn("kicked-peer", stale_cfg["peers"])
+                self.assertIn("good-peer", stale_cfg["peers"])
 
 
 if __name__ == "__main__":

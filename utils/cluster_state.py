@@ -42,6 +42,7 @@ MAX_CACHED_NONCES = 4096
 
 _LOCAL_TOKEN_LOCK = threading.Lock()
 _NONCE_LOCK = threading.Lock()
+_CONFIG_MERGE_LOCK = threading.Lock()
 _USED_NONCES: dict[tuple[str, str], float] = {}
 
 
@@ -496,27 +497,32 @@ def save_cluster_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return load_cluster_config()
 
 
-def merge_remote_peers(
-    cfg: dict[str, Any],
-    remote_peers: dict[str, Any] | None,
-    *,
-    persist: bool = True,
+def _apply_peer_merge(
+    target_cfg: dict[str, Any],
+    remote_peers: dict[str, Any],
+    extra_revoked: set[str] | None = None,
 ) -> bool:
-    """Merge discovered peer endpoints from Cloudflare DO or multi-host tokens into cfg['peers']."""
-    if not isinstance(remote_peers, dict) or not remote_peers:
-        return False
-    my_id = str(cfg.get("node_id") or "").strip()
-    peers = cfg.setdefault("peers", {})
+    """Merge non-revoked entries from remote_peers into target_cfg['peers'] in place."""
+    my_id = str(target_cfg.get("node_id") or "").strip()
+    revoked = {
+        str(x).strip()
+        for x in (target_cfg.get("revoked_peers") or [])
+        if str(x).strip()
+    }
+    if extra_revoked:
+        revoked |= extra_revoked
+
+    peers = target_cfg.setdefault("peers", {})
     if not isinstance(peers, dict):
         peers = {}
-        cfg["peers"] = peers
+        target_cfg["peers"] = peers
     changed = False
 
     for pid, meta in remote_peers.items():
         pid_clean = str(pid or "").strip()
-        if not pid_clean or pid_clean == my_id or not isinstance(meta, dict):
+        if not pid_clean or pid_clean == my_id or pid_clean in revoked or not isinstance(meta, dict):
             continue
-        port = int(meta.get("port") or cfg.get("agent_port") or DEFAULT_AGENT_PORT)
+        port = int(meta.get("port") or target_cfg.get("agent_port") or DEFAULT_AGENT_PORT)
         name = str(meta.get("name") or pid_clean).strip() or pid_clean
         raw_eps = meta.get("endpoints") if isinstance(meta.get("endpoints"), list) else []
         eps: list[str] = []
@@ -555,10 +561,29 @@ def merge_remote_peers(
             if meta.get("os"):
                 existing["os"] = str(meta["os"])
             changed = True
-
-    if changed and persist and cluster_config_path().is_file():
-        save_cluster_config(cfg)
     return changed
+
+
+def merge_remote_peers(
+    cfg: dict[str, Any],
+    remote_peers: dict[str, Any] | None,
+    *,
+    persist: bool = True,
+) -> bool:
+    """Merge discovered peer endpoints from Cloudflare DO or multi-host tokens into cfg['peers']."""
+    if not isinstance(remote_peers, dict) or not remote_peers:
+        return False
+    cfg_revoked = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
+    if persist and cluster_config_path().is_file():
+        with _CONFIG_MERGE_LOCK:
+            disk_cfg = load_cluster_config()
+            disk_revoked = {str(x).strip() for x in (disk_cfg.get("revoked_peers") or []) if str(x).strip()}
+            changed_disk = _apply_peer_merge(disk_cfg, remote_peers, extra_revoked=cfg_revoked)
+            _apply_peer_merge(cfg, remote_peers, extra_revoked=disk_revoked)
+            if changed_disk:
+                save_cluster_config(disk_cfg)
+            return changed_disk
+    return _apply_peer_merge(cfg, remote_peers)
 
 
 def load_ownership(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
