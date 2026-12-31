@@ -587,6 +587,7 @@ def load_cluster_config() -> dict[str, Any]:
         "java_bin": str(raw.get("java_bin") or ""),
         "min_ram": str(raw.get("min_ram") or "1536M"),
         "max_ram": str(raw.get("max_ram") or "3584M"),
+        "startup_timeout_seconds": raw.get("startup_timeout_seconds"),
         "server_uid": str(raw.get("server_uid") or "").strip(),
         "backup_retention": _safe_int(raw.get("backup_retention"), 10),
         "pre_sync_backup": str(raw.get("pre_sync_backup") or "delta"),
@@ -1040,6 +1041,20 @@ def query_peers_parallel(
     return [(pid, *results[pid]) for pid in ids]
 
 
+def get_startup_timeout_seconds(cfg: dict[str, Any] | None = None, *, default: float = 180.0) -> float:
+    """Resolve configurable Minecraft startup wait timeout (seconds), floored at 30s."""
+    raw = os.environ.get("MC_STARTUP_TIMEOUT_SECONDS")
+    if raw is None or not str(raw).strip():
+        raw = (cfg or {}).get("startup_timeout_seconds", default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = float(default)
+    if val != val:  # NaN guard
+        val = float(default)
+    return max(30.0, val)
+
+
 def evaluate_local_start_safety(
     cfg: dict[str, Any],
     ownership: dict[str, Any],
@@ -1088,11 +1103,20 @@ def evaluate_local_start_safety(
             }
 
     if transfer_state != "idle":
+        pending_who = str(ownership.get("pending_new_owner") or "").strip()
+        target_hint = f" to '{pending_who}'" if pending_who else ""
+        if pending_who and owner_id == my_id:
+            action_hint = (
+                f"Have '{pending_who}' re-run 'mcserver on' to finish/resume, "
+                "or run 'mcserver handover-abort' (or 'mcserver recover') if the handover was cancelled."
+            )
+        else:
+            action_hint = "Run 'mcserver recover' (or 'mcserver handover-abort') after checking peer ownership."
         return {
             "can_start": False,
             "needs_handover": (owner_id != my_id),
             "owner_id": owner_id,
-            "reason": f"Fail-closed: interrupted or active handover (transfer_state={transfer_state}). Complete handover or run safe recovery.",
+            "reason": f"Fail-closed: interrupted or active handover (transfer_state={transfer_state}{target_hint}). {action_hint}",
         }
 
     if owner_id != my_id:
@@ -1296,6 +1320,78 @@ def find_moved_server_dir(
             break
 
     return matches[0] if len(matches) == 1 else None
+
+
+def find_conflicting_server_profile(
+    server_dir: str | Path,
+    smp_root: str | Path = "",
+    *,
+    exclude_profile: str = "",
+) -> str | None:
+    """Return another profile's slug if `server_dir` or `smp_root` overlaps its folders."""
+    try:
+        srv_key = os.path.normcase(os.path.realpath(Path(server_dir).expanduser()))
+    except OSError:
+        srv_key = ""
+    try:
+        smp_key = os.path.normcase(os.path.realpath(Path(smp_root).expanduser())) if smp_root else ""
+    except OSError:
+        smp_key = ""
+    excl = str(exclude_profile or "").strip()
+    try:
+        for prof in list_server_profiles():
+            pslug = str(prof.get("profile") or "").strip()
+            if excl and pslug == excl:
+                continue
+            pcfg = prof.get("config") or {}
+            if not pcfg.get("enabled") and not pcfg.get("server_dir"):
+                continue
+            od_srv = str(pcfg.get("server_dir") or "").strip()
+            od_smp = str(pcfg.get("smp_root") or "").strip()
+            if od_srv:
+                try:
+                    other_srv_key = os.path.normcase(os.path.realpath(Path(od_srv).expanduser()))
+                    if srv_key and other_srv_key == srv_key:
+                        return pslug
+                    if smp_key and other_srv_key == smp_key:
+                        return pslug
+                except OSError:
+                    pass
+            if od_smp and smp_key:
+                try:
+                    other_smp_key = os.path.normcase(os.path.realpath(Path(od_smp).expanduser()))
+                    if other_smp_key == smp_key or (srv_key and other_smp_key == srv_key):
+                        return pslug
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return None
+
+
+def suggest_unique_smp_root(base_name: str, *, exclude_profile: str = "") -> Path:
+    """Suggest an isolated `~/Games/minecraft/<slug>` path not claimed by another profile."""
+    slug = _slugify_profile(base_name or DEFAULT_SMP_NAME)
+    base_dir = Path.home() / "Games" / "minecraft"
+    for idx in range(1, 100):
+        cand_name = slug if idx == 1 else f"{slug}-{idx}"
+        cand_root = base_dir / cand_name
+        cand_srv = cand_root / DEFAULT_SERVER_SUBDIR
+        if find_conflicting_server_profile(cand_srv, cand_root, exclude_profile=exclude_profile):
+            continue
+        if not cand_root.exists():
+            return cand_root
+        # Only reuse an existing folder if it is not marked as belonging to a different cluster
+        marker = cand_srv / SERVER_MARKER_FILENAME
+        if not marker.is_file():
+            return cand_root
+        try:
+            mdata = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            mdata = {}
+        if not isinstance(mdata, dict) or not mdata.get("cluster_id") or _slugify_profile(str(mdata.get("cluster_id") or "")) == slug:
+            return cand_root
+    return base_dir / f"{slug}-{uuid.uuid4().hex[:6]}"
 
 
 def validate_target_server_dir(

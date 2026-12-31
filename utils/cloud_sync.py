@@ -1117,14 +1117,17 @@ def pull_server_from_cloud(
 
     progress(10, "Downloading cloud manifest...")
     manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha256}.json")
-    if storage_kind == "s3":
-        r_m = s3_client.get_object_response(_http_session(), cfg, manifest_key, timeout=30.0)
-    else:
-        m_url = _blob_url(sas_url, manifest_key)
-        r_m = requests.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
-    if r_m.status_code != 200:
-        return False, f"Could not download cloud manifest {manifest_sha256} (HTTP {r_m.status_code})"
-    manifest = r_m.json()
+    try:
+        if storage_kind == "s3":
+            r_m = s3_client.get_object_response(_http_session(), cfg, manifest_key, timeout=30.0)
+        else:
+            m_url = _blob_url(sas_url, manifest_key)
+            r_m = requests.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+        if r_m.status_code != 200:
+            return False, f"Could not download cloud manifest {manifest_sha256} (HTTP {r_m.status_code})"
+        manifest = r_m.json()
+    except Exception as exc:
+        return False, f"Cloud manifest download failed: {_short_network_error(exc)}. Check your internet connection and retry."
     if not verify_manifest_digest(manifest) or manifest.get("manifest_sha256") != manifest_sha256:
         return False, "Cloud manifest checksum mismatch!"
 
@@ -1186,10 +1189,13 @@ def pull_server_from_cloud(
                 )
 
     if to_dl:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
-            futs = [pool.submit(_dl_one, it) for it in to_dl]
-            for fut in concurrent.futures.as_completed(futs):
-                fut.result()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                futs = [pool.submit(_dl_one, it) for it in to_dl]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+        except Exception as exc:
+            return False, f"Cloud download failed: {_short_network_error(exc)}. Local files were untouched; check your internet connection and retry."
 
     try:
         from utils import backup_manager

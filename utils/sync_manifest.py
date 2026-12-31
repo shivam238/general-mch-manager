@@ -888,8 +888,8 @@ def apply_staged_sync(
         # signal between a move and list bookkeeping can never lose a backed-up file.
         restore_rels = _collect_rollback_rels(rollback_root)
         rollback_errors = _rollback_sync_paths(root, rollback_root, new_rels, restore_rels, rename_pairs=rename_pairs)
-        journal_path.unlink(missing_ok=True)
         if not rollback_errors:
+            journal_path.unlink(missing_ok=True)
             shutil.rmtree(rollback_root, ignore_errors=True)
         if not isinstance(e, Exception):
             raise

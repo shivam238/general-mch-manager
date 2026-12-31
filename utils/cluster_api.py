@@ -18,6 +18,7 @@ from utils.cluster_state import (
     cluster_mutex,
     get_cluster_state_dir,
     get_or_create_local_token,
+    get_startup_timeout_seconds,
     is_console_allowed,
     load_cluster_config,
     load_ownership,
@@ -797,8 +798,9 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                         _send_json(handler, {"ok": False, "msg": msg_s}, code=500)
                         return True
 
-                # Wait for server readiness outside cluster_mutex so cluster ops do not block for up to 180s
-                deadline = time.monotonic() + 180.0
+                # Wait for server readiness outside cluster_mutex so cluster ops do not block
+                startup_timeout = get_startup_timeout_seconds(cfg)
+                deadline = time.monotonic() + startup_timeout
                 ready = False
                 while time.monotonic() < deadline:
                     if not mc_server.is_running():

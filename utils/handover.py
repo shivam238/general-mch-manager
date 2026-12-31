@@ -230,7 +230,11 @@ def handle_handover_prepare(
             if not stale_prep:
                 return 409, {
                     "ok": False,
-                    "msg": f"Handover already in progress ({cur_tstate} for '{cur_pending or '?'}'). Wait for it to finish or abort.",
+                    "msg": (
+                        f"Handover already in progress ({cur_tstate} for '{cur_pending or '?'}'). "
+                        f"Have '{cur_pending or '?'}' re-run 'mcserver on' to resume, "
+                        f"or on '{my_id}' run 'mcserver handover-abort' (or 'mcserver recover') if it was cancelled."
+                    ),
                     "ownership": own,
                 }
 
@@ -848,7 +852,7 @@ def perform_handover_to_me(
             # Do NOT abort peer or discard staging on download interruption so next retry can resume already-verified files!
             return (
                 False,
-                f"Synchronization interrupted ({e}). Local server files were NOT modified and '{owner_id}' still holds ownership. Retry 'mcserver on' to resume.",
+                f"Synchronization interrupted ({e}). Local server files were NOT modified and '{owner_id}' still holds ownership. Retry 'mcserver on' to resume, or have '{owner_id}' run 'mcserver handover-abort' to cancel.",
                 own,
             )
 
@@ -1205,3 +1209,94 @@ def recover_ownership(
             ),
             own,
         )
+
+
+def abort_stuck_handover(
+    cfg: dict[str, Any],
+    *,
+    force: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Safely clear an interrupted handover (`transferring` / `preparing`) after verifying peer did not commit."""
+    from utils.cloud_sync import cloud_configured, fetch_cloud_state
+
+    with cluster_mutex(timeout_seconds=10.0):
+        own = load_ownership(cfg)
+        my_id = str(cfg["node_id"])
+        owner_id = str(own.get("owner_id") or "")
+        cur_epoch = int(own.get("epoch") or 1)
+        tstate = str(own.get("transfer_state") or "idle")
+        pending_target = str(own.get("pending_new_owner") or "").strip()
+
+        if owner_id == my_id:
+            if tstate == "idle":
+                return True, "No active or interrupted handover on this host.", own
+            if not force:
+                if cloud_configured(cfg):
+                    ok_cs, msg_cs, cstate = fetch_cloud_state(cfg, timeout=5.0)
+                    if not ok_cs:
+                        return (
+                            False,
+                            f"Cannot verify Cloud lock state ({msg_cs}). Check connectivity or run 'mcserver handover-abort --force' if peer did not finish.",
+                            own,
+                        )
+                    c_owner = str(cstate.get("owner_id") or "")
+                    c_ep = int(cstate.get("epoch") or 0)
+                    if c_ep > cur_epoch or (c_owner and c_owner != my_id):
+                        return (
+                            False,
+                            f"Refusing abort: Cloud already shows '{c_owner}' as owner (epoch {c_ep}). Run 'mcserver status' / 'mcserver on' instead.",
+                            own,
+                        )
+                if pending_target and pending_target != my_id:
+                    ok_p, msg_p, pdata = query_peer_status(cfg, pending_target, timeout=5.0)
+                    if not ok_p:
+                        return (
+                            False,
+                            f"Pending peer '{pending_target}' is unreachable ({msg_p}). Confirm they cancelled 'mcserver on', then run 'mcserver handover-abort --force'.",
+                            own,
+                        )
+                    p_own = pdata.get("ownership") or {}
+                    p_owner = str(p_own.get("owner_id") or "")
+                    p_ep = int(p_own.get("epoch") or 0)
+                    if p_owner == pending_target and p_ep >= cur_epoch:
+                        return (
+                            False,
+                            f"Refusing abort: '{pending_target}' already holds ownership (epoch {p_ep}).",
+                            own,
+                        )
+            own["transfer_state"] = "idle"
+            own["pending_new_owner"] = ""
+            own["transfer_id"] = ""
+            append_history(own, "handover_aborted_local", f"prev_state={tstate} target={pending_target or '?'} force={force}")
+            save_ownership(own)
+            return True, f"Cleared interrupted handover ({tstate}) safely. You can run 'mcserver on' now.", own
+
+        # Non-owner node clearing local pending state if owner still holds ownership
+        if tstate == "idle" and not own.get("pending_handover_commit"):
+            return True, "No interrupted handover state on this host.", own
+        tid = str(own.get("transfer_id") or (own.get("pending_handover_commit") or {}).get("transfer_id") or "")
+        if not force and owner_id:
+            ok_p, msg_p, pdata = query_peer_status(cfg, owner_id, timeout=5.0)
+            if not ok_p:
+                return (
+                    False,
+                    f"Owner '{owner_id}' is unreachable ({msg_p}). Re-run 'mcserver handover-abort --force' to clear local handover state.",
+                    own,
+                )
+            p_own = pdata.get("ownership") or {}
+            if str(p_own.get("owner_id") or "") == my_id:
+                return (
+                    False,
+                    f"Owner '{owner_id}' already committed ownership to you! Run 'mcserver on' to finish cleanly.",
+                    own,
+                )
+            ep = str(pdata.get("_endpoint") or "")
+            if ep and tid:
+                _abort_peer_handover(cfg, ep, tid)
+        own["transfer_state"] = "idle"
+        own["pending_new_owner"] = ""
+        own["transfer_id"] = ""
+        own.pop("pending_handover_commit", None)
+        append_history(own, "handover_aborted_peer_reset", f"owner={owner_id} force={force}")
+        save_ownership(own)
+        return True, "Cleared local interrupted handover state.", own

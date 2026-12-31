@@ -821,7 +821,7 @@ class WindowsProviderManager:
             "relay_running": relay_running,
             "ports": {
                 "tcp_mc": mc_port,
-                "tcp_listening": is_port_listening_tcp(mc_port),
+                "tcp_listening": is_port_listening_tcp(mc_port, server_dir=cfg.get("server_dir")),
                 "udp_voicechat": vc_port,
                 "udp_listening": is_port_listening_udp(vc_port),
             },

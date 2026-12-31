@@ -296,11 +296,39 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         cfg["smp_root"] = str(root)
         cfg["server_dir"] = str(root / "server")
         cfg["backups_dir"] = str(root / "backups")
+    else:
+        prof_slug_check = str(cfg.get("profile_name") or c._slugify_profile(token_cid))
+        conflict_default = c.find_conflicting_server_profile(
+            cfg.get("server_dir", ""),
+            cfg.get("smp_root", ""),
+            exclude_profile=prof_slug_check,
+        )
+        cur_srv_norm = os.path.normcase(os.path.realpath(Path(str(cfg.get("server_dir") or "")).expanduser())) if cfg.get("server_dir") else ""
+        default_srv_norm = os.path.normcase(os.path.realpath(c.default_smp_root() / "server"))
+        if conflict_default or (len(existing_profs) >= 1 and cur_srv_norm == default_srv_norm):
+            iso_root = c.suggest_unique_smp_root(token_cid, exclude_profile=prof_slug_check)
+            cfg["smp_root"] = str(iso_root)
+            cfg["server_dir"] = str(iso_root / "server")
+            cfg["backups_dir"] = str(iso_root / "backups")
+            print(f"[INFO] Assigned isolated server folder for '{prof_slug_check}': {iso_root}")
+
+    prof_slug_pj = str(cfg.get("profile_name") or c._slugify_profile(token_cid))
+    conflict_prof = c.find_conflicting_server_profile(
+        cfg.get("server_dir", ""),
+        cfg.get("smp_root", ""),
+        exclude_profile=prof_slug_pj,
+    )
+    if conflict_prof:
+        print(
+            f"[FAIL] Server folder '{cfg['server_dir']}' is already used by profile '{conflict_prof}'. "
+            f"Pass '--smp-root <unique-folder>' to isolate '{token_cid}'.",
+            file=sys.stderr,
+        )
+        return 1
     if "default_allow_console" in payload:
         cfg["allow_console"] = bool(payload["default_allow_console"])
     if payload.get("server_jar"):
         cfg["server_jar"] = str(payload["server_jar"])
-    prof_slug_pj = str(cfg.get("profile_name") or c._slugify_profile(token_cid))
     if payload.get("mc_port") is not None:
         raw_mc_p = int(payload["mc_port"])
         free_mc_p = c.allocate_next_mc_port(raw_mc_p, exclude_profile=prof_slug_pj)
@@ -325,6 +353,10 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         c.merge_remote_peers(cfg, payload["all_peers"], persist=False)
     cfg["peers"].pop(my_id, None)
     c.save_cluster_config(cfg)
+    try:
+        c.ensure_server_marker(cfg)
+    except Exception:
+        pass
     if os.environ.get("MC_SERVER_PROFILE", "").strip() and cfg.get("profile_name"):
         c.set_active_profile_name(str(cfg["profile_name"]))
 

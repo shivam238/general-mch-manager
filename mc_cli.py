@@ -98,8 +98,10 @@ from utils.cluster_state import (
     append_history,
     apply_moved_server_dir,
     cluster_mutex,
+    default_smp_root,
     ensure_server_marker,
     evaluate_local_start_safety,
+    find_conflicting_server_profile,
     find_moved_server_dir,
     find_profile,
     validate_target_server_dir,
@@ -123,10 +125,11 @@ from utils.cluster_state import (
     save_ownership,
     select_server_profile,
     set_active_profile_name,
+    suggest_unique_smp_root,
     sign_cluster_headers,
     sync_local_server_port_files,
 )
-from utils.handover import perform_handover_to_me, recover_ownership
+from utils.handover import abort_stuck_handover, perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp
 from utils.providers_win import (
     _query_systemd_playit_address,
@@ -614,6 +617,10 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         return 0 if ok else 1
     if cmd == "recover":
         ok, msg, _ = recover_ownership(cfg, confirm_peer_offline=("--confirm-peer-offline" in rest))
+        print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
+        return 0 if ok else 1
+    if cmd in ("handover-abort", "abort-handover"):
+        ok, msg, _ = abort_stuck_handover(cfg, force=("--force" in rest))
         print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if cmd == "launch-check":

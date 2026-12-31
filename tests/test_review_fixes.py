@@ -449,11 +449,11 @@ class SyncRollbackAndPeerMergeTests(unittest.TestCase):
             self.assertTrue((rb_root / "a.dat").is_file())
             self.assertEqual((rb_root / "a.dat").read_bytes(), orig_bytes)
 
-            # Retry with SAME transfer_id MUST NOT wipe the earlier preserved rollback_root!
+            # Retry with SAME transfer_id recovers earlier incomplete rollback first, then applies cleanly
             stage_file.write_bytes(new_bytes)
             ok2, msg2 = sync_manifest.apply_staged_sync(srv, tid, manifest, plan)
             self.assertTrue(ok2, msg2)
-            self.assertEqual((rb_root / "a.dat").read_bytes(), orig_bytes)
+            self.assertFalse(rb_root.exists())
             self.assertEqual((srv / "a.dat").read_bytes(), new_bytes)
 
     def test_restore_delta_backup_preserves_rollback_on_double_failure(self):
@@ -4063,6 +4063,381 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                     os.environ.pop("MC_CLUSTER_STATE_DIR", None)
                 else:
                     os.environ["MC_CLUSTER_STATE_DIR"] = old_w
+
+    def test_failed_sync_rollback_preserves_journal_for_recovery_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            srv.mkdir()
+            orig_bytes = b"ORIGINAL_WORLD_REGION"
+            (srv / "world").mkdir()
+            (srv / "world" / "level.dat").write_bytes(orig_bytes)
+
+            remote = Path(tmp) / "remote"
+            remote.mkdir()
+            (remote / "world").mkdir()
+            new_bytes = b"NEW_WORLD_REGION"
+            (remote / "world" / "level.dat").write_bytes(new_bytes)
+            manifest = sync_manifest.build_manifest(remote)
+
+            tid = "xfer-keep-journal"
+            stage_fp = sync_manifest.staging_dir_for(srv, tid) / "files" / "world" / "level.dat"
+            stage_fp.parent.mkdir(parents=True, exist_ok=True)
+            stage_fp.write_bytes(new_bytes)
+            plan = {
+                "to_download": [
+                    {
+                        "path": "world/level.dat",
+                        "size": len(new_bytes),
+                        "sha256": hashlib.sha256(new_bytes).hexdigest(),
+                    }
+                ],
+                "unchanged": [],
+                "to_delete": [],
+                "empty_dirs": [],
+            }
+
+            orig_move = shutil.move
+            calls = {"n": 0}
+
+            def fail_after_backup(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return orig_move(src, dst)
+                raise PermissionError("simulated I/O error")
+
+            with mock.patch("utils.sync_manifest.shutil.move", side_effect=fail_after_backup):
+                ok, msg = sync_manifest.apply_staged_sync(srv, tid, manifest, plan)
+
+            self.assertFalse(ok)
+            self.assertIn("INCOMPLETE", msg)
+            journal = sync_manifest.rollback_dir_for(srv, tid) / sync_manifest.SYNC_JOURNAL_FILENAME
+            self.assertTrue(journal.is_file(), "Journal must remain on disk when rollback had errors")
+
+            ok_rec, msg_rec = sync_manifest.recover_incomplete_sync_rollbacks(srv)
+            self.assertTrue(ok_rec, msg_rec)
+            self.assertIn("Recovered", msg_rec)
+            self.assertEqual((srv / "world" / "level.dat").read_bytes(), orig_bytes)
+            self.assertFalse(journal.exists())
+
+    def test_handover_world_snapshot_restore_removes_extra_world_files_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            bkps = root / "backups"
+            (srv / "world" / "region").mkdir(parents=True)
+            (srv / "mods").mkdir(parents=True)
+            orig_mca = b"ORIG_REGION_0_0"
+            (srv / "world" / "region" / "r.0.0.mca").write_bytes(orig_mca)
+            (srv / "server.properties").write_text("level-name=world\n", encoding="utf-8")
+            (srv / "mods" / "keep.jar").write_bytes(b"MOD_JAR")
+
+            entries = backup_manager._collect_server_entries(srv)
+            snap = backup_manager._create_world_config_delta_snapshot(srv, bkps, entries, cluster_id="smp")
+            arc = snap["archive"]
+            self.assertIsNotNone(arc)
+
+            # Mutate after snapshot: corrupt r.0.0.mca AND create extra r.9.9.mca in world
+            (srv / "world" / "region" / "r.0.0.mca").write_bytes(b"CORRUPTED")
+            extra_fp = srv / "world" / "region" / "r.9.9.mca"
+            extra_fp.write_bytes(b"EXTRA_AFTER_SNAPSHOT")
+
+            ok_res, msg_res = backup_manager.restore_delta_backup(arc, srv)
+            self.assertTrue(ok_res, msg_res)
+            self.assertEqual((srv / "world" / "region" / "r.0.0.mca").read_bytes(), orig_mca)
+            self.assertFalse(extra_fp.exists(), "Post-snapshot extra world file must be removed on restore")
+            self.assertTrue((srv / "mods" / "keep.jar").is_file(), "Non-world mods file must remain intact")
+
+    def test_server_startup_timeout_config_and_java_discovery_and_tree_kill(self):
+        from utils.cluster_state import get_startup_timeout_seconds
+        from utils.server_controller import ServerController
+
+        old_env = os.environ.get("MC_STARTUP_TIMEOUT_SECONDS")
+        try:
+            os.environ.pop("MC_STARTUP_TIMEOUT_SECONDS", None)
+            self.assertEqual(get_startup_timeout_seconds({}), 180.0)
+            self.assertEqual(get_startup_timeout_seconds({"startup_timeout_seconds": 420}), 420.0)
+            self.assertEqual(get_startup_timeout_seconds({"startup_timeout_seconds": 5}), 30.0)
+            os.environ["MC_STARTUP_TIMEOUT_SECONDS"] = "600"
+            self.assertEqual(get_startup_timeout_seconds({"startup_timeout_seconds": 120}), 600.0)
+        finally:
+            if old_env is None:
+                os.environ.pop("MC_STARTUP_TIMEOUT_SECONDS", None)
+            else:
+                os.environ["MC_STARTUP_TIMEOUT_SECONDS"] = old_env
+
+        # Real Java auto-discovery should NOT depend on removed utils.dependency_manager
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            jdk17 = fake_root / "jdk-17" / "bin" / ("java.exe" if os.name == "nt" else "java")
+            jdk21 = fake_root / "jdk-21" / "bin" / ("java.exe" if os.name == "nt" else "java")
+            jdk17.parent.mkdir(parents=True)
+            jdk21.parent.mkdir(parents=True)
+            jdk17.write_text("", encoding="utf-8")
+            jdk21.write_text("", encoding="utf-8")
+            with mock.patch("utils.server_controller.shutil.which", return_value=str(jdk17)), \
+                 mock.patch.object(ServerController, "_java_major_version", side_effect=lambda p: 21 if "jdk-21" in p else 17), \
+                 mock.patch("utils.server_controller.os.environ.get", side_effect=lambda k, d="": str(jdk21.parent.parent) if k == "JAVA_HOME" else d):
+                self.assertEqual(ServerController._resolve_java_binary(""), str(jdk21))
+
+        # POSIX process-group termination cleans up child processes on timeout
+        if os.name != "nt":
+            sc = ServerController()
+            with tempfile.TemporaryDirectory() as tmp:
+                pid_file = Path(tmp) / "child.pid"
+                proc = subprocess.Popen(
+                    ["sh", "-c", f"sleep 30 & echo $! > '{pid_file}'; wait"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                sc.proc = proc
+                deadline = time.monotonic() + 2.0
+                while not pid_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                sc._terminate_process_tree(proc, force=True)
+                proc.wait(timeout=5)
+                time.sleep(0.1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+    def test_interrupted_handover_transferring_recovery_guidance_and_abort(self):
+        from utils import cluster_state
+        from utils.handover import abort_stuck_handover, handle_handover_prepare
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            srv = Path(tmp) / "srv"
+            bkps = Path(tmp) / "backups"
+            srv.mkdir()
+            bkps.mkdir()
+            (srv / "server.jar").write_bytes(b"JAR")
+            old_sd = os.environ.get("MC_CLUSTER_STATE_DIR")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(state_dir)
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "test-ho",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "cluster_secret": "s" * 64,
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkps),
+                    "server_jar": "server.jar",
+                    "peers": {"host-b": {"name": "HostB"}, "host-c": {"name": "HostC"}},
+                }
+                save_cluster_config(cfg)
+                own = {
+                    "cluster_id": "test-ho",
+                    "owner_id": "host-a",
+                    "owner_name": "HostA",
+                    "epoch": 3,
+                    "mc_state": "stopped",
+                    "transfer_state": "transferring",
+                    "pending_new_owner": "host-b",
+                    "transfer_id": "xfer-stuck-1",
+                }
+                save_ownership(own)
+
+                safety = cluster_state.evaluate_local_start_safety(cfg, own, {"running": False})
+                self.assertFalse(safety["can_start"])
+                self.assertIn("handover-abort", safety["reason"])
+                self.assertIn("host-b", safety["reason"])
+
+                code, resp = handle_handover_prepare(cfg, {"requester_id": "host-c", "expected_epoch": 3})
+                self.assertEqual(code, 409)
+                self.assertIn("handover-abort", resp["msg"])
+
+                # Refuse abort if peer reports peer already took ownership
+                with mock.patch("utils.handover.query_peer_status", return_value=(True, "ok", {"ownership": {"owner_id": "host-b", "epoch": 4}})):
+                    ok_ref, msg_ref, _ = abort_stuck_handover(cfg)
+                self.assertFalse(ok_ref)
+                self.assertIn("already holds ownership", msg_ref)
+
+                # Succeed safely if peer confirms owner is still host-a
+                with mock.patch("utils.handover.query_peer_status", return_value=(True, "ok", {"ownership": {"owner_id": "host-a", "epoch": 3}})):
+                    ok_ab, msg_ab, new_own = abort_stuck_handover(cfg)
+                self.assertTrue(ok_ab, msg_ab)
+                self.assertEqual(new_own["transfer_state"], "idle")
+                self.assertEqual(new_own["pending_new_owner"], "")
+            finally:
+                if old_sd is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_sd
+
+    def test_pull_server_from_cloud_handles_network_errors_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            bkps = Path(tmp) / "bkps"
+            srv.mkdir()
+            bkps.mkdir()
+            cfg = {
+                "enabled": True,
+                "cluster_id": "c",
+                "cluster_secret": "s" * 64,
+                "node_id": "a",
+                "node_name": "A",
+                "server_dir": str(srv),
+                "backups_dir": str(bkps),
+                "cloud_storage_type": "s3",
+                "cloud_coordinator_url": "https://coord.example",
+                "cloud_s3_endpoint": "https://s3.example",
+                "cloud_s3_bucket": "bkt",
+                "cloud_s3_region": "us-east-1",
+                "cloud_s3_access_key": "ak",
+                "cloud_s3_secret_key": "sk",
+            }
+            msha = "a" * 64
+            with mock.patch("utils.cloud_sync.s3_client.get_object_response", side_effect=OSError("Wi-Fi dropped")):
+                ok_m, msg_m = cloud_sync.pull_server_from_cloud(cfg, manifest_sha256=msha, backup_mode="off")
+            self.assertFalse(ok_m)
+            self.assertIn("Cloud manifest download failed", msg_m)
+
+            # Also verify download-pool network failure returns clean tuple
+            src_m = Path(tmp) / "src_m"
+            (src_m / "world").mkdir(parents=True)
+            (src_m / "world" / "level.dat").write_bytes(b"abc")
+            fake_manifest = sync_manifest.build_manifest(src_m)
+
+            class _Resp:
+                status_code = 200
+                def json(self):
+                    return fake_manifest
+
+            call_idx = {"n": 0}
+            def _s3_side_effect(*args, **kwargs):
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    return _Resp()
+                raise ConnectionError("mid-download drop")
+
+            with mock.patch("utils.cloud_sync.s3_client.get_object_response", side_effect=_s3_side_effect):
+                ok_dl, msg_dl = cloud_sync.pull_server_from_cloud(cfg, manifest_sha256=fake_manifest["manifest_sha256"], backup_mode="off")
+            self.assertFalse(ok_dl)
+            self.assertIn("Cloud download failed", msg_dl)
+
+    def test_pair_join_isolates_folders_and_wizard_scripts_and_server_ip(self):
+        import base64
+        import types
+        import setup_wizard
+        from utils import cli_pairing, process_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            state_dir = Path(tmp) / "state"
+            fake_home.mkdir()
+            old_sd = os.environ.get("MC_CLUSTER_STATE_DIR")
+            old_home = os.environ.get("HOME")
+            old_prof = os.environ.get("MC_SERVER_PROFILE")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(state_dir)
+                os.environ["HOME"] = str(fake_home)
+                os.environ.pop("MC_SERVER_PROFILE", None)
+
+                alpha_root = fake_home / "Games" / "minecraft" / "my_mc_server"
+                (alpha_root / "server").mkdir(parents=True)
+                (alpha_root / "backups").mkdir(parents=True)
+                alpha_cfg = {
+                    "enabled": True,
+                    "profile_name": "alpha",
+                    "cluster_id": "alpha",
+                    "node_id": "me-alpha-1111",
+                    "node_name": "Me",
+                    "cluster_secret": "a" * 64,
+                    "smp_root": str(alpha_root),
+                    "server_dir": str(alpha_root / "server"),
+                    "backups_dir": str(alpha_root / "backups"),
+                    "agent_port": 7842,
+                    "mc_port": 25565,
+                    "peers": {"boss-a": {"name": "BossA"}},
+                }
+                mc_cli.set_active_profile_name("alpha")
+                save_cluster_config(alpha_cfg)
+                save_ownership({"cluster_id": "alpha", "owner_id": "boss-a", "epoch": 1, "mc_state": "stopped"})
+
+                tok_payload = {
+                    "cluster_id": "beta",
+                    "cluster_secret": "b" * 64,
+                    "initial_owner_id": "boss-b",
+                    "initial_owner_name": "BossB",
+                    "epoch": 1,
+                    "peer": {"node_id": "boss-b", "name": "BossB", "endpoints": ["127.0.0.1:7842"]},
+                }
+                tok = "MCHOST-PAIR-v1:" + base64.urlsafe_b64encode(json.dumps(tok_payload).encode("utf-8")).decode("ascii")
+
+                args = types.SimpleNamespace(
+                    token=tok,
+                    my_id="me-beta-2222",
+                    my_name="Me",
+                    port=None,
+                    smp_root="",
+                )
+                os.environ.pop("MC_SERVER_PROFILE", None)
+                with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                     mock.patch.object(mc_cli, "query_peers_parallel", return_value=[]):
+                    rc = cli_pairing.cmd_pair_join(mc_cli.load_cluster_config(), args)
+                self.assertEqual(rc, 0)
+
+                os.environ["MC_SERVER_PROFILE"] = "beta"
+                beta_cfg = load_cluster_config()
+                self.assertNotEqual(Path(beta_cfg["server_dir"]).resolve(), (alpha_root / "server").resolve())
+                self.assertEqual(Path(beta_cfg["smp_root"]).name, "beta")
+
+                # Explicit colliding --smp-root MUST be refused cleanly
+                args_conflict = types.SimpleNamespace(
+                    token=tok,
+                    my_id="me-beta-3333",
+                    my_name="Me",
+                    port=None,
+                    smp_root=str(alpha_root),
+                )
+                rc_bad = cli_pairing.cmd_pair_join(beta_cfg, args_conflict)
+                self.assertEqual(rc_bad, 1)
+
+                # _ensure_launch_script updates managed script on RAM/JAR change & quotes spaced JAR names
+                srv_sc = Path(tmp) / "srv_sc"
+                setup_wizard._ensure_launch_script(srv_sc, "my custom server.jar", "2G", "4G")
+                script_file = srv_sc / ("start.bat" if os.name == "nt" else "start.sh")
+                txt1 = script_file.read_text(encoding="utf-8")
+                self.assertIn("4G", txt1)
+                self.assertIn("'my custom server.jar'" if os.name != "nt" else '"my custom server.jar"', txt1)
+
+                setup_wizard._ensure_launch_script(srv_sc, "paper 1.21.jar", "4G", "8G")
+                txt2 = script_file.read_text(encoding="utf-8")
+                self.assertIn("8G", txt2)
+                self.assertIn("'paper 1.21.jar'" if os.name != "nt" else '"paper 1.21.jar"', txt2)
+
+                # Custom third-party script must NOT be overwritten
+                custom_body = "#!/bin/sh\necho custom-runner\n" if os.name != "nt" else "@echo off\necho custom\n"
+                script_file.write_text(custom_body, encoding="utf-8")
+                setup_wizard._ensure_launch_script(srv_sc, "other.jar", "1G", "2G")
+                self.assertEqual(script_file.read_text(encoding="utf-8"), custom_body)
+
+                # _prompt_int ignores non-numeric & out-of-range inputs instead of crashing
+                with mock.patch("builtins.input", side_effect=["abc", "99999", "25567"]):
+                    self.assertEqual(setup_wizard._prompt_int("Minecraft TCP port", 25565), 25567)
+
+                # server-ip in server.properties is probed by is_port_listening_tcp
+                (srv_sc / "server.properties").write_text("server-ip=100.72.65.38\nserver-port=25565\n", encoding="utf-8")
+                probed: list[str] = []
+
+                def fake_create_conn(addr, timeout=0.4):
+                    probed.append(addr[0])
+                    if addr[0] == "100.72.65.38":
+                        return mock.MagicMock(__enter__=lambda s: s, __exit__=lambda s, *a: False)
+                    raise OSError("refused")
+
+                with mock.patch("utils.process_guard.socket.create_connection", side_effect=fake_create_conn):
+                    self.assertTrue(process_guard.is_port_listening_tcp(25565, server_dir=srv_sc))
+                self.assertEqual(probed[0], "100.72.65.38")
+            finally:
+                for k, v in (("MC_CLUSTER_STATE_DIR", old_sd), ("HOME", old_home), ("MC_SERVER_PROFILE", old_prof)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

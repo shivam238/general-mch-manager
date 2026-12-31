@@ -1,6 +1,8 @@
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 import os
+import shutil
+import signal
 import subprocess
 import threading
 import platform
@@ -95,15 +97,17 @@ class ServerController:
             with self.log_lock:
                 self.logs.clear()
             
-            # Windows optimization: use CREATE_NO_WINDOW to reduce UI flickering
-            creationflags = 0
+            # Process-group isolation ensures force-kill cleans up wrapper children (e.g. run.sh/start.bat -> java)
+            popen_kwargs: dict[str, Any] = {}
             if system == "Windows":
-                creationflags = 0x08000000  # CREATE_NO_WINDOW
-            
+                popen_kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kwargs["start_new_session"] = True
+
             self.proc = subprocess.Popen(
                 cmd, cwd=str(server_path),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                encoding="utf-8", errors="replace", bufsize=1, env=env, creationflags=creationflags
+                encoding="utf-8", errors="replace", bufsize=1, env=env, **popen_kwargs
             )
             
             proc = self.proc
@@ -161,19 +165,138 @@ class ServerController:
             return False, str(e)
 
     @staticmethod
-    def _resolve_java_binary(java_bin: str = "") -> str:
+    def _java_major_version(bin_path: str) -> int:
+        try:
+            kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 3}
+            if platform.system() == "Windows":
+                kwargs["creationflags"] = 0x08000000
+            res = subprocess.run([bin_path, "-version"], **kwargs)
+            out = f"{res.stderr or ''}\n{res.stdout or ''}"
+            m = re.search(r'version\s+"(\d+)(?:\.(\d+))?', out)
+            if not m:
+                m = re.search(r"\bopenjdk\s+(\d+)", out, re.IGNORECASE)
+            if not m:
+                return 0
+            first = int(m.group(1))
+            if first == 1 and m.lastindex and m.lastindex >= 2 and m.group(2):
+                return int(m.group(2))
+            return first
+        except Exception:
+            return 0
+
+    @classmethod
+    def _discover_java_binary(cls) -> str:
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add(p: Path | str | None) -> None:
+            if not p:
+                return
+            s = str(p).strip()
+            if not s or s in seen:
+                return
+            seen.add(s)
+            if Path(s).is_file():
+                candidates.append(s)
+
+        exe_name = "java.exe" if platform.system() == "Windows" else "java"
+        java_home = os.environ.get("JAVA_HOME", "").strip()
+        if java_home:
+            _add(Path(java_home) / "bin" / exe_name)
+        which_java = shutil.which("java")
+        if which_java:
+            _add(which_java)
+            # Fast path: keep PATH java when it is already Java 21+
+            if cls._java_major_version(which_java) >= 21:
+                return which_java
+
+        search_roots: list[Path] = []
+        if platform.system() == "Windows":
+            for env_var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+                base = os.environ.get(env_var, "").strip()
+                if not base:
+                    continue
+                for vendor in (
+                    "Eclipse Adoptium",
+                    "Microsoft",
+                    "Java",
+                    "BellSoft",
+                    "Amazon Corretto",
+                    "Zulu",
+                    "Programs/Eclipse Adoptium",
+                ):
+                    search_roots.append(Path(base) / vendor)
+            search_roots.append(Path.home() / ".jdks")
+            for root in search_roots:
+                if root.is_dir():
+                    for p in sorted(root.glob(f"*/bin/{exe_name}"), reverse=True):
+                        _add(p)
+        else:
+            for root in (
+                Path("/usr/lib/jvm"),
+                Path("/usr/java"),
+                Path.home() / ".sdkman/candidates/java",
+                Path.home() / ".jdks",
+            ):
+                if root.is_dir():
+                    for p in sorted(root.glob(f"*/bin/{exe_name}"), reverse=True):
+                        _add(p)
+            mac_jvm = Path("/Library/Java/JavaVirtualMachines")
+            if mac_jvm.is_dir():
+                for p in sorted(mac_jvm.glob(f"*/Contents/Home/bin/{exe_name}"), reverse=True):
+                    _add(p)
+
+        best_path = ""
+        best_ver = -1
+        for cand in candidates:
+            ver = cls._java_major_version(cand)
+            if ver >= 21:
+                return cand
+            if ver > best_ver:
+                best_ver = ver
+                best_path = cand
+        return best_path or which_java or "java"
+
+    @classmethod
+    def _resolve_java_binary(cls, java_bin: str = "") -> str:
         explicit = str(java_bin or "").strip()
         if explicit:
             p = Path(explicit).expanduser()
             if p.is_file():
                 return str(p)
             return explicit
-        try:
-            from utils.dependency_manager import resolve_java_binary
+        return cls._discover_java_binary()
 
-            return resolve_java_binary() or "java"
+    @staticmethod
+    def _terminate_process_tree(proc: subprocess.Popen, *, force: bool = False) -> None:
+        """Terminate/kill proc and any spawned child processes (e.g. wrapper script -> java)."""
+        if proc.poll() is not None:
+            return
+        if platform.system() == "Windows":
+            if force:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=10,
+                        creationflags=0x08000000,
+                    )
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    proc.kill()
+            else:
+                proc.terminate()
+            return
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, sig)
         except Exception:
-            return "java"
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
 
     def _build_process_env(self, java_bin: str = "") -> dict[str, str]:
         env = os.environ.copy()
@@ -197,11 +320,12 @@ class ServerController:
             fatal_msg = self._fatal_start_log_message()
             if fatal_msg:
                 try:
-                    proc.terminate()
+                    self._terminate_process_tree(proc, force=False)
                     proc.wait(timeout=2)
                 except Exception:
                     try:
-                        proc.kill()
+                        self._terminate_process_tree(proc, force=True)
+                        proc.wait(timeout=3)
                     except Exception:
                         pass
                 self._mark_failed_start()
@@ -297,14 +421,19 @@ class ServerController:
                 except subprocess.TimeoutExpired:
                     continue
         except Exception:
+            pass
+
+        if proc.poll() is None:
             if not force_kill_on_timeout:
                 return False
             try:
-                proc.terminate()
+                self._terminate_process_tree(proc, force=False)
                 proc.wait(timeout=10)
             except Exception:
+                pass
+            if proc.poll() is None:
                 try:
-                    proc.kill()
+                    self._terminate_process_tree(proc, force=True)
                     proc.wait(timeout=5)
                 except Exception:
                     return False

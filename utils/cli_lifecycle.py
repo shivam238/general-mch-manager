@@ -182,9 +182,12 @@ def _execute_local_start(
         "providers": providers,
         "preserve_paused_on_fail": preserve_paused_on_fail,
     }
+    from utils.cluster_state import get_startup_timeout_seconds
+
+    call_timeout = max(200.0, get_startup_timeout_seconds(cfg) + 30.0)
     if c.ui_is_live():
         def _start_call() -> tuple[int, dict[str, Any]]:
-            return c._local_post(cfg, "/v1/local/start", payload, timeout=200.0)
+            return c._local_post(cfg, "/v1/local/start", payload, timeout=call_timeout)
 
         def _start_rows(el: float, tick: int) -> list[str]:
             rows = [
@@ -218,7 +221,7 @@ def _execute_local_start(
     print(f"\n========== MCSERVER {verb} ({cfg['node_name']}) ==========")
     print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
     print("Starting Minecraft server...")
-    code, resp = c._local_post(cfg, "/v1/local/start", payload, timeout=200.0)
+    code, resp = c._local_post(cfg, "/v1/local/start", payload, timeout=call_timeout)
     if code != 200 or not resp.get("ok"):
         print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
         return False, resp

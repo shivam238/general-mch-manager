@@ -18,12 +18,44 @@ def _win_subprocess_kwargs() -> dict[str, Any]:
     return {}
 
 
-def is_port_listening_tcp(port: int, host: str = "127.0.0.1") -> bool:
+def _read_server_bind_ip(server_dir: str | Path) -> str:
+    sp = Path(server_dir).expanduser() / "server.properties"
+    if not sp.is_file():
+        return ""
     try:
-        with socket.create_connection((host, int(port)), timeout=0.4):
-            return True
+        for raw_ln in sp.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_ln.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "server-ip":
+                return v.strip()
     except OSError:
-        return False
+        pass
+    return ""
+
+
+def _tcp_probe_hosts(server_dir: str | Path | None = None, host: str = "127.0.0.1") -> list[str]:
+    hosts: list[str] = []
+    if server_dir is not None and host in ("127.0.0.1", "localhost", ""):
+        bind_ip = _read_server_bind_ip(server_dir)
+        if bind_ip and bind_ip not in ("0.0.0.0", "::", "*"):
+            hosts.append(bind_ip)
+    if host and host not in hosts:
+        hosts.append(host)
+    if "127.0.0.1" not in hosts:
+        hosts.append("127.0.0.1")
+    return hosts
+
+
+def is_port_listening_tcp(port: int, host: str = "127.0.0.1", *, server_dir: str | Path | None = None) -> bool:
+    for probe_host in _tcp_probe_hosts(server_dir, host=host):
+        try:
+            with socket.create_connection((probe_host, int(port)), timeout=0.4):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def is_port_listening_udp(port: int) -> bool:
@@ -245,7 +277,7 @@ def inspect_minecraft_runtime(
 ) -> dict[str, Any]:
     pids = find_minecraft_java_pids(server_dir, server_jar=server_jar)
     tmux_up = tmux_session_exists(tmux_session) if platform.system() != "Windows" else False
-    tcp_up = is_port_listening_tcp(mc_port)
+    tcp_up = is_port_listening_tcp(mc_port, server_dir=server_dir)
     udp_up = is_port_listening_udp(vc_port)
     runner_pid = read_runner_pid(server_dir)
     runner_alive = pid_alive(runner_pid)

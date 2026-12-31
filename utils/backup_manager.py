@@ -279,7 +279,11 @@ def _finalize_tar_archive(
     return final_archive
 
 
-def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int]]:
+def _collect_server_entries(
+    server_path: Path,
+    *,
+    only_top_lower: set[str] | None = None,
+) -> list[tuple[Path, str, int, int]]:
     """Collect sorted (full_path, rel_posix, size, mtime_ns) for non-excluded server files."""
     entries: list[tuple[Path, str, int, int]] = []
     world_names = set(get_world_dirs(server_path))
@@ -293,6 +297,8 @@ def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int
             with os.scandir(cur_p) as it:
                 for de in it:
                     name = de.name
+                    if not rel_parts and only_top_lower is not None and name.lower() not in only_top_lower:
+                        continue
                     child_parts = rel_parts + (name,)
                     if _tar_exclude_filter(child_parts):
                         continue
@@ -1072,6 +1078,7 @@ def _create_world_config_delta_snapshot(
             "server_dir": str(server_path),
             "server_name": server_path.name,
             "transfer_id": "handover",
+            "world_roots": sorted(world_exact),
             "backed_up_files": backed_up_rel,
             "newly_added": [],
             "file_hashes": {k: hashed[k]["sha256"] for k in backed_up_rel},
@@ -1248,8 +1255,20 @@ def restore_delta_backup(
             newly_added = [str(x) for x in (meta.get("newly_added") or [])]
             file_hashes = meta.get("file_hashes") if isinstance(meta.get("file_hashes"), dict) else {}
             world_names = _world_dir_names_for_server(server_path)
+            meta_world_roots = {str(w).strip() for w in (meta.get("world_roots") or []) if str(w).strip()}
+            world_names |= meta_world_roots
 
-            for rel_str in backed_up_files + newly_added:
+            removal_rels: list[str] = list(newly_added)
+            if meta.get("subtype") == "handover_world_snapshot":
+                backed_set = {Path(*_validate_rel_posix(s).parts).as_posix() for s in backed_up_files}
+                world_lower = {w.lower() for w in world_names if w.strip()}
+                existing_extra = set(removal_rels)
+                for _fp, rel_posix, _sz, _mt in _collect_server_entries(server_path, only_top_lower=world_lower):
+                    if rel_posix not in backed_set and rel_posix not in existing_extra:
+                        removal_rels.append(rel_posix)
+                        existing_extra.add(rel_posix)
+
+            for rel_str in backed_up_files + removal_rels:
                 rel_p = _validate_rel_posix(rel_str)
                 try:
                     _resolve_delta_target(server_path, rel_p, world_names=world_names)
@@ -1276,7 +1295,7 @@ def restore_delta_backup(
         if progress_cb is not None:
             progress_cb(65, "Rolling back synced changes...")
 
-        for rel_str in newly_added:
+        for rel_str in removal_rels:
             rel_p = _validate_rel_posix(rel_str)
             dest = server_path / rel_p
             if dest.exists() and not dest.is_symlink():
@@ -1321,7 +1340,7 @@ def restore_delta_backup(
             progress_cb(100, "Delta pre-sync state restored and verified.")
         return True, (
             f"Restored pre-sync delta {archive.name} "
-            f"({len(backed_up_files)} restored, {len(newly_added)} added-files removed)"
+            f"({len(backed_up_files)} restored, {len(removal_rels)} added-files removed)"
         )
     except BaseException as e:
         rollback_errors: list[str] = []

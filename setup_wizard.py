@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from utils.cluster_state import (
     allocate_next_agent_port,
     allocate_next_mc_port,
     allocate_next_vc_port,
+    find_conflicting_server_profile,
     find_profile,
     find_shared_azure_container,
     find_shared_s3_bucket,
@@ -35,6 +37,7 @@ from utils.cluster_state import (
     save_cluster_config,
     save_ownership,
     set_active_profile_name,
+    suggest_unique_smp_root,
     sync_local_server_port_files,
 )
 from utils.providers_win import collect_tailscale_info, get_lan_ipv4
@@ -79,6 +82,20 @@ def _prompt(label: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
     val = input(f"{label}{suffix}: ").strip()
     return val if val else default
+
+
+def _prompt_int(label: str, default: int, *, min_val: int = 1, max_val: int = 65535) -> int:
+    while True:
+        raw = _prompt(label, str(default))
+        try:
+            val = int(raw)
+        except ValueError:
+            print(f"[WARN] Please enter a valid number ({min_val}-{max_val}).")
+            continue
+        if val < min_val or val > max_val:
+            print(f"[WARN] Port must be between {min_val} and {max_val}.")
+            continue
+        return val
 
 
 def _prompt_yes_no(label: str, default_yes: bool = False) -> bool:
@@ -174,32 +191,66 @@ def _prompt_eula_if_needed(server_dir: Path, *, non_interactive: bool) -> None:
         print("[WARN] Skipping eula.txt; Minecraft requires 'eula=true' before starting.")
 
 
+def _is_managed_launch_script(content: str, *, is_bat: bool) -> bool:
+    if not content:
+        return True
+    marker = "REM passmyworld-managed" if is_bat else "# passmyworld-managed"
+    if marker in content:
+        return True
+    # Also recognize legacy PassMyWorld wizard scripts so re-running setup updates RAM/JAR cleanly
+    return (
+        "MIN_RAM" in content
+        and "MAX_RAM" in content
+        and "-XX:+UseG1GC -jar " in content
+        and " nogui" in content
+    )
+
+
 def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram: str) -> None:
     server_dir.mkdir(parents=True, exist_ok=True)
+    clean_jar = str(jar_name or "server.jar").strip() or "server.jar"
     if platform.system() == "Windows":
         bat = server_dir / "start.bat"
-        if not bat.exists():
-            bat.write_text(
-                "@echo off\n"
-                "cd /d \"%~dp0\"\n"
-                f"if \"%MIN_RAM%\"==\"\" set \"MIN_RAM={min_ram}\"\n"
-                f"if \"%MAX_RAM%\"==\"\" set \"MAX_RAM={max_ram}\"\n"
-                f"java -Xms%MIN_RAM% -Xmx%MAX_RAM% -XX:+UseG1GC -jar {jar_name} nogui\n",
-                encoding="ascii",
-                newline="\r\n",
-            )
+        if bat.exists():
+            try:
+                cur_bat = bat.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cur_bat = ""
+            if not _is_managed_launch_script(cur_bat, is_bat=True):
+                print("[WARN] Custom start.bat detected; leaving it unchanged (edit start.bat manually if you changed RAM or JAR).")
+                return
+        safe_bat_jar = clean_jar.replace('"', "").replace("&", "").replace("|", "")
+        bat.write_text(
+            "@echo off\n"
+            "REM passmyworld-managed\n"
+            "cd /d \"%~dp0\"\n"
+            f"if \"%MIN_RAM%\"==\"\" set \"MIN_RAM={min_ram}\"\n"
+            f"if \"%MAX_RAM%\"==\"\" set \"MAX_RAM={max_ram}\"\n"
+            f"java -Xms%MIN_RAM% -Xmx%MAX_RAM% -XX:+UseG1GC -jar \"{safe_bat_jar}\" nogui\n",
+            encoding="ascii",
+            newline="\r\n",
+        )
     else:
         sh = server_dir / "start.sh"
-        if not sh.exists():
-            sh.write_text(
-                "#!/usr/bin/env bash\n"
-                "cd \"$(dirname \"$0\")\"\n"
-                f"MIN_RAM=\"${{MIN_RAM:-{min_ram}}}\"\n"
-                f"MAX_RAM=\"${{MAX_RAM:-{max_ram}}}\"\n"
-                f"exec java -Xms\"$MIN_RAM\" -Xmx\"$MAX_RAM\" -XX:+UseG1GC -jar {jar_name} nogui\n",
-                encoding="utf-8",
-            )
-            sh.chmod(0o755)
+        if sh.exists():
+            try:
+                cur_sh = sh.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cur_sh = ""
+            if not _is_managed_launch_script(cur_sh, is_bat=False):
+                print("[WARN] Custom start.sh detected; leaving it unchanged (edit start.sh manually if you changed RAM or JAR).")
+                return
+        quoted_jar = shlex.quote(clean_jar)
+        sh.write_text(
+            "#!/usr/bin/env bash\n"
+            "# passmyworld-managed\n"
+            "cd \"$(dirname \"$0\")\"\n"
+            f"MIN_RAM=\"${{MIN_RAM:-{min_ram}}}\"\n"
+            f"MAX_RAM=\"${{MAX_RAM:-{max_ram}}}\"\n"
+            f"exec java -Xms\"$MIN_RAM\" -Xmx\"$MAX_RAM\" -XX:+UseG1GC -jar {quoted_jar} nogui\n",
+            encoding="utf-8",
+        )
+        sh.chmod(0o755)
 
 
 def decode_invite_token(raw_token: str) -> dict[str, Any]:
@@ -433,9 +484,20 @@ def run_setup_wizard(
             print(f"[FAIL] Duplicate host ID '{d_id}': another host in this cluster already uses '{d_id}'. Pass --my-id <unique-id>.", file=sys.stderr)
             return 1
 
-        default_root = str(Path.home() / "Games" / "minecraft" / slugify_id(cid, "my_mc_server"))
-        chosen_root = server_path or (default_root if non_interactive else _prompt("Local folder to store Minecraft server & backups", default_root))
-        smp_root, server_dir, backups_dir = resolve_server_layout(chosen_root, cluster_slug=slugify_id(cid))
+        prof_slug_join = str(cfg.get("profile_name") or _slugify_profile(cid))
+        default_root = str(suggest_unique_smp_root(cid, exclude_profile=prof_slug_join))
+        while True:
+            chosen_root = server_path or (default_root if non_interactive else _prompt("Local folder to store Minecraft server & backups", default_root))
+            smp_root, server_dir, backups_dir = resolve_server_layout(chosen_root, cluster_slug=slugify_id(cid))
+            conflict_j = find_conflicting_server_profile(server_dir, smp_root, exclude_profile=prof_slug_join)
+            if conflict_j:
+                msg_c = f"Folder '{server_dir}' is already used by profile '{conflict_j}'."
+                if non_interactive or server_path:
+                    print(f"[FAIL] {msg_c}", file=sys.stderr)
+                    return 1
+                print(f"[WARN] {msg_c} Choose a different folder.")
+                continue
+            break
         server_dir.mkdir(parents=True, exist_ok=True)
         backups_dir.mkdir(parents=True, exist_ok=True)
 
@@ -573,9 +635,23 @@ def run_setup_wizard(
         d_id = slugify_id(_prompt("Your unique host ID", d_id), d_id)
 
     already_enabled_same_cluster = bool(was_enabled and old_cid == cid)
-    default_srv_root = str((cfg.get("smp_root") or cfg.get("server_dir")) if already_enabled_same_cluster else "") or str(Path.home() / "Games" / "minecraft" / slugify_id(cid, "my_mc_server"))
-    chosen_path = server_path or (default_srv_root if non_interactive else _prompt("Path to your existing Minecraft server folder (or new folder path)", default_srv_root))
-    smp_root, server_dir, backups_dir = resolve_server_layout(chosen_path, cluster_slug=slugify_id(cid))
+    prof_slug_cur = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or _slugify_profile(cid))
+    default_srv_root = (
+        str((cfg.get("smp_root") or cfg.get("server_dir")) if already_enabled_same_cluster else "")
+        or str(suggest_unique_smp_root(cid, exclude_profile=prof_slug_cur))
+    )
+    while True:
+        chosen_path = server_path or (default_srv_root if non_interactive else _prompt("Path to your existing Minecraft server folder (or new folder path)", default_srv_root))
+        smp_root, server_dir, backups_dir = resolve_server_layout(chosen_path, cluster_slug=slugify_id(cid))
+        conflict_c = find_conflicting_server_profile(server_dir, smp_root, exclude_profile=prof_slug_cur)
+        if conflict_c:
+            msg_c = f"Folder '{server_dir}' is already used by profile '{conflict_c}'."
+            if non_interactive or server_path:
+                print(f"[FAIL] {msg_c}", file=sys.stderr)
+                return 1
+            print(f"[WARN] {msg_c} Choose a different folder.")
+            continue
+        break
     server_dir.mkdir(parents=True, exist_ok=True)
     backups_dir.mkdir(parents=True, exist_ok=True)
 
@@ -615,8 +691,8 @@ def run_setup_wizard(
         print(f"[INFO] Port {det_mc} already used by another server profile; suggesting free TCP port {free_mc}.")
     if voicechat_port is None and free_vc != det_vc:
         print(f"[INFO] VoiceChat port {det_vc} already used by another server profile; suggesting free UDP port {free_vc}.")
-    chosen_mc_port = mc_port if mc_port is not None else (free_mc if non_interactive else int(_prompt("Minecraft TCP port", str(free_mc))))
-    chosen_vc_port = voicechat_port if voicechat_port is not None else (free_vc if non_interactive else int(_prompt("Simple Voice Chat UDP port (0 if unused)", str(free_vc))))
+    chosen_mc_port = mc_port if mc_port is not None else (free_mc if non_interactive else _prompt_int("Minecraft TCP port", free_mc, min_val=1, max_val=65535))
+    chosen_vc_port = voicechat_port if voicechat_port is not None else (free_vc if non_interactive else _prompt_int("Simple Voice Chat UDP port (0 if unused)", free_vc, min_val=0, max_val=65535))
     def_min = str(cfg.get("min_ram") or "2G") if already_enabled_same_cluster else "2G"
     def_max = str(cfg.get("max_ram") or "4G") if already_enabled_same_cluster else "4G"
     chosen_min = min_ram or (def_min if non_interactive else _prompt("Minimum RAM (-Xms)", def_min))
