@@ -1959,41 +1959,43 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                 os.environ.pop("MC_SERVER_PROFILE", None)
 
                 # Test wizard creates profile 1 + profile 2 sharing same S3 bucket -> auto cloud_prefix!
-                rc1 = mc_cli.main([
-                    "setup", "--non-interactive", "--role", "host", "--profile", "p1",
-                    "--cluster", "smp-one", "--my-id", "host-a", "--my-name", "HostA",
-                    "--server-path", str(srv_a.parent / "p1_ignored"),
-                    "--cloud-url", "https://worker.example", "--cloud-storage", "s3",
-                    "--s3-endpoint", s3_ep, "--s3-bucket", "mc-bkt", "--s3-region", "auto",
-                    "--s3-key", "KEY1", "--s3-secret", "SEC1",
-                ])
-                self.assertEqual(rc1, 0)
-                rc2 = mc_cli.main([
-                    "setup", "--non-interactive", "--new-profile", "--role", "host", "--profile", "p2",
-                    "--cluster", "smp-two", "--my-id", "host-a", "--my-name", "HostA",
-                    "--server-path", str(srv_b.parent / "p2_ignored"),
-                    "--cloud-url", "https://worker.example", "--cloud-storage", "s3",
-                    "--s3-endpoint", s3_ep, "--s3-bucket", "mc-bkt", "--s3-region", "auto",
-                    "--s3-key", "KEY1", "--s3-secret", "SEC1",
-                ])
-                self.assertEqual(rc2, 0)
-                os.environ["MC_SERVER_PROFILE"] = "p2"
-                cfg_p2 = load_cluster_config()
-                self.assertEqual(cfg_p2["cloud_prefix"], "clusters/smp-two")
-                self.assertTrue(cloud_sync.cloud_configured(cfg_p2))
-
-                # Universal invite preserves S3 config for joining friends cleanly
-                buf_inv = io.StringIO()
-                os.environ["MC_SERVER_PROFILE"] = "p1"
+                # Mock ensure_local_agent so setup does not leave a background mc_agent holding mc-agent.log open on Windows.
                 with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
                      mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.1:7842"]), \
-                     mock.patch("sys.stdout", buf_inv):
-                    self.assertEqual(mc_cli.main(["pair-init", "--invite"]), 0)
-                tok = next(ln.strip().split('"')[1] for ln in buf_inv.getvalue().splitlines() if "MCHOST-PAIR-v1:" in ln)
-                import base64 as _b64
-                tok_obj = json.loads(_b64.urlsafe_b64decode(tok.split(":", 1)[1]).decode("utf-8"))
-                self.assertEqual(tok_obj["cloud_storage_type"], "s3")
-                self.assertEqual(tok_obj["cloud_s3_bucket"], "mc-bkt")
+                     mock.patch("setup_wizard.register_cloud_peer", return_value=(True, "ok")):
+                    rc1 = mc_cli.main([
+                        "setup", "--non-interactive", "--role", "host", "--profile", "p1",
+                        "--cluster", "smp-one", "--my-id", "host-a", "--my-name", "HostA",
+                        "--server-path", str(srv_a.parent / "p1_ignored"),
+                        "--cloud-url", "https://worker.example", "--cloud-storage", "s3",
+                        "--s3-endpoint", s3_ep, "--s3-bucket", "mc-bkt", "--s3-region", "auto",
+                        "--s3-key", "KEY1", "--s3-secret", "SEC1",
+                    ])
+                    self.assertEqual(rc1, 0)
+                    rc2 = mc_cli.main([
+                        "setup", "--non-interactive", "--new-profile", "--role", "host", "--profile", "p2",
+                        "--cluster", "smp-two", "--my-id", "host-a", "--my-name", "HostA",
+                        "--server-path", str(srv_b.parent / "p2_ignored"),
+                        "--cloud-url", "https://worker.example", "--cloud-storage", "s3",
+                        "--s3-endpoint", s3_ep, "--s3-bucket", "mc-bkt", "--s3-region", "auto",
+                        "--s3-key", "KEY1", "--s3-secret", "SEC1",
+                    ])
+                    self.assertEqual(rc2, 0)
+                    os.environ["MC_SERVER_PROFILE"] = "p2"
+                    cfg_p2 = load_cluster_config()
+                    self.assertEqual(cfg_p2["cloud_prefix"], "clusters/smp-two")
+                    self.assertTrue(cloud_sync.cloud_configured(cfg_p2))
+
+                    # Universal invite preserves S3 config for joining friends cleanly
+                    buf_inv = io.StringIO()
+                    os.environ["MC_SERVER_PROFILE"] = "p1"
+                    with mock.patch("sys.stdout", buf_inv):
+                        self.assertEqual(mc_cli.main(["pair-init", "--invite"]), 0)
+                    tok = next(ln.strip().split('"')[1] for ln in buf_inv.getvalue().splitlines() if "MCHOST-PAIR-v1:" in ln)
+                    import base64 as _b64
+                    tok_obj = json.loads(_b64.urlsafe_b64decode(tok.split(":", 1)[1]).decode("utf-8"))
+                    self.assertEqual(tok_obj["cloud_storage_type"], "s3")
+                    self.assertEqual(tok_obj["cloud_s3_bucket"], "mc-bkt")
 
                 # Push (with forced low multipart threshold to test S3 multipart path) + Pull + Cleanup
                 cfg_push = {
