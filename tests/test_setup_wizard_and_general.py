@@ -202,6 +202,7 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             env["MC_CLUSTER_STATE_DIR"] = str(st)
             env["PYTHONPATH"] = str(repo)
             env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
+            env["MC_SKIP_ENSURE_AGENT"] = "1"
             return subprocess.run([sys.executable, cli, *args], env=env, capture_output=True, text=True, check=False)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -254,7 +255,11 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 c_a_new = json.loads((st_a / "cluster_config.json").read_text())
                 c_b_new = json.loads((st_b / "cluster_config.json").read_text())
                 self.assertNotEqual(c_a_new["cluster_secret"], old_secret)
-                self.assertEqual(c_a_new["cluster_secret"], c_b_new["cluster_secret"])
+                self.assertEqual(
+                    c_a_new["cluster_secret"],
+                    c_b_new["cluster_secret"],
+                    f"kick output:\n{r_kick.stdout}\n{r_kick.stderr}",
+                )
                 self.assertNotIn("bad-pc", c_a_new["peers"])
                 self.assertNotIn("bad-pc", c_b_new["peers"])
 

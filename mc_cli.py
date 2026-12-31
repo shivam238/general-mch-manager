@@ -152,16 +152,17 @@ def _agent_base_url(cfg: dict[str, Any]) -> str:
 def _ping_agent(port: int) -> tuple[bool, dict[str, Any]]:
     if requests is None:
         return is_port_listening_tcp(int(port or 7842)), {}
-    try:
-        r = requests.get(f"http://127.0.0.1:{int(port or 7842)}/v1/cluster/ping", timeout=1.5)
-        if r.status_code == 200:
-            try:
-                data = r.json()
-                return True, (data if isinstance(data, dict) else {})
-            except Exception:
-                return True, {}
-    except Exception:
-        pass
+    for attempt_timeout in (2.5, 2.5):
+        try:
+            r = requests.get(f"http://127.0.0.1:{int(port or 7842)}/v1/cluster/ping", timeout=attempt_timeout)
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                    return True, (data if isinstance(data, dict) else {})
+                except Exception:
+                    return True, {}
+        except Exception:
+            pass
     return False, {}
 
 
@@ -181,6 +182,8 @@ def _agent_alive(cfg: dict[str, Any]) -> bool:
 
 
 def ensure_local_agent(cfg: dict[str, Any]) -> tuple[bool, str]:
+    if os.environ.get("MC_SKIP_ENSURE_AGENT") == "1":
+        return True, "Skipped"
     if _agent_alive(cfg):
         return True, "Agent running"
     repo_root = Path(__file__).resolve().parent

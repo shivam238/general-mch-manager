@@ -34,7 +34,8 @@ mc_agent_server = ServerController()
 
 class AgentHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows SO_REUSEADDR allows two processes to bind the same active port simultaneously.
+    allow_reuse_address = (os.name != "nt")
 
 
 class AgentHandler(BaseHTTPRequestHandler):
