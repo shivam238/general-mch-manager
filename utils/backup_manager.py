@@ -1281,7 +1281,7 @@ def restore_delta_backup(
             f"Restored pre-sync delta {archive.name} "
             f"({len(backed_up_files)} restored, {len(newly_added)} added-files removed)"
         )
-    except Exception as e:
+    except BaseException as e:
         rollback_errors: list[str] = []
         for placed in placed_files:
             try:
@@ -1299,13 +1299,16 @@ def restore_delta_backup(
                 except Exception as mv_err:
                     rollback_errors.append(f"restore {rel_p.as_posix()}: {mv_err}")
         safe_rmtree(stage_dir)
+        if not rollback_errors:
+            safe_rmtree(rollback_dir)
+        if not isinstance(e, Exception):
+            raise
         if rollback_errors:
             return (
                 False,
                 f"Delta restore failed and rollback was INCOMPLETE ({'; '.join(rollback_errors[:3])}). "
                 f"Original files preserved at: {rollback_dir} ({e})",
             )
-        safe_rmtree(rollback_dir)
         return False, f"Delta restore failed safely: {e}"
 
 
@@ -1365,7 +1368,7 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
             link_dst = server_path / w
             if not link_dst.exists() and not link_dst.is_symlink():
                 link_dst.symlink_to(link_raw, target_is_directory=True)
-    except Exception:
+    except BaseException:
         for real_target, bak_target in reversed(swapped_world_targets):
             if real_target.exists():
                 try:
@@ -1494,7 +1497,7 @@ def restore_diff_backup(
         if progress_cb is not None:
             progress_cb(100, "Differential backup restored and verified.")
         return True, f"Restored {archive.name} (base {base_path.name})"
-    except Exception as e:
+    except BaseException as e:
         if rollback_dir.exists() and not server_path.exists():
             try:
                 shutil.move(str(rollback_dir), str(server_path))
@@ -1502,6 +1505,8 @@ def restore_diff_backup(
                 pass
         safe_rmtree(stage_dir)
         safe_rmtree(diff_stage)
+        if not isinstance(e, Exception):
+            raise
         return False, f"Differential restore failed: {e}"
 
 
@@ -1540,13 +1545,15 @@ def restore_tar_backup(
         if progress_cb is not None:
             progress_cb(100, "Backup restored and verified.")
         return True, f"Restored from {archive.name}"
-    except Exception as e:
+    except BaseException as e:
         if rollback_dir.exists() and not server_path.exists():
             try:
                 shutil.move(str(rollback_dir), str(server_path))
             except Exception:
                 pass
         shutil.rmtree(stage_dir, ignore_errors=True)
+        if not isinstance(e, Exception):
+            raise
         return False, f"Restore failed: {e}"
 
 
@@ -1741,7 +1748,7 @@ def restore_backup(
                     moved_old.append(w)
                 os.replace(src_w, dst_w)
                 swapped.append(w)
-        except Exception:
+        except BaseException:
             for w in reversed(swapped):
                 dst_w = server_path / w
                 if dst_w.exists():
@@ -1769,7 +1776,9 @@ def restore_backup(
 
         cb(100, "Backup restored.")
         return True
-    except Exception:
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            raise
         return False
     finally:
         if stage_root is not None and stage_root.exists():

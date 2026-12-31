@@ -39,6 +39,8 @@ class AgentHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class AgentHandler(BaseHTTPRequestHandler):
+    timeout = 30
+
     def log_message(self, format, *args):
         return
 

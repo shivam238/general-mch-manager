@@ -1706,6 +1706,80 @@ class SharmaAuditAndDuckDNSTests(unittest.TestCase):
         self.assertNotIn("SUPER_SECRET_TOK", msg)
         self.assertIn("***", msg)
 
+    def test_keyboard_interrupt_during_sync_apply_and_restore_rolls_back_and_recovers_journal(self):
+        import mc_agent
+        self.assertGreater(int(getattr(mc_agent.AgentHandler, "timeout", 0) or 0), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            remote = root / "remote"
+            bkp = root / "bkp"
+            srv.mkdir()
+            remote.mkdir()
+            bkp.mkdir()
+
+            (srv / "world").mkdir()
+            (srv / "world" / "a.dat").write_bytes(b"ORIG_A")
+            (srv / "world" / "b.dat").write_bytes(b"ORIG_B")
+
+            # Backup full server first for restore Ctrl+C test later
+            arc_full = backup_manager.create_verified_tar_backup(srv, bkp, cluster_id="cid-ctrlc")
+
+            (remote / "world").mkdir()
+            (remote / "world" / "a.dat").write_bytes(b"NEW_A")
+            (remote / "world" / "b.dat").write_bytes(b"NEW_B")
+            remote_m = sync_manifest.build_manifest(remote)
+            plan = sync_manifest.compute_sync_plan(remote_m, srv)
+
+            tid = "tx-ctrlc"
+            files_stage = sync_manifest.staging_dir_for(srv, tid) / "files" / "world"
+            files_stage.mkdir(parents=True)
+            shutil.copy2(remote / "world" / "a.dat", files_stage / "a.dat")
+            shutil.copy2(remote / "world" / "b.dat", files_stage / "b.dat")
+
+            # 1. Simulate Ctrl+C (KeyboardInterrupt) midway through placing b.dat in apply_staged_sync
+            real_move = sync_manifest.shutil.move
+            def interrupt_on_second_place(src, dst, *a, **kw):
+                if "files" in str(src) and str(dst).endswith("b.dat"):
+                    raise KeyboardInterrupt("Simulated Ctrl+C")
+                return real_move(src, dst, *a, **kw)
+
+            with mock.patch("utils.sync_manifest.shutil.move", side_effect=interrupt_on_second_place):
+                with self.assertRaises(KeyboardInterrupt):
+                    sync_manifest.apply_staged_sync(srv, tid, remote_m, plan)
+
+            # Both originals MUST be rolled back cleanly!
+            self.assertEqual((srv / "world" / "a.dat").read_bytes(), b"ORIG_A")
+            self.assertEqual((srv / "world" / "b.dat").read_bytes(), b"ORIG_B")
+
+            # 2. Simulate abrupt power cut leaving .apply-journal.json + original inside .mc-sync-rollback
+            rb_sim = sync_manifest.rollback_dir_for(srv, "tx-power")
+            (rb_sim / "world").mkdir(parents=True, exist_ok=True)
+            shutil.move(str(srv / "world" / "a.dat"), str(rb_sim / "world" / "a.dat"))
+            (srv / "world" / "a.dat").write_bytes(b"PARTIAL_TORN_A")
+            (rb_sim / sync_manifest.SYNC_JOURNAL_FILENAME).write_text(
+                json.dumps({"transfer_id": "tx-power", "to_download": ["world/a.dat"], "to_delete": []}),
+                encoding="utf-8",
+            )
+            ok_rec, msg_rec = sync_manifest.recover_incomplete_sync_rollbacks(srv)
+            self.assertTrue(ok_rec, msg_rec)
+            self.assertEqual((srv / "world" / "a.dat").read_bytes(), b"ORIG_A")
+            self.assertFalse(rb_sim.exists())
+
+            # 3. Simulate Ctrl+C during full restore -> rollback restores original world cleanly!
+            (srv / "world" / "a.dat").write_bytes(b"PRE_RESTORE_A")
+            real_bkp_move = backup_manager.shutil.move
+            def interrupt_restore_swap(src, dst, *a, **kw):
+                if ".mcserver-restore-" in str(src) and Path(dst).resolve() == srv.resolve():
+                    raise KeyboardInterrupt("Simulated Ctrl+C on restore")
+                return real_bkp_move(src, dst, *a, **kw)
+
+            with mock.patch("utils.backup_manager.shutil.move", side_effect=interrupt_restore_swap):
+                with self.assertRaises(KeyboardInterrupt):
+                    backup_manager.restore_tar_backup(arc_full, srv, cluster_id="cid-ctrlc")
+            self.assertEqual((srv / "world" / "a.dat").read_bytes(), b"PRE_RESTORE_A")
+
 
 if __name__ == "__main__":
     unittest.main()

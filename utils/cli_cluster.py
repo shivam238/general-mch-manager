@@ -55,6 +55,14 @@ def _check_peer_active_operations(cfg: dict[str, Any], *, skip_peer_poll: str = 
 
 
 def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup: bool = False) -> int:
+    from utils.sync_manifest import recover_incomplete_sync_rollbacks
+    if cfg.get("server_dir"):
+        ok_rec, msg_rec = recover_incomplete_sync_rollbacks(cfg["server_dir"])
+        if not ok_rec:
+            print(f"[FAIL] {msg_rec}", file=sys.stderr)
+            return 1
+        if msg_rec:
+            print(f"[WARN] {msg_rec}")
     if not cfg.get("enabled"):
         return 0
     c = _cli()
