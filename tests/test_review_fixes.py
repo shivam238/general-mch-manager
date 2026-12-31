@@ -163,6 +163,58 @@ class PendingCloudCommitTests(unittest.TestCase):
         commit.assert_not_called()
         self.assertNotIn("pending_cloud_commit", out)
 
+    def test_live_handover_commits_when_cloud_still_shows_old_owner_running(self):
+        ok, out, commit = self.run_finalize(
+            "old",
+            cloud_mc_state="running",
+            cloud_epoch=7,
+            expected_cloud_epoch=7,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(commit.call_args.kwargs["expected_epoch"], 7)
+        self.assertNotIn("pending_cloud_commit", out)
+
+    def test_recover_clears_pending_and_checks_cloud_recovery_result(self):
+        own_self = {
+            "owner_id": "me",
+            "epoch": 5,
+            "transfer_state": "idle",
+            "pending_cloud_commit": {"from_owner_id": "old", "manifest_sha256": "m", "expected_cloud_epoch": 4},
+        }
+        saved = {}
+
+        def fake_save(o):
+            saved.update(o)
+            return o
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}), \
+                 mock.patch.object(handover, "load_ownership", return_value=dict(own_self)), \
+                 mock.patch.object(handover, "save_ownership", side_effect=fake_save):
+                ok_clr, _, out_clr = handover.recover_ownership({"node_id": "me", "node_name": "Me"})
+        self.assertTrue(ok_clr)
+        self.assertNotIn("pending_cloud_commit", out_clr)
+        self.assertNotIn("pending_cloud_commit", saved)
+
+        own_other = {"owner_id": "old", "epoch": 4, "last_manifest_sha256": "m"}
+        cfg_cloud = {
+            "node_id": "me",
+            "node_name": "Me",
+            "cluster_secret": "s" * 64,
+            "cloud_coordinator_url": "https://worker.example",
+            "cloud_blob_sas_url": "https://blob.example/c?sv=1",
+            "peers": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}), \
+                 mock.patch.object(handover, "load_ownership", return_value=dict(own_other)), \
+                 mock.patch.object(handover, "save_ownership", side_effect=lambda o: o), \
+                 mock.patch.object(handover, "query_peer_status", return_value=(False, "offline", {})), \
+                 mock.patch("utils.cloud_sync.recover_cloud_lock", return_value=(False, "502 Bad Gateway", {})):
+                ok_fail, msg_fail, _ = handover.recover_ownership(cfg_cloud, confirm_peer_offline=True)
+        self.assertFalse(ok_fail)
+        self.assertIn("Cloud lock recovery failed", msg_fail)
+
 
 class RuntimeAndWorkerCompatTests(unittest.TestCase):
     def test_cloud_do_request_omits_sender_for_worker_hmac(self):

@@ -464,9 +464,9 @@ def _finalize_pending_cloud_commit_unlocked(cfg: dict[str, Any]) -> tuple[bool, 
     if c_owner != my_id:
         if c_owner not in ("", pending["from_owner_id"]):
             return False, f"Cloud owner changed to '{c_owner}'; refusing to overwrite it.", own
-        if str(cstate.get("mc_state") or "stopped") == "running":
-            return False, f"Cloud shows '{c_owner}' is actively running Minecraft; refusing to overwrite it.", own
         expected_cloud_ep = pending.get("expected_cloud_epoch")
+        if expected_cloud_ep is None and str(cstate.get("mc_state") or "stopped") == "running":
+            return False, f"Cloud shows '{c_owner}' is actively running Minecraft; refusing to overwrite it.", own
         if expected_cloud_ep is not None and c_epoch > int(expected_cloud_ep):
             return (
                 False,
@@ -803,11 +803,12 @@ def recover_ownership(
         owner_id = str(own.get("owner_id") or "")
 
         if owner_id == my_id:
-            if own.get("transfer_state") != "idle":
+            had_pending = own.pop("pending_cloud_commit", None) is not None
+            if own.get("transfer_state") != "idle" or had_pending:
                 own["transfer_state"] = "idle"
                 own["pending_new_owner"] = ""
                 own["transfer_id"] = ""
-                append_history(own, "recover_local_transfer_reset", "cleared stuck transfer_state")
+                append_history(own, "recover_local_transfer_reset", "cleared stuck transfer_state/pending_cloud_commit")
                 save_ownership(own)
             return True, "Local ownership state cleaned.", own
 
@@ -847,7 +848,16 @@ def recover_ownership(
         save_ownership(own)
         from utils.cloud_sync import cloud_configured, recover_cloud_lock
         if cloud_configured(cfg):
-            recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
+            ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
+            if not ok_rc:
+                return (
+                    False,
+                    f"Local ownership recovered to '{my_id}' at epoch {new_epoch}, but Cloud lock recovery failed: {msg_rc}",
+                    own,
+                )
+            if isinstance(rc_state, dict) and rc_state.get("epoch") is not None:
+                own["epoch"] = int(rc_state["epoch"])
+                save_ownership(own)
         return (
             True,
             f"Recovered ownership to '{my_id}' at epoch {new_epoch}. Note: any unsynced progress on '{owner_id}' since last handover is NOT present locally.",
