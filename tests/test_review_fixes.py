@@ -3495,6 +3495,71 @@ class PauseAndResumeTests(unittest.TestCase):
         self.assertEqual(got_sha, "e" * 40)
         self.assertEqual(mock_get.call_count, 1)
 
+        # BACKSPACE key mapping + allow_back on submenus vs top-level menu
+        if os.name == "nt":
+            bs_mod = mock.MagicMock(
+                kbhit=mock.MagicMock(return_value=True),
+                getwch=mock.MagicMock(return_value="\x08"),
+            )
+            with mock.patch.dict(sys.modules, {"msvcrt": bs_mod}):
+                self.assertEqual(tui.read_key(timeout=0.5), "BACKSPACE")
+        else:
+            with (
+                mock.patch.object(tui.sys, "stdin", fake_stdin),
+                mock.patch("select.select", return_value=([0], [], [])),
+                mock.patch("os.read", return_value=b"\x7f"),
+            ):
+                self.assertEqual(tui.read_key(timeout=0.5), "BACKSPACE")
+
+        keys_back_sub = iter(["BACKSPACE"])
+        with (
+            mock.patch("utils.tui.ui_is_live", return_value=True),
+            mock.patch("utils.tui.read_key", side_effect=lambda timeout=None: next(keys_back_sub)),
+            mock.patch("utils.tui._terminal_cbreak"),
+            mock.patch("utils.tui._hidden_cursor"),
+            mock.patch("utils.tui._redraw_lines", return_value=3),
+            mock.patch("utils.tui._clear_drawn_lines"),
+        ):
+            self.assertIsNone(tui.prompt_menu_tui("SUB", [("a", "Alpha", "d")], allow_back=True))
+
+        keys_ignore_left_top = iter(["LEFT", "BACKSPACE", "ENTER"])
+        with (
+            mock.patch("utils.tui.ui_is_live", return_value=True),
+            mock.patch("utils.tui.read_key", side_effect=lambda timeout=None: next(keys_ignore_left_top)),
+            mock.patch("utils.tui._terminal_cbreak"),
+            mock.patch("utils.tui._hidden_cursor"),
+            mock.patch("utils.tui._redraw_lines", return_value=3),
+            mock.patch("utils.tui._clear_drawn_lines"),
+        ):
+            self.assertEqual(tui.prompt_menu_tui("TOP", [("a", "Alpha", "d")]), "a")
+
+        # 1-step-back inside Hosting Mode -> Crossplay -> Esc returns to Hosting Mode
+        mode_seq = iter(["crossplay", "local"])
+        prov_seq = iter([None])
+        with (
+            mock.patch("mc_cli.ui_is_live", return_value=True),
+            mock.patch("mc_cli.prompt_mode_tui", side_effect=lambda: next(mode_seq)) as m_mode,
+            mock.patch("mc_cli.prompt_providers_tui", side_effect=lambda: next(prov_seq)) as m_prov,
+        ):
+            picked_mp = cli_lifecycle._prompt_mode_and_providers()
+        self.assertEqual(picked_mp, ("local", []))
+        self.assertEqual(m_mode.call_count, 2)
+        self.assertEqual(m_prov.call_count, 1)
+
+        # cmd_menu skips 'Press Enter to return...' when 'on' returns 130 (cancelled/back)
+        choices_on_cancel = iter(["on", "quit"])
+        with (
+            mock.patch("mc_cli.ui_is_live", return_value=True),
+            mock.patch("mc_cli.load_cluster_config", return_value=fake_cfg),
+            mock.patch("mc_cli.load_ownership", return_value={"mc_state": "stopped", "owner_name": "HostA"}),
+            mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}),
+            mock.patch("mc_cli.prompt_menu_tui", side_effect=lambda *_a, **_kw: next(choices_on_cancel)),
+            mock.patch("mc_cli.cmd_win_on", return_value=130),
+            mock.patch("utils.cli_lifecycle._pause_before_menu") as mock_pause_ret,
+        ):
+            self.assertEqual(cli_lifecycle.cmd_menu(fake_cfg), 0)
+        mock_pause_ret.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,15 +70,16 @@ def _prompt_providers() -> list[str] | None:
 def _prompt_mode_and_providers() -> tuple[str, list[str]] | None:
     c = _cli()
     if c.ui_is_live():
-        mode = c.prompt_mode_tui()
-        if mode is None:
-            return None
-        if mode == "local":
-            return "local", []
-        provs = c.prompt_providers_tui()
-        if provs is None:
-            return None
-        return "crossplay", provs
+        while True:
+            mode = c.prompt_mode_tui()
+            if mode is None:
+                return None
+            if mode == "local":
+                return "local", []
+            provs = c.prompt_providers_tui()
+            if provs is not None:
+                return "crossplay", provs
+            # Esc/Left/Backspace from Crossplay returns 1 step back to Hosting Mode.
     print("\nSelect hosting mode:")
     print("  [1] Local (LAN / localhost)")
     print("  [2] Crossplay (Public / Tailscale / Playit)")
@@ -1428,7 +1429,7 @@ def _menu_pick_profile(cur_cfg: dict[str, Any]) -> bool:
         active_mark = " (active)" if p.get("active") else ""
         opts.append((slug, f"{slug}{active_mark}", f"cluster={cid} · port={pcfg.get('mc_port', 25565)}"))
     opts.append(("__back__", "Back", "Return to main menu"))
-    picked = c.prompt_menu_tui("PASSMYWORLD • SWITCH PROFILE", opts, default_key=cur_slug)
+    picked = c.prompt_menu_tui("PASSMYWORLD • SWITCH PROFILE", opts, default_key=cur_slug, allow_back=True)
     if picked and picked != "__back__":
         rc_u = c.cmd_use([picked])
         if rc_u == 0 and "MC_SERVER_PROFILE" in os.environ:
@@ -1450,7 +1451,7 @@ def _menu_run_tools(cur_cfg: dict[str, Any]) -> str:
         ("uninstall", "Uninstall Tool", "Remove PassMyWorld (worlds safe by default)"),
         ("__back__", "Back", "Return to main menu"),
     ]
-    choice = c.prompt_menu_tui("PASSMYWORLD • CLUSTER & TOOLS", opts)
+    choice = c.prompt_menu_tui("PASSMYWORLD • CLUSTER & TOOLS", opts, allow_back=True)
     if not choice or choice == "__back__":
         return ""
     if choice == "update":
@@ -1571,8 +1572,9 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
             return MENU_EXIT_SHELL
         try:
             if choice == "on":
-                c.cmd_win_on(cur_cfg, [])
-                _pause_before_menu()
+                rc_on = c.cmd_win_on(cur_cfg, [])
+                if rc_on != 130:
+                    _pause_before_menu()
             elif choice == "pause":
                 c.cmd_win_pause(cur_cfg, [])
                 _pause_before_menu()
@@ -1613,6 +1615,7 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
                         ("full", "Full Backup (all)", "Complete server archive"),
                         ("__back__", "Back", "Cancel"),
                     ],
+                    allow_back=True,
                 )
                 if b_pick in ("diff", "full"):
                     c.cmd_win_backup(cur_cfg, ["all"] if b_pick == "full" else [])

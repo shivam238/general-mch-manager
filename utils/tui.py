@@ -240,6 +240,8 @@ def read_key(timeout: float | None = None) -> str:
                         return "CTRL_C"
                     if ch == "\x1b":
                         return "ESC"
+                    if ch in ("\x08", "\x7f"):
+                        return "BACKSPACE"
                     if ch in ("\r", "\n"):
                         return "ENTER"
                     if ch == " ":
@@ -279,6 +281,8 @@ def read_key(timeout: float | None = None) -> str:
                 b3 = os.read(fd, 1)
                 return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}.get(b3, "")
             return "ESC"
+        if b1 in (b"\x7f", b"\x08"):
+            return "BACKSPACE"
         if b1 in (b"\r", b"\n"):
             return "ENTER"
         if b1 == b" ":
@@ -364,7 +368,7 @@ def prompt_mode_tui() -> str | None:
                 rows.append(f"    {ptr} {lbl}")
             rows.extend([
                 "",
-                f"  {DIM}Up/Down or 1/2 Select   Enter Confirm   Esc Cancel{RESET}",
+                f"  {DIM}Up/Down or 1/2 Select   Enter Confirm   Esc/← Back{RESET}",
             ])
             lines = box_lines("MC SERVER • HOSTING MODE", rows, width=68)
             lines_drawn = _redraw_lines(lines_drawn, lines)
@@ -379,7 +383,7 @@ def prompt_mode_tui() -> str | None:
             elif key == "ENTER":
                 _clear_drawn_lines(lines_drawn)
                 return options[cursor][0]
-            elif key in ("ESC", "Q", "CTRL_C", "EOF"):
+            elif key in ("ESC", "LEFT", "BACKSPACE", "Q", "CTRL_C", "EOF"):
                 _clear_drawn_lines(lines_drawn)
                 return None
 
@@ -418,7 +422,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
                 rows.append("")
             rows.extend([
                 f"  {DIM}Up/Down Navigate   Space Toggle   A Select All{RESET}",
-                f"  {DIM}N Clear All        Enter Confirm  Esc Cancel{RESET}",
+                f"  {DIM}N Clear All        Enter Confirm  Esc/← Back{RESET}",
             ])
             lines = box_lines("MC SERVER • CROSSPLAY", rows, width=68)
             lines_drawn = _redraw_lines(lines_drawn, lines)
@@ -446,7 +450,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
                 else:
                     _clear_drawn_lines(lines_drawn)
                     return picked
-            elif key in ("ESC", "Q", "CTRL_C", "EOF"):
+            elif key in ("ESC", "LEFT", "BACKSPACE", "Q", "CTRL_C", "EOF"):
                 _clear_drawn_lines(lines_drawn)
                 return None
 
@@ -456,13 +460,24 @@ def prompt_menu_tui(
     options: list[tuple[str, str, str]],
     *,
     header_fn: Callable[[], list[str]] | None = None,
-    footer: str = "Up/Down Navigate   1-9 Select   Enter Confirm   Esc Quit",
+    footer: str | None = None,
     default_key: str = "",
     poll_seconds: float | None = None,
+    allow_back: bool = False,
 ) -> str | None:
     """Render an interactive arrow-key / number menu and return the chosen key or None on cancel."""
     if not options:
         return None
+    eff_footer = (
+        footer
+        if footer is not None
+        else (
+            "Up/Down Navigate   1-9 Select   Enter Confirm   Esc/← Back"
+            if allow_back
+            else "Up/Down Navigate   1-9 Select   Enter Confirm   Esc Quit"
+        )
+    )
+    back_keys = ("ESC", "LEFT", "BACKSPACE", "Q", "CTRL_C", "EOF") if allow_back else ("ESC", "Q", "CTRL_C", "EOF")
     cursor = 0
     if default_key:
         for idx, (k, _lbl, _desc) in enumerate(options):
@@ -483,7 +498,7 @@ def prompt_menu_tui(
                     opt_rows.append(f"  {ptr} {BOLD}{WHITE}{padded}{RESET} {desc}")
                 else:
                     opt_rows.append(f"    {padded} {DIM}{desc}{RESET}")
-            opt_rows.extend(["", f"  {DIM}{footer}{RESET}"])
+            opt_rows.extend(["", f"  {DIM}{eff_footer}{RESET}"])
             sections = [hdr_rows, opt_rows] if hdr_rows else [opt_rows]
             lines = box_lines(title, [], width=88, sections=sections)
             lines_drawn = _redraw_lines(lines_drawn, lines)
@@ -502,7 +517,7 @@ def prompt_menu_tui(
             elif key == "ENTER":
                 _clear_drawn_lines(lines_drawn)
                 return options[cursor][0]
-            elif key in ("ESC", "Q", "CTRL_C", "EOF"):
+            elif key in back_keys:
                 _clear_drawn_lines(lines_drawn)
                 return None
 
