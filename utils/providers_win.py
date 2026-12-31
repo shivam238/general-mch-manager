@@ -618,13 +618,21 @@ class WindowsProviderManager:
         def _reader() -> None:
             if proc.stdout is None:
                 return
-            for line in proc.stdout:
-                hit = _extract_playit_addr_from_text(line)
-                if hit:
-                    with self._lock:
-                        self.playit_address = hit
-                if proc.poll() is not None:
-                    break
+            try:
+                for line in proc.stdout:
+                    hit = _extract_playit_addr_from_text(line)
+                    if hit:
+                        with self._lock:
+                            self.playit_address = hit
+                    if proc.poll() is not None:
+                        break
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
 
         threading.Thread(target=_reader, daemon=True).start()
         time.sleep(1.5)
@@ -685,7 +693,12 @@ class WindowsProviderManager:
         if not key_path.is_file():
             return False, f"Relay SSH key not found: {key_path}"
 
-        mc_port = int(cfg.get("mc_port") or 25565)
+        try:
+            mc_port = int(cfg.get("mc_port") or 25565)
+        except (TypeError, ValueError):
+            return False, f"Invalid mc_port for relay: {cfg.get('mc_port')!r}"
+        if not (1 <= mc_port <= 65535):
+            return False, f"Out-of-range mc_port for relay: {mc_port}"
         relay_host = str(relay["host"]).strip()
         relay_user = str(relay.get("user") or "azureuser").strip()
         if not relay_host or relay_host.startswith("-") or any(ch.isspace() for ch in relay_host):
@@ -693,7 +706,12 @@ class WindowsProviderManager:
         if not relay_user or relay_user.startswith("-") or any(ch.isspace() for ch in relay_user):
             return False, f"Invalid relay_ssh user: {relay_user!r}"
         remote_target = f"{relay_user}@{relay_host}"
-        remote_port = int(relay.get("remote_port") or mc_port)
+        try:
+            remote_port = int(relay.get("remote_port") or mc_port)
+        except (TypeError, ValueError):
+            return False, f"Invalid relay_ssh remote_port: {relay.get('remote_port')!r}"
+        if not (1 <= remote_port <= 65535):
+            return False, f"Out-of-range relay_ssh remote_port: {remote_port}"
         with self._lock:
             if self.relay_proc is not None and self.relay_proc.poll() is None:
                 return True, f"{relay_host}:{remote_port}"
@@ -755,7 +773,7 @@ class WindowsProviderManager:
 
         with self._lock:
             self.relay_proc = proc
-        return True, f"{relay['host']}:{remote_port}"
+        return True, f"{relay_host}:{remote_port}"
 
     def stop_relay(self) -> tuple[bool, str]:
         with self._lock:

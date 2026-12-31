@@ -660,6 +660,29 @@ class RemainingCoverageTests(unittest.TestCase):
             cloud_sync._delete_blob("https://acct.blob.core.windows.net/c?sv=1", "objects/deadbeef")
         self.assertEqual(sess_az.delete.call_count, 2)
 
+    def test_start_bat_utf8_percent_escape_and_relay_port_validation(self):
+        import setup_wizard
+        from utils import providers_win
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            with mock.patch("setup_wizard.platform.system", return_value="Windows"):
+                setup_wizard._ensure_launch_script(srv, "café_100%_srv.jar", "2G", "4G")
+            bat_txt = (srv / "start.bat").read_text(encoding="utf-8")
+            self.assertIn("chcp 65001 >nul", bat_txt)
+            self.assertIn('"café_100%%_srv.jar"', bat_txt)
+
+            key_file = Path(tmp) / "id_ed25519"
+            key_file.write_text("KEY", encoding="utf-8")
+            pm = providers_win.WindowsProviderManager()
+            base_cfg = {"providers": {"relay_ssh": {"host": "relay.example", "key_path": str(key_file)}}}
+            ok_bad_mc, msg_bad_mc = pm.start_relay({**base_cfg, "mc_port": "not-a-port"})
+            self.assertFalse(ok_bad_mc)
+            self.assertIn("mc_port", msg_bad_mc)
+            ok_bad_rp, msg_bad_rp = pm.start_relay({"mc_port": 25565, "providers": {"relay_ssh": {"host": "relay.example", "key_path": str(key_file), "remote_port": 70000}}})
+            self.assertFalse(ok_bad_rp)
+            self.assertIn("remote_port", msg_bad_rp)
+
     def test_playit_ui_status_and_systemd_tty_fallback(self):
         import mc_cli
         from utils import tui

@@ -241,15 +241,23 @@ def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram
             if not _is_managed_launch_script(cur_bat, is_bat=True):
                 print("[WARN] Custom start.bat detected; leaving it unchanged (edit start.bat manually if you changed RAM or JAR).")
                 return
-        safe_bat_jar = clean_jar.replace('"', "").replace("&", "").replace("|", "")
+        safe_bat_jar = (
+            clean_jar.replace("\r", "")
+            .replace("\n", "")
+            .replace('"', "")
+            .replace("&", "")
+            .replace("|", "")
+            .replace("%", "%%")
+        )
         bat.write_text(
             "@echo off\n"
             "REM passmyworld-managed\n"
+            "chcp 65001 >nul\n"
             "cd /d \"%~dp0\"\n"
             f"if \"%MIN_RAM%\"==\"\" set \"MIN_RAM={min_ram}\"\n"
             f"if \"%MAX_RAM%\"==\"\" set \"MAX_RAM={max_ram}\"\n"
             f"java -Xms%MIN_RAM% -Xmx%MAX_RAM% -XX:+UseG1GC -jar \"{safe_bat_jar}\" nogui\n",
-            encoding="ascii",
+            encoding="utf-8",
             newline="\r\n",
         )
     else:

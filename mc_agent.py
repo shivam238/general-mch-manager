@@ -94,13 +94,13 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     listen_port = int(port or os.environ.get("MC_AGENT_PORT") or cfg.get("agent_port") or 7842)
     srv = AgentHTTPServer((host, listen_port), AgentHandler)
 
+    shutting_down = threading.Event()
+
     def _shutdown(_signum, _frame):
-        try:
-            if mc_agent_server.is_running():
-                mc_agent_server.stop(timeout_seconds=120.0)
-            win_providers.stop_all()
-        finally:
-            raise SystemExit(0)
+        # Avoid calling lock-acquiring stop() directly inside the signal handler (deadlock risk).
+        if not shutting_down.is_set():
+            shutting_down.set()
+            threading.Thread(target=srv.shutdown, name="pmw-agent-shutdown", daemon=True).start()
 
     for sig in ("SIGINT", "SIGTERM"):
         if hasattr(signal, sig):
