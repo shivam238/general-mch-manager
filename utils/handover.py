@@ -28,6 +28,7 @@ from utils.cluster_state import (
     get_or_create_local_token,
     load_cluster_config,
     load_ownership,
+    merge_remote_peers,
     peer_endpoints,
     query_peer_status,
     query_peers_parallel,
@@ -176,10 +177,29 @@ def handle_handover_prepare(
     if not requester_id or requester_id == cfg["node_id"]:
         return 400, {"ok": False, "msg": "Invalid requester_id"}
 
+    requester_eps = req_body.get("requester_endpoints")
+    requester_port = req_body.get("requester_port")
+
     with cluster_mutex(timeout_seconds=15.0):
         own = load_ownership(cfg)
         my_id = cfg["node_id"]
         cur_epoch = int(own.get("epoch") or 1)
+
+        if isinstance(requester_eps, list):
+            clean_req_eps = [str(x).strip() for x in requester_eps if str(x).strip()]
+            if clean_req_eps:
+                try:
+                    cur_cfg = load_cluster_config()
+                    revoked = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
+                    if requester_id not in revoked:
+                        req_port_int = int(requester_port or (cur_cfg.get("peers") or {}).get(requester_id, {}).get("port") or 7842)
+                        merge_remote_peers(
+                            cur_cfg,
+                            {requester_id: {"name": requester_name, "endpoints": clean_req_eps, "port": req_port_int}},
+                            persist=True,
+                        )
+                except Exception:
+                    pass
 
         if own.get("owner_id") != my_id:
             return 409, {
@@ -195,26 +215,36 @@ def handle_handover_prepare(
                 "ownership": own,
             }
 
-        # Idempotent retry if same transfer_id is already prepared in transferring state
+        # Resume/retry for same transfer_id: refresh live manifest from disk so deleted/fixed files never loop on 404
         if (
             own.get("transfer_state") == "transferring"
             and own.get("pending_new_owner") == requester_id
             and requested_tid
             and own.get("transfer_id") == requested_tid
         ):
-            manifest_path = Path(cfg["backups_dir"]).parent / ".mc-last-manifest.json"
-            if manifest_path.is_file():
+            rt_retry = inspect_minecraft_runtime(
+                cfg["server_dir"],
+                server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                mc_port=int(cfg.get("mc_port", 25565)),
+            )
+            if not rt_retry["running"]:
                 try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    if verify_manifest_digest(manifest):
-                        return 200, {
-                            "ok": True,
-                            "transfer_id": requested_tid,
-                            "epoch": cur_epoch,
-                            "backup_file": own.get("last_backup_file", ""),
-                            "manifest": manifest,
-                            "idempotent": True,
-                        }
+                    cache_path = manifest_stat_cache_path(cfg)
+                    manifest = build_manifest(cfg["server_dir"], cached_manifest=load_manifest_cache(cache_path))
+                    save_manifest_cache(cache_path, manifest)
+                    manifest_path = Path(cfg["backups_dir"]).parent / ".mc-last-manifest.json"
+                    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+                    own["last_manifest_sha256"] = manifest["manifest_sha256"]
+                    save_ownership(own)
+                    return 200, {
+                        "ok": True,
+                        "transfer_id": requested_tid,
+                        "epoch": cur_epoch,
+                        "backup_file": own.get("last_backup_file", ""),
+                        "manifest": manifest,
+                        "idempotent": True,
+                    }
                 except Exception:
                     pass
 
@@ -787,6 +817,12 @@ def perform_handover_to_me(
 
         # Step 3-5: Prepare on current owner (stop MC, confirm Java exit, fast safety backup, manifest)
         progress(15, f"Stopping '{owner_id}' & preparing delta manifest...")
+        req_port = int(cfg.get("agent_port") or 7842)
+        try:
+            from utils.cli_pairing import _detect_local_endpoints
+            req_eps = _detect_local_endpoints(req_port)
+        except Exception:
+            req_eps = []
         status_code, prep = _signed_post(
             cfg,
             endpoint,
@@ -794,6 +830,8 @@ def perform_handover_to_me(
             {
                 "requester_id": my_id,
                 "requester_name": cfg["node_name"],
+                "requester_endpoints": req_eps,
+                "requester_port": req_port,
                 "expected_epoch": p_epoch,
                 "transfer_id": reuse_tid,
             },

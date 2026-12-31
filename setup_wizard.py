@@ -673,6 +673,20 @@ def _run_setup_wizard_impl(
 
         if cloud_configured(cfg):
             register_cloud_peer(cfg, node_id=d_id, node_name=d_name)
+        try:
+            from utils.cli_pairing import announce_self_to_peers
+            wiz_port = int(cfg.get("agent_port") or 7842)
+            wiz_eps: list[str] = []
+            ts_wiz = collect_tailscale_info()
+            if ts_wiz.get("ipv4"):
+                wiz_eps.append(f"{ts_wiz['ipv4']}:{wiz_port}")
+            lan_wiz = get_lan_ipv4()
+            if lan_wiz and lan_wiz != "127.0.0.1" and f"{lan_wiz}:{wiz_port}" not in wiz_eps:
+                wiz_eps.append(f"{lan_wiz}:{wiz_port}")
+            announce_self_to_peers(cfg, my_endpoints=wiz_eps, port=wiz_port)
+            cfg = load_cluster_config()
+        except Exception:
+            pass
 
         print("\n========== CLUSTER JOINED SUCCESSFULLY ==========")
         print(f"  Cluster:     {cid}")

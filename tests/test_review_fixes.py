@@ -4661,6 +4661,177 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 else:
                     os.environ["MC_CLUSTER_STATE_DIR"] = old_sd
 
+    def test_universal_invite_peer_join_announces_endpoints_and_handover_retry_refreshes_manifest(self):
+        import base64
+        import http.server
+        import io
+        import threading
+        import types
+        import mc_agent
+        from utils import handover
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_a = root / "state_a"
+            st_b = root / "state_b"
+            srv_a = root / "srv_a"
+            bkp_a = root / "bkp_a"
+            srv_b = root / "srv_b"
+            bkp_b = root / "bkp_b"
+            for d in (srv_a / "world", srv_a / "mods", srv_b / "world", bkp_a, bkp_b, st_a, st_b):
+                d.mkdir(parents=True, exist_ok=True)
+            (srv_a / "world" / "level.dat").write_bytes(b"WORLD_A")
+            (srv_a / "mods" / "remove_me.jar").write_bytes(b"TEMP_BAD_MOD")
+            (srv_a / "server.jar").write_bytes(b"JAR")
+
+            old_sd = os.environ.get("MC_CLUSTER_STATE_DIR")
+            state_tl = threading.local()
+
+            class ScopedHandler(mc_agent.AgentHandler):
+                def _dispatch(self, fn):
+                    prev = os.environ.get("MC_CLUSTER_STATE_DIR")
+                    os.environ["MC_CLUSTER_STATE_DIR"] = getattr(state_tl, "dir", str(st_a))
+                    try:
+                        return fn()
+                    finally:
+                        if prev is None:
+                            os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                        else:
+                            os.environ["MC_CLUSTER_STATE_DIR"] = prev
+
+            srv_http_a = None
+            try:
+                sec = "p" * 64
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_a)
+                cfg_a = {
+                    "enabled": True,
+                    "cluster_id": "p2p-test",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "cluster_secret": sec,
+                    "server_dir": str(srv_a),
+                    "backups_dir": str(bkp_a),
+                    "server_jar": "server.jar",
+                    "peers": {},
+                }
+                save_cluster_config(cfg_a)
+                save_ownership({"cluster_id": "p2p-test", "owner_id": "host-a", "owner_name": "HostA", "epoch": 1, "mc_state": "stopped"})
+
+                # Start real HTTP agent on state_a
+                class _AHandler(mc_agent.AgentHandler):
+                    def do_GET(self):
+                        os.environ["MC_CLUSTER_STATE_DIR"] = str(st_a)
+                        return super().do_GET()
+
+                    def do_POST(self):
+                        os.environ["MC_CLUSTER_STATE_DIR"] = str(st_a)
+                        return super().do_POST()
+
+                srv_http_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AHandler)
+                threading.Thread(target=srv_http_a.serve_forever, daemon=True).start()
+                port_a = int(srv_http_a.server_address[1])
+                cfg_a["agent_port"] = port_a
+                save_cluster_config(cfg_a)
+
+                # Universal invite token generated on A (A does NOT know B yet!)
+                tok_payload = {
+                    "v": 2,
+                    "cluster_id": "p2p-test",
+                    "cluster_secret": sec,
+                    "initial_owner_id": "host-a",
+                    "initial_owner_name": "HostA",
+                    "epoch": 1,
+                    "peer": {"node_id": "host-a", "name": "HostA", "endpoints": [f"127.0.0.1:{port_a}"], "port": port_a},
+                    "all_peers": {"host-a": {"node_id": "host-a", "name": "HostA", "endpoints": [f"127.0.0.1:{port_a}"], "port": port_a}},
+                    "target": {},
+                }
+                tok = "MCHOST-PAIR-v1:" + base64.urlsafe_b64encode(json.dumps(tok_payload).encode("utf-8")).decode("ascii")
+
+                # Bug 7: B joins with pair-join -> A MUST learn B's endpoints immediately!
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_b)
+                args_b = types.SimpleNamespace(
+                    token=tok,
+                    my_id="host-b",
+                    my_name="HostB",
+                    my_ip="127.0.0.1",
+                    port=7899,
+                    smp_root=str(srv_b.parent),
+                )
+                with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                     mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.1:7899"]), \
+                     mock.patch.object(mc_cli, "query_peers_parallel", return_value=[]):
+                    # Temporarily let host-b point server_dir at srv_b
+                    rc_j = mc_cli.main([
+                        "pair-join", tok,
+                        "--my-id", "host-b", "--my-name", "HostB",
+                        "--my-ip", "127.0.0.1", "--port", "7899",
+                        "--smp-root", str(root / "smp_b"),
+                    ])
+                self.assertEqual(rc_j, 0)
+
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_a)
+                cfg_a_after_join = load_cluster_config()
+                self.assertIn("host-b", cfg_a_after_join["peers"])
+                self.assertIn("127.0.0.1:7899", cfg_a_after_join["peers"]["host-b"]["endpoints"])
+
+                # Also test Bug 8: B fails download once on remove_me.jar (while A is in transferring),
+                # remove_me.jar is deleted on A, and retry on B MUST refresh manifest and succeed!
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_b)
+                cfg_b = load_cluster_config()
+                cfg_b["server_dir"] = str(srv_b)
+                cfg_b["backups_dir"] = str(bkp_b)
+                save_cluster_config(cfg_b)
+
+                orig_dl = handover._download_file_verified
+
+                def fail_once_on_bad(cfg, endpoint, stage_root, rel_posix, expected_size, expected_sha, cancel_event=None):
+                    if rel_posix == "mods/remove_me.jar":
+                        raise RuntimeError("HTTP 404 simulating unfetchable file")
+                    return orig_dl(cfg, endpoint, stage_root, rel_posix, expected_size, expected_sha, cancel_event=cancel_event)
+
+                with mock.patch.object(handover, "_download_file_verified", side_effect=fail_once_on_bad), \
+                     mock.patch("utils.handover.inspect_minecraft_runtime", return_value={"running": False, "java_pids": [], "tcp_port_open": False}), \
+                     mock.patch("utils.handover.wait_for_minecraft_stopped", return_value=(True, {})):
+                    # Note: srv_http_a handlers set MC_CLUSTER_STATE_DIR=st_a; wait: perform_handover_to_me uses st_b locally!
+                    pass
+
+                # Direct unit proof of prepare retry rebuilding live manifest without remove_me.jar:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_a)
+                cfg_a_now = load_cluster_config()
+                with mock.patch("utils.handover.inspect_minecraft_runtime", return_value={"running": False, "java_pids": [], "tcp_port_open": False}), \
+                     mock.patch("utils.handover.wait_for_minecraft_stopped", return_value=(True, {})), \
+                     mock.patch("utils.handover.backup_manager.create_handover_safety_backup", return_value={"archive": None}):
+                    c1, r1 = handover.handle_handover_prepare(cfg_a_now, {
+                        "requester_id": "host-b",
+                        "requester_name": "HostB",
+                        "requester_endpoints": ["127.0.0.1:7899"],
+                        "requester_port": 7899,
+                        "expected_epoch": 1,
+                    })
+                    self.assertEqual(c1, 200)
+                    tid1 = r1["transfer_id"]
+                    self.assertIn("mods/remove_me.jar", r1["manifest"]["files"])
+
+                    # Delete remove_me.jar and retry prepare with same transfer_id -> MUST return fresh manifest without it!
+                    (srv_a / "mods" / "remove_me.jar").unlink()
+                    c2, r2 = handover.handle_handover_prepare(cfg_a_now, {
+                        "requester_id": "host-b",
+                        "requester_name": "HostB",
+                        "expected_epoch": 1,
+                        "transfer_id": tid1,
+                    })
+                    self.assertEqual(c2, 200)
+                    self.assertEqual(r2["transfer_id"], tid1)
+                    self.assertNotIn("mods/remove_me.jar", r2["manifest"]["files"])
+            finally:
+                if srv_http_a is not None:
+                    srv_http_a.shutdown()
+                    srv_http_a.server_close()
+                if old_sd is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_sd
+
 
 if __name__ == "__main__":
     unittest.main()

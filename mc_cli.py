@@ -588,6 +588,7 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("token")
         p.add_argument("--my-id", default="")
         p.add_argument("--my-name", default="")
+        p.add_argument("--my-ip", default="")
         p.add_argument("--smp-root", default="")
         p.add_argument("--port", type=int, default=0)
         return cmd_pair_join(cfg, p.parse_args(rest))

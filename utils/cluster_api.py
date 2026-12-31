@@ -22,6 +22,7 @@ from utils.cluster_state import (
     is_console_allowed,
     load_cluster_config,
     load_ownership,
+    merge_remote_peers,
     save_cluster_config,
     save_ownership,
     sync_local_server_port_files,
@@ -682,6 +683,43 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     cur_cfg["revoked_peers"] = rev
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "node_id": cfg["node_id"]})
+            return True
+
+        if path == "/v1/cluster/peer-join":
+            joining_id = str(body.get("node_id") or handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            joining_name = str(body.get("name") or joining_id).strip()
+            raw_eps = body.get("endpoints")
+            if raw_eps is None:
+                eps_list: list[str] = []
+            elif isinstance(raw_eps, list):
+                eps_list = [str(x).strip() for x in raw_eps if str(x).strip()]
+            else:
+                _send_json(handler, {"ok": False, "msg": "endpoints must be a list"}, code=400)
+                return True
+            try:
+                joining_port = int(body.get("port") or 7842)
+            except (TypeError, ValueError):
+                _send_json(handler, {"ok": False, "msg": "Invalid port"}, code=400)
+                return True
+            if not joining_id or joining_id == cfg["node_id"]:
+                _send_json(handler, {"ok": False, "msg": "Invalid joining node_id"}, code=400)
+                return True
+            if not eps_list:
+                _send_json(handler, {"ok": False, "msg": "No endpoints provided"}, code=400)
+                return True
+            with cluster_mutex(timeout_seconds=10.0):
+                cur_cfg = load_cluster_config()
+                revoked = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
+                if joining_id in revoked:
+                    _send_json(handler, {"ok": False, "msg": "Peer has been revoked"}, code=403)
+                    return True
+                merge_remote_peers(
+                    cur_cfg,
+                    {joining_id: {"name": joining_name, "endpoints": eps_list, "port": joining_port, "os": str(body.get("os") or "")}},
+                    persist=True,
+                )
+                cur_cfg = load_cluster_config()
+            _send_json(handler, {"ok": True, "node_id": cfg["node_id"], "peers": cur_cfg.get("peers") or {}})
             return True
 
         if path == "/v1/cluster/peer-leave":

@@ -371,7 +371,18 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
 
     c.ensure_local_agent(cfg)
 
-    my_endpoints = c._detect_local_endpoints(port)
+    my_endpoints = []
+    raw_my_ip = str(getattr(args, "my_ip", "") or "").strip()
+    if raw_my_ip:
+        my_endpoints.append(raw_my_ip if ":" in raw_my_ip else f"{raw_my_ip}:{port}")
+    for ep in c._detect_local_endpoints(port):
+        if ep not in my_endpoints:
+            my_endpoints.append(ep)
+    for ep in (target.get("endpoints") or []):
+        ep_s = str(ep or "").strip()
+        if ep_s and ep_s not in my_endpoints:
+            my_endpoints.append(ep_s)
+
     if c.cloud_configured(cfg):
         ok_reg, _, cstate = c.register_cloud_peer(
             cfg,
@@ -390,9 +401,16 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
             c.save_ownership(own)
             cfg = c.load_cluster_config()
 
+    announced_peers = announce_self_to_peers(cfg, my_endpoints=my_endpoints, port=port)
+    cfg = c.load_cluster_config()
+
     print("\n========== MULTI-HOST PAIRING COMPLETE ==========")
     print(f"This Host:   {my_name} ({my_id})")
     print(f"Known Peers: {', '.join(sorted((cfg.get('peers') or {}).keys())) or 'None'}")
+    if announced_peers:
+        print(f"Registered:  Sent your endpoints to {', '.join(announced_peers)}")
+    elif not c.cloud_configured(cfg) and (cfg.get("peers") or {}):
+        print("Notice:      Could not reach inviter right now to register your IP; will auto-sync on first handover (or inviter can run peer-add).")
     print(f"Owner:       {own['owner_name']} ({own['owner_id']}, epoch {own['epoch']})")
     peer_ids = sorted((cfg.get('peers') or {}).keys())
     for pid, ok_p, msg_p, _ in c.query_peers_parallel(cfg, peer_ids, timeout=4.0):
@@ -469,6 +487,74 @@ def _is_encrypted_endpoint(endpoint: str) -> bool:
         return False
     nets = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
     return ip.is_loopback or any(ip in ipaddress.ip_network(n) for n in nets)
+
+
+def announce_self_to_peers(
+    cfg: dict[str, Any],
+    *,
+    my_endpoints: list[str] | None = None,
+    port: int = 0,
+) -> list[str]:
+    """Announce this node's endpoints to known online peers via signed POST /v1/cluster/peer-join."""
+    c = _cli()
+    secret = str(cfg.get("cluster_secret") or "")
+    my_id = str(cfg.get("node_id") or "").strip()
+    if not secret or not my_id or c.requests is None:
+        return []
+    eff_port = int(port or cfg.get("agent_port") or 7842)
+    eps = [str(x).strip() for x in (my_endpoints or []) if str(x).strip()]
+    if not eps:
+        for ep in c._detect_local_endpoints(eff_port):
+            if ep not in eps:
+                eps.append(ep)
+    if not eps:
+        return []
+
+    peers = dict(cfg.get("peers") or {})
+    peer_ids = [pid for pid in sorted(peers.keys()) if pid != my_id]
+    if not peer_ids:
+        return []
+
+    payload = {
+        "node_id": my_id,
+        "name": str(cfg.get("node_name") or my_id),
+        "endpoints": eps,
+        "port": eff_port,
+        "os": str(cfg.get("os") or ""),
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    def _notify_one(pid: str) -> tuple[str, dict[str, Any] | None]:
+        for ep in c.peer_endpoints(cfg, pid):
+            try:
+                hdrs = c.sign_cluster_headers(secret, "POST", "/v1/cluster/peer-join", body, sender_id=my_id)
+                hdrs["Content-Type"] = "application/json"
+                r = c.requests.post(f"http://{ep}/v1/cluster/peer-join", data=body, headers=hdrs, timeout=4.0)
+                if r.status_code == 200:
+                    data = r.json()
+                    return pid, (data if isinstance(data, dict) else {})
+            except Exception:
+                continue
+        return pid, None
+
+    ack_ids: list[str] = []
+    discovered: dict[str, Any] = {}
+    if len(peer_ids) == 1:
+        pid, data = _notify_one(peer_ids[0])
+        if data is not None:
+            ack_ids.append(pid)
+            if isinstance(data.get("peers"), dict):
+                discovered.update(data["peers"])
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(peer_ids))) as pool:
+            for pid, data in pool.map(_notify_one, peer_ids):
+                if data is not None:
+                    ack_ids.append(pid)
+                    if isinstance(data.get("peers"), dict):
+                        discovered.update(data["peers"])
+    if discovered:
+        c.merge_remote_peers(cfg, discovered, persist=True)
+    return ack_ids
 
 
 def _post_signed_to_peer(cfg: dict[str, Any], secret: str, peer_id: str, path: str, payload: dict[str, Any], timeout: float = 5.0) -> tuple[bool, str]:
