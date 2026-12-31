@@ -78,18 +78,38 @@ def is_excluded_rel(rel_parts: tuple[str, ...], is_dir: bool = False) -> bool:
     return False
 
 
+_WIN_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_WIN_FORBIDDEN_CHARS = frozenset('<>:"\\|?*')
+
+
+def _validate_windows_segment(seg: str, raw_label: str) -> None:
+    if seg.endswith((" ", ".")):
+        raise ValueError(f"Cross-platform incompatible path segment on Windows: {raw_label!r}")
+    if any(ch in _WIN_FORBIDDEN_CHARS or ord(ch) < 32 for ch in seg):
+        raise ValueError(f"Forbidden Windows character in path: {raw_label!r}")
+    stem = seg.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WIN_RESERVED_DEVICE_NAMES:
+        raise ValueError(f"Reserved Windows device name in path: {raw_label!r}")
+
+
 def validate_rel_posix(rel_posix: str) -> Path:
     raw = str(rel_posix if rel_posix is not None else "")
     if not raw or "\x00" in raw:
         raise ValueError(f"Unsafe relative path: {rel_posix!r}")
-    if os.name == "nt":
-        if "\\" in raw or raw.endswith((" ", ".")):
-            raise ValueError(f"Cross-platform incompatible path on Windows: {rel_posix!r}")
+    if os.name == "nt" and "\\" in raw:
+        raise ValueError(f"Cross-platform incompatible path on Windows: {rel_posix!r}")
     if raw.startswith("/"):
         raise ValueError(f"Unsafe relative path: {rel_posix!r}")
     raw_parts = raw.split("/")
     if any(part in ("", ".", "..") for part in raw_parts):
         raise ValueError(f"Path traversal or empty segment rejected: {rel_posix!r}")
+    if os.name == "nt":
+        for seg in raw_parts:
+            _validate_windows_segment(seg, rel_posix)
     p = Path(*raw_parts)
     if p.is_absolute():
         raise ValueError(f"Unsafe relative path: {rel_posix!r}")
@@ -102,11 +122,14 @@ def _validate_dir_rel_posix(rel_posix: str) -> Path:
     raw = str(rel_posix if rel_posix is not None else "")
     if not raw or "\x00" in raw or raw.startswith("/"):
         raise ValueError(f"Unsafe relative directory path: {rel_posix!r}")
-    if os.name == "nt" and ("\\" in raw or raw.endswith((" ", "."))):
+    if os.name == "nt" and "\\" in raw:
         raise ValueError(f"Cross-platform incompatible directory path on Windows: {rel_posix!r}")
     raw_parts = raw.split("/")
     if any(part in ("", ".", "..") for part in raw_parts):
         raise ValueError(f"Path traversal rejected: {rel_posix!r}")
+    if os.name == "nt":
+        for seg in raw_parts:
+            _validate_windows_segment(seg, rel_posix)
     p = Path(*raw_parts)
     if is_excluded_rel(p.parts, is_dir=True):
         raise ValueError(f"Excluded directory cannot be synced: {rel_posix!r}")
@@ -629,7 +652,19 @@ def _rollback_sync_paths(
         dst = root / to_rel
         hop = rollback_root / ".rename_hop" / fr_rel
         try:
+            def _prune_empty_dst_parents() -> None:
+                dst_parent = dst.parent
+                while dst_parent != root and dst_parent.is_dir():
+                    try:
+                        if any(dst_parent.iterdir()):
+                            break
+                        dst_parent.rmdir()
+                        dst_parent = dst_parent.parent
+                    except OSError:
+                        break
+
             if hop.exists() and not hop.is_symlink():
+                _prune_empty_dst_parents()
                 orig.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(hop), str(orig))
             elif dst.exists() and not dst.is_symlink():
@@ -643,15 +678,7 @@ def _rollback_sync_paths(
                     hop.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(dst), str(hop))
                     # Prune now-empty renamed-case parent dirs before recreating orig.parent so NTFS adopts original casing.
-                    dst_parent = dst.parent
-                    while dst_parent != root and dst_parent.is_dir():
-                        try:
-                            if any(dst_parent.iterdir()):
-                                break
-                            dst_parent.rmdir()
-                            dst_parent = dst_parent.parent
-                        except OSError:
-                            break
+                    _prune_empty_dst_parents()
                     orig.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(hop), str(orig))
         except Exception as rn_err:

@@ -745,9 +745,19 @@ def _delete_blob(sas_url: str, blob_name: str) -> None:
     if sess is None:
         raise RuntimeError("requests missing")
     url = _blob_url(sas_url, blob_name)
-    r = sess.delete(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
-    if r.status_code not in (200, 202, 404):
-        raise RuntimeError(f"Blob delete failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+    for attempt in range(3):
+        try:
+            r = sess.delete(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+            if r.status_code in (200, 202, 404):
+                return
+            if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                raise RuntimeError(f"Blob delete failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and f"Blob delete failed for {blob_name}" in str(exc):
+                raise
+            if attempt == 2:
+                raise RuntimeError(f"Blob delete failed for {blob_name}: {_short_network_error(exc)}") from exc
+        time.sleep(0.4 * (attempt + 1))
 
 
 def cleanup_cloud_storage(

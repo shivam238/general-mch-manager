@@ -73,13 +73,29 @@ def _strip_dot_slash(rel_posix: str) -> str:
     return norm
 
 
+_WIN_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_WIN_FORBIDDEN_CHARS = frozenset('<>:"\\|?*')
+
+
 def _validate_rel_posix(rel_posix: str) -> Path:
     norm = _strip_dot_slash(rel_posix)
-    if not norm or norm.startswith("/"):
+    if not norm or "\x00" in norm or norm.startswith("/"):
         raise ValueError(f"Unsafe relative path: {rel_posix}")
+    if os.name == "nt" and "\\" in norm:
+        raise ValueError(f"Cross-platform incompatible path on Windows: {rel_posix}")
     p = PurePosixPath(norm)
     if p.is_absolute() or ".." in p.parts:
         raise ValueError(f"Unsafe path traversal: {rel_posix}")
+    if os.name == "nt":
+        for seg in p.parts:
+            if seg.endswith((" ", ".")) or any(ch in _WIN_FORBIDDEN_CHARS or ord(ch) < 32 for ch in seg):
+                raise ValueError(f"Cross-platform incompatible path on Windows: {rel_posix}")
+            if seg.split(".", 1)[0].rstrip(" ").upper() in _WIN_RESERVED_DEVICE_NAMES:
+                raise ValueError(f"Reserved Windows device name in path: {rel_posix}")
     return Path(*p.parts)
 
 

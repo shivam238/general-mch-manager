@@ -541,6 +541,125 @@ class RemainingCoverageTests(unittest.TestCase):
                 self.assertTrue(pg._matches_other_profile(cmd2_short, others))
                 self.assertTrue(pg._matches_other_profile(cmd2_long, others))
 
+    def test_windows_path_validation_blocks_ads_reserved_and_bad_segments(self):
+        from utils import backup_manager as bm, sync_manifest as sm
+
+        bad_segments = ["dir ", "dir.", "foo:bar.toml", "bad?.toml", "a*b", "a<b", "a>b", "a|b", 'a"b', "CON", "CON.txt", "nul", "COM1.dat", "LPT9"]
+        for seg in bad_segments:
+            with self.assertRaises(ValueError, msg=f"Should reject segment {seg!r}"):
+                sm._validate_windows_segment(seg, seg)
+        # Normal segments pass cleanly
+        for ok_seg in ("world", "level.dat", "my-mod_1.2.jar", "console.toml", "config"):
+            sm._validate_windows_segment(ok_seg, ok_seg)
+
+        if os.name == "nt":
+            bad_paths = [
+                "world /level.dat",
+                "world./level.dat",
+                "config/foo:bar.toml",
+                "world/CON.txt",
+                "config/NUL",
+                "config/bad?.toml",
+            ]
+            for bp in bad_paths:
+                with self.assertRaises(ValueError, msg=f"sync_manifest should reject {bp!r}"):
+                    sm.validate_rel_posix(bp)
+                with self.assertRaises(ValueError, msg=f"backup_manager should reject {bp!r}"):
+                    bm._validate_rel_posix(bp)
+            with self.assertRaises(ValueError):
+                sm._validate_dir_rel_posix("world /sub")
+            with self.assertRaises(ValueError):
+                sm._validate_dir_rel_posix("config/COM1")
+            self.assertEqual(sm.validate_rel_posix("world/level.dat"), Path("world/level.dat"))
+            self.assertEqual(bm._validate_rel_posix("config/mod.toml"), Path("config/mod.toml"))
+
+    @unittest.skipUnless(os.name == "nt", "NTFS case-only hop recovery test")
+    def test_rollback_hop_exists_prunes_empty_renamed_case_parent(self):
+        from utils import sync_manifest as sm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "srv"
+            rb = Path(tmp) / "rb"
+            (root / "config" / "moda").mkdir(parents=True)
+            hop = rb / ".rename_hop" / "Config" / "ModA" / "cfg.toml"
+            hop.parent.mkdir(parents=True)
+            hop.write_text("cfg = 1\n", encoding="utf-8")
+
+            errs = sm._rollback_sync_paths(
+                root,
+                rb,
+                [],
+                [],
+                rename_pairs=[(Path("Config/ModA/cfg.toml"), Path("config/moda/cfg.toml"))],
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual([p.name for p in root.iterdir()], ["Config"])
+            self.assertEqual([p.name for p in (root / "Config").iterdir()], ["ModA"])
+            self.assertTrue((root / "Config" / "ModA" / "cfg.toml").is_file())
+
+    def test_s3_multipart_init_complete_retries_bad_size_and_azure_delete_retry(self):
+        from utils import cloud_sync, s3_client
+
+        cfg = {
+            "cloud_s3_endpoint": "https://s3.us-west-004.backblazeb2.com",
+            "cloud_s3_bucket": "pmw-test",
+            "cloud_s3_access_key": "AK",
+            "cloud_s3_secret_key": "SK",
+        }
+
+        class _FakeResp:
+            def __init__(self, status_code, content=b"", text="", headers=None):
+                self.status_code = status_code
+                self.content = content
+                self.text = text
+                self.headers = headers or {}
+
+        # 1. list_objects survives malformed <Size>
+        bad_size_xml = (
+            b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+            b"<Contents><Key>objects/abc</Key><Size>not-a-num</Size></Contents>"
+            b"</ListBucketResult>"
+        )
+        sess_list = mock.Mock()
+        sess_list.get.return_value = _FakeResp(200, content=bad_size_xml)
+        listed = s3_client.list_objects(sess_list, cfg, prefix="objects/")
+        self.assertEqual(listed["objects/abc"]["size"], -1)
+
+        # 2. Multipart init & complete retry transient 503 cleanly
+        init_calls = []
+        comp_calls = []
+
+        def fake_post(url, **_kwargs):
+            if "uploads=" in url:
+                init_calls.append(url)
+                if len(init_calls) == 1:
+                    return _FakeResp(503, text="busy")
+                return _FakeResp(200, content=b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>")
+            comp_calls.append(url)
+            if len(comp_calls) == 1:
+                return _FakeResp(503, text="busy")
+            return _FakeResp(200, content=b"<CompleteMultipartUploadResult/>")
+
+        sess_up = mock.Mock()
+        sess_up.post.side_effect = fake_post
+        sess_up.put.return_value = _FakeResp(200, headers={"ETag": '"etag1"'})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big_file = Path(tmp) / "big.bin"
+            big_file.write_bytes(b"X" * (s3_client.BLOCK_THRESHOLD_BYTES + 1024))
+            with mock.patch("utils.s3_client.time.sleep", return_value=None):
+                s3_client.upload_file(sess_up, cfg, "objects/big", big_file, big_file.stat().st_size)
+        self.assertEqual(len(init_calls), 2)
+        self.assertEqual(len(comp_calls), 2)
+
+        # 3. Azure _delete_blob retries transient 503 cleanly
+        sess_az = mock.Mock()
+        sess_az.delete.side_effect = [_FakeResp(503, text="busy"), _FakeResp(202)]
+        with mock.patch.object(cloud_sync, "_http_session", return_value=sess_az), \
+             mock.patch("utils.cloud_sync.time.sleep", return_value=None):
+            cloud_sync._delete_blob("https://acct.blob.core.windows.net/c?sv=1", "objects/deadbeef")
+        self.assertEqual(sess_az.delete.call_count, 2)
+
     def test_playit_ui_status_and_systemd_tty_fallback(self):
         import mc_cli
         from utils import tui

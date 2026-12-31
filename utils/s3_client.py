@@ -196,7 +196,10 @@ def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> di
                     if en == "Key":
                         k_val = txt
                     elif en == "Size" and txt:
-                        sz_val = int(txt)
+                        try:
+                            sz_val = int(txt)
+                        except ValueError:
+                            sz_val = -1
                     elif en == "LastModified":
                         lm_str = txt
                 if k_val:
@@ -249,16 +252,27 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
         return
 
     s3 = normalize_s3_config(cfg)
-    init_url, init_hdrs = _sign_s3_headers(
-        s3,
-        "POST",
-        key,
-        query_params={"uploads": ""},
-        extra_headers={"Content-Type": "application/octet-stream"},
-    )
-    r_init = sess.post(init_url, headers=init_hdrs, timeout=30.0)
-    if r_init.status_code not in (200, 201):
-        raise RuntimeError(f"S3 multipart init failed for {key} (HTTP {r_init.status_code}): {r_init.text[:200]}")
+    r_init = None
+    for attempt in range(3):
+        init_url, init_hdrs = _sign_s3_headers(
+            s3,
+            "POST",
+            key,
+            query_params={"uploads": ""},
+            extra_headers={"Content-Type": "application/octet-stream"},
+        )
+        try:
+            r_init = sess.post(init_url, headers=init_hdrs, timeout=30.0)
+            if r_init.status_code in (200, 201):
+                break
+            if r_init.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
+                raise RuntimeError(f"S3 multipart init failed for {key} (HTTP {r_init.status_code}): {r_init.text[:200]}")
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and f"S3 multipart init failed for {key}" in str(exc):
+                raise
+            if attempt == 2:
+                raise RuntimeError(f"S3 multipart init failed for {key}: {exc}") from exc
+        time.sleep(0.4 * (attempt + 1))
     try:
         init_root = ET.fromstring(r_init.content)
     except ET.ParseError as exc:
@@ -312,17 +326,28 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
         parts_xml.append("</CompleteMultipartUpload>")
         comp_body = "".join(parts_xml).encode("utf-8")
         comp_sha = hashlib.sha256(comp_body).hexdigest()
-        c_url, c_hdrs = _sign_s3_headers(
-            s3,
-            "POST",
-            key,
-            query_params={"uploadId": upload_id},
-            payload_sha256=comp_sha,
-            extra_headers={"Content-Type": "application/xml"},
-        )
-        r_comp = sess.post(c_url, data=comp_body, headers=c_hdrs, timeout=60.0)
-        if r_comp.status_code not in (200, 201):
-            raise RuntimeError(f"S3 multipart complete failed for {key} (HTTP {r_comp.status_code}): {r_comp.text[:200]}")
+        r_comp = None
+        for attempt in range(3):
+            c_url, c_hdrs = _sign_s3_headers(
+                s3,
+                "POST",
+                key,
+                query_params={"uploadId": upload_id},
+                payload_sha256=comp_sha,
+                extra_headers={"Content-Type": "application/xml"},
+            )
+            try:
+                r_comp = sess.post(c_url, data=comp_body, headers=c_hdrs, timeout=60.0)
+                if r_comp.status_code in (200, 201):
+                    break
+                if r_comp.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
+                    raise RuntimeError(f"S3 multipart complete failed for {key} (HTTP {r_comp.status_code}): {r_comp.text[:200]}")
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and f"S3 multipart complete failed for {key}" in str(exc):
+                    raise
+                if attempt == 2:
+                    raise RuntimeError(f"S3 multipart complete failed for {key}: {exc}") from exc
+            time.sleep(0.4 * (attempt + 1))
         try:
             comp_root = ET.fromstring(r_comp.content)
         except ET.ParseError as exc:
