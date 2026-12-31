@@ -16,6 +16,7 @@ SKIP_TAILSCALE=0
 SKIP_PLAYIT=0
 SKIP_FIREWALL=0
 SKIP_WIZARD=0
+SKIP_JAVA="${MC_SKIP_JAVA_INSTALL:-0}"
 
 while (( $# > 0 )); do
     case "$1" in
@@ -29,6 +30,7 @@ while (( $# > 0 )); do
         --skip-playit) SKIP_PLAYIT=1; shift ;;
         --skip-firewall) SKIP_FIREWALL=1; shift ;;
         --skip-wizard) SKIP_WIZARD=1; shift ;;
+        --skip-java) SKIP_JAVA=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -111,7 +113,7 @@ if [[ -z "$JAVA_BIN" ]] && command -v java >/dev/null 2>&1; then
     if [[ -n "$maj" ]] && (( maj >= 25 )); then JAVA_BIN="$(command -v java)"; fi
 fi
 
-if [[ -z "$JAVA_BIN" ]]; then
+if [[ -z "$JAVA_BIN" && "$SKIP_JAVA" == "0" ]]; then
     echo "[WARN ] Java 25+ not found. Trying automatic install..."
     arch="$(uname -m)"
     api_arch="x64"

@@ -431,6 +431,9 @@ def cmd_peer_add(cfg: dict[str, Any], args) -> int:
         ep = str(raw_ip).strip()
         if ep:
             eps.append(ep if ":" in ep else f"{ep}:{port}")
+    if not eps:
+        print("[FAIL] Provide at least one peer IP/endpoint with '--ip <ip_or_host>[:port]'.", file=sys.stderr)
+        return 1
     c.merge_remote_peers(cfg, {pid: {"name": name, "endpoints": eps, "port": port}}, persist=True)
     if c.cloud_configured(cfg):
         c.register_cloud_peer(cfg, node_id=pid, node_name=name, endpoints=eps, port=port)

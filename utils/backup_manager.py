@@ -343,7 +343,40 @@ def _collect_server_entries(
 
     entries.sort(key=lambda item: item[1])
     return entries
-    return entries
+
+
+def _collect_empty_server_dirs(server_path: Path) -> list[str]:
+    """Collect relative POSIX paths of empty non-excluded directories under server_path."""
+    empty_dirs: list[str] = []
+    seen_dirs: set[str] = {os.path.normcase(os.path.realpath(server_path))}
+    stack: list[tuple[Path, tuple[str, ...]]] = [(server_path, ())]
+    while stack:
+        cur_p, rel_parts = stack.pop()
+        subdirs: list[tuple[str, Path, tuple[str, ...]]] = []
+        has_entry = False
+        try:
+            with os.scandir(cur_p) as it:
+                for de in it:
+                    name = de.name
+                    child_parts = rel_parts + (name,)
+                    if _tar_exclude_filter(child_parts):
+                        continue
+                    has_entry = True
+                    if de.is_symlink():
+                        continue
+                    if de.is_dir(follow_symlinks=False):
+                        real_d = os.path.normcase(os.path.realpath(de.path))
+                        if real_d not in seen_dirs:
+                            seen_dirs.add(real_d)
+                            subdirs.append((name, Path(de.path), child_parts))
+        except OSError:
+            continue
+        if rel_parts and not has_entry:
+            empty_dirs.append("/".join(rel_parts))
+        subdirs.sort(key=lambda x: x[0])
+        for _, child_p, child_parts in reversed(subdirs):
+            stack.append((child_p, child_parts))
+    return sorted(empty_dirs)
 
 
 def _hash_server_entries(
@@ -417,7 +450,8 @@ def create_verified_tar_backup(
     manifest_stage = stage_dir / BACKUP_MANIFEST_NAME
 
     entries = _collect_server_entries(server_path)
-    if not entries:
+    empty_dirs = _collect_empty_server_dirs(server_path)
+    if not entries and not empty_dirs:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise RuntimeError(f"No server files found to back up in {server_path}")
 
@@ -437,6 +471,7 @@ def create_verified_tar_backup(
             "server_dir": str(server_path),
             "server_name": server_path.name,
             "files": file_meta,
+            "empty_dirs": empty_dirs,
         }
         manifest_stage.write_text(json.dumps(manifest_obj, separators=(",", ":")), encoding="utf-8")
 
@@ -448,6 +483,10 @@ def create_verified_tar_backup(
                 tf.add(fp, arcname=f"./{rel_posix}", recursive=False)
                 if progress_cb is not None and (idx % 25 == 0 or idx == total):
                     progress_cb(25 + int((idx / total) * 55), f"Archiving {idx}/{total} files...")
+            for ed_rel in empty_dirs:
+                ed_p = server_path / ed_rel
+                if ed_p.is_dir() and not ed_p.is_symlink():
+                    tf.add(ed_p, arcname=f"./{ed_rel}", recursive=False)
 
         return _finalize_tar_archive(
             stage_dir,
@@ -1620,6 +1659,14 @@ def restore_tar_backup(
         if progress_cb is not None:
             progress_cb(20, "Extracting verified backup into staging...")
         _extract_tar_to_stage(archive, stage_dir)
+        meta = _read_tar_manifest(archive, BACKUP_MANIFEST_NAME) or {}
+        for ed_raw in meta.get("empty_dirs") or []:
+            try:
+                ed_p = _validate_rel_posix(str(ed_raw))
+            except ValueError:
+                continue
+            if not _tar_exclude_filter(ed_p.parts):
+                (stage_dir / ed_p).mkdir(parents=True, exist_ok=True)
 
         if progress_cb is not None:
             progress_cb(70, "Swapping staged server state...")

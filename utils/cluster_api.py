@@ -639,6 +639,9 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         except Exception:
             _send_json(handler, {"ok": False, "msg": "Invalid JSON body"}, code=400)
             return True
+        if not isinstance(body, dict):
+            _send_json(handler, {"ok": False, "msg": "JSON body must be an object"}, code=400)
+            return True
 
         if path == "/v1/cluster/handover/prepare":
             code, resp = handle_handover_prepare(cfg, body, mc_controller=mc_server)
@@ -769,6 +772,9 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
         except Exception:
             _send_json(handler, {"ok": False, "msg": "Invalid JSON body"}, code=400)
+            return True
+        if not isinstance(body, dict):
+            _send_json(handler, {"ok": False, "msg": "JSON body must be an object"}, code=400)
             return True
 
         try:
@@ -911,7 +917,11 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         if path == "/v1/local/operation":
             op_state = str(body.get("state") or "idle").strip().lower()
             op_detail = str(body.get("detail") or "").strip()
-            op_ttl = float(body.get("ttl_s") or 25.0)
+            try:
+                op_ttl = float(body.get("ttl_s") if body.get("ttl_s") is not None else 25.0)
+            except (TypeError, ValueError):
+                _send_json(handler, {"ok": False, "msg": "Invalid ttl_s"}, code=400)
+                return True
             op_pid = body.get("owner_pid")
             res_op = set_active_operation(
                 get_cluster_state_dir(),

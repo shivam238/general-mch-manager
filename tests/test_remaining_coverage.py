@@ -1850,6 +1850,8 @@ class RemainingCoverageTests(unittest.TestCase):
                 fresh_env["XDG_STATE_HOME"] = str(fresh_state)
                 fresh_env["XDG_CONFIG_HOME"] = str(fresh_home / ".config")
                 fresh_env["MCH_LOCAL_BIN"] = str(fresh_bin)
+                fresh_env["MC_SKIP_JAVA_INSTALL"] = "1"
+                fresh_env["MC_SKIP_PLAYIT_INSTALL"] = "1"
                 fresh_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
                 fresh_env.pop("XDG_RUNTIME_DIR", None)
                 fresh_pkg = root / "fresh-src"

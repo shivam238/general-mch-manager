@@ -79,14 +79,37 @@ def is_excluded_rel(rel_parts: tuple[str, ...], is_dir: bool = False) -> bool:
 
 
 def validate_rel_posix(rel_posix: str) -> Path:
-    s = str(rel_posix or "").replace("\\", "/").strip()
-    if not s or s.startswith("/"):
+    raw = str(rel_posix if rel_posix is not None else "")
+    if not raw or "\x00" in raw:
         raise ValueError(f"Unsafe relative path: {rel_posix!r}")
-    p = Path(s)
-    if p.is_absolute() or ".." in p.parts:
-        raise ValueError(f"Path traversal rejected: {rel_posix!r}")
+    if os.name == "nt":
+        if "\\" in raw or raw.endswith((" ", ".")):
+            raise ValueError(f"Cross-platform incompatible path on Windows: {rel_posix!r}")
+    if raw.startswith("/"):
+        raise ValueError(f"Unsafe relative path: {rel_posix!r}")
+    raw_parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in raw_parts):
+        raise ValueError(f"Path traversal or empty segment rejected: {rel_posix!r}")
+    p = Path(*raw_parts)
+    if p.is_absolute():
+        raise ValueError(f"Unsafe relative path: {rel_posix!r}")
     if is_excluded_rel(p.parts, is_dir=False):
         raise ValueError(f"Excluded path cannot be synced: {rel_posix!r}")
+    return p
+
+
+def _validate_dir_rel_posix(rel_posix: str) -> Path:
+    raw = str(rel_posix if rel_posix is not None else "")
+    if not raw or "\x00" in raw or raw.startswith("/"):
+        raise ValueError(f"Unsafe relative directory path: {rel_posix!r}")
+    if os.name == "nt" and ("\\" in raw or raw.endswith((" ", "."))):
+        raise ValueError(f"Cross-platform incompatible directory path on Windows: {rel_posix!r}")
+    raw_parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in raw_parts):
+        raise ValueError(f"Path traversal rejected: {rel_posix!r}")
+    p = Path(*raw_parts)
+    if is_excluded_rel(p.parts, is_dir=True):
+        raise ValueError(f"Excluded directory cannot be synced: {rel_posix!r}")
     return p
 
 
@@ -275,6 +298,33 @@ def record_applied_manifest_cache(
     save_manifest_cache(cache_path, snapshot)
 
 
+def _manifest_digest_content(files_map: dict[str, Any], empty_dirs: list[str]) -> str:
+    """Deterministic manifest digest based strictly on file paths, sizes, hashes, and empty dirs (ignores mtime_ns)."""
+    stripped = {
+        rp: {
+            "size": int(m["size"]),
+            "sha256": str(m["sha256"]).lower(),
+        }
+        for rp, m in files_map.items()
+        if isinstance(m, dict)
+    }
+    canonical = json.dumps(
+        {"digest_version": 2, "files": stripped, "empty_dirs": sorted(empty_dirs)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _manifest_digest_legacy(files_map: dict[str, Any], empty_dirs: list[str]) -> str:
+    canonical = json.dumps(
+        {"files": files_map, "empty_dirs": sorted(empty_dirs)},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def build_manifest(
     server_dir: str | Path,
     *,
@@ -342,16 +392,11 @@ def build_manifest(
 
     # Preserve deterministic sorted key order matching entries
     files_map = {rel: files_map[rel] for _, rel, _, _ in entries}
-
-    canonical = json.dumps(
-        {"files": files_map, "empty_dirs": empty_dirs},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    manifest_sha = hashlib.sha256(canonical).hexdigest()
+    manifest_sha = _manifest_digest_content(files_map, empty_dirs)
 
     return {
         "version": MANIFEST_VERSION,
+        "digest_version": 2,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "total_files": len(files_map),
         "total_bytes": total_bytes,
@@ -369,13 +414,12 @@ def verify_manifest_digest(manifest: dict[str, Any]) -> bool:
     expected = str(manifest.get("manifest_sha256") or "")
     if not isinstance(files_map, dict) or not expected:
         return False
-    canonical = json.dumps(
-        {"files": files_map, "empty_dirs": sorted(empty_dirs)},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    actual = hashlib.sha256(canonical).hexdigest()
-    return actual == expected
+    if int(manifest.get("digest_version") or 1) >= 2:
+        return _manifest_digest_content(files_map, list(empty_dirs)) == expected
+    return (
+        _manifest_digest_legacy(files_map, list(empty_dirs)) == expected
+        or _manifest_digest_content(files_map, list(empty_dirs)) == expected
+    )
 
 
 def compute_sync_plan(
@@ -812,20 +856,49 @@ def apply_staged_sync(
             shutil.move(str(hop_r), str(dst_r))
 
         # 4. Create empty persistent directories from manifest
-        for ed in plan.get("empty_dirs") or []:
-            ed_p = Path(str(ed).replace("\\", "/"))
-            if not ed_p.is_absolute() and ".." not in ed_p.parts and not is_excluded_rel(ed_p.parts, is_dir=True):
-                (root / ed_p).mkdir(parents=True, exist_ok=True)
+        remote_empty_dirs = list(plan.get("empty_dirs") or [])
+        keep_dir_set: set[str] = set()
+        for rf_posix in remote_files:
+            rf_parts = rf_posix.split("/")
+            for depth in range(1, len(rf_parts)):
+                keep_dir_set.add("/".join(rf_parts[:depth]))
+        for ed in remote_empty_dirs:
+            try:
+                ed_p = _validate_dir_rel_posix(str(ed))
+            except ValueError:
+                continue
+            (root / ed_p).mkdir(parents=True, exist_ok=True)
+            ed_parts = ed_p.parts
+            for depth in range(1, len(ed_parts) + 1):
+                keep_dir_set.add("/".join(ed_parts[:depth]))
 
-        # 5. Clean up empty dirs left behind after deletions (never touch excluded dirs)
+        # 5. Clean up empty dirs left behind after deletions OR pre-existing stale empty dirs not on source
         for rel_p in delete_rels:
             parent = (root / rel_p).parent
             while parent != root and parent.is_dir():
                 try:
-                    if any(parent.iterdir()):
+                    rel_parent = parent.relative_to(root).as_posix()
+                    if rel_parent in keep_dir_set or any(parent.iterdir()):
                         break
                     parent.rmdir()
                     parent = parent.parent
+                except OSError:
+                    break
+        _, cur_empty_dirs = _scan_persistent_stats(root)
+        for cur_ed in sorted(cur_empty_dirs, key=lambda s: len(s.split("/")), reverse=True):
+            if cur_ed in keep_dir_set:
+                continue
+            try:
+                cur_p = root / _validate_dir_rel_posix(cur_ed)
+            except ValueError:
+                continue
+            while cur_p != root and cur_p.is_dir() and not cur_p.is_symlink():
+                try:
+                    rel_cur = cur_p.relative_to(root).as_posix()
+                    if rel_cur in keep_dir_set or any(cur_p.iterdir()):
+                        break
+                    cur_p.rmdir()
+                    cur_p = cur_p.parent
                 except OSError:
                     break
 

@@ -754,7 +754,8 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 self.assertIn("skyblock", out_list)
 
                 # One-shot `--server skyblock status` must show skyblock WITHOUT changing active profile!
-                with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_st:
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_st, \
+                     mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(True, "ok", {"epoch": 1, "owner_id": "shivam-pc", "mc_state": "stopped", "sync_state": "synced"})):
                     self.assertEqual(mc_cli.main(["--server", "skyblock", "status"]), 0)
                     self.assertIn("25566", buf_st.getvalue())
                 self.assertEqual(load_cluster_config()["cluster_id"], "alpha-smp")

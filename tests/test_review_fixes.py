@@ -4198,9 +4198,22 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 child_pid = int(pid_file.read_text(encoding="utf-8").strip())
                 sc._terminate_process_tree(proc, force=True)
                 proc.wait(timeout=5)
-                time.sleep(0.1)
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(child_pid, 0)
+                gone = False
+                for _ in range(20):
+                    try:
+                        os.kill(child_pid, 0)
+                    except ProcessLookupError:
+                        gone = True
+                        break
+                    stat_p = Path(f"/proc/{child_pid}/stat")
+                    if stat_p.is_file():
+                        st_txt = stat_p.read_text(encoding="utf-8", errors="replace")
+                        rparen = st_txt.rfind(")")
+                        if rparen != -1 and len(st_txt) > rparen + 2 and st_txt[rparen + 2] == "Z":
+                            gone = True
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(gone, f"Child PID {child_pid} still alive after process-tree kill")
 
     def test_interrupted_handover_transferring_recovery_guidance_and_abort(self):
         from utils import cluster_state
@@ -4516,6 +4529,133 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
             for ln in lines:
                 plain = tui._ANSI_RE.sub("", ln)
                 self.assertLessEqual(len(plain), 38)
+
+    def test_sync_trailing_space_mtime_digest_empty_dirs_api_400_and_peer_add(self):
+        import urllib.request
+        from utils import cluster_api, cluster_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            dst = root / "dst"
+            bkps = root / "bkps"
+            (src / "mods").mkdir(parents=True)
+            (src / "plugins").mkdir(parents=True)  # empty dir on source
+            (src / "mods" / "a ").write_bytes(b"TRAILING_SPACE_MOD")
+            (src / "world").mkdir(parents=True)
+            (src / "world" / "level.dat").write_bytes(b"WORLD_V1")
+
+            # 1. Trailing-space filename works across build_manifest -> compute_sync_plan -> apply_staged_sync
+            m1 = sync_manifest.build_manifest(src)
+            self.assertIn("mods/a ", m1["files"])
+            self.assertIn("plugins", m1["empty_dirs"])
+
+            # 2. Touching a file (mtime_ns change, identical content) preserves manifest_sha256
+            lvl = src / "world" / "level.dat"
+            cur_st = lvl.stat()
+            os.utime(lvl, ns=(cur_st.st_atime_ns, cur_st.st_mtime_ns + 5_000_000_000))
+            m2 = sync_manifest.build_manifest(src)
+            self.assertEqual(m1["manifest_sha256"], m2["manifest_sha256"])
+
+            # Legacy v1 digest (with mtime_ns) still verifies cleanly
+            legacy_files = {"world/level.dat": {"size": 8, "sha256": m1["files"]["world/level.dat"]["sha256"], "mtime_ns": 123}}
+            legacy_canon = json.dumps({"files": legacy_files, "empty_dirs": []}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            self.assertTrue(sync_manifest.verify_manifest_digest({
+                "version": 1,
+                "files": legacy_files,
+                "empty_dirs": [],
+                "manifest_sha256": hashlib.sha256(legacy_canon).hexdigest(),
+            }))
+
+            # 3. Pre-existing extra empty dir (config/old) is pruned during sync while source empty dir (plugins) is created
+            (dst / "config" / "old").mkdir(parents=True)
+            (dst / "logs").mkdir(parents=True)  # excluded dir must remain untouched
+            plan = sync_manifest.compute_sync_plan(m1, dst)
+            stage_dir = sync_manifest.staging_dir_for(dst, "xfer-edge-1")
+            for item in plan["to_download"]:
+                rp = sync_manifest.validate_rel_posix(item["path"])
+                dest_s = stage_dir / "files" / rp
+                dest_s.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / rp, dest_s)
+            ok_ap, msg_ap = sync_manifest.apply_staged_sync(dst, "xfer-edge-1", m1, plan)
+            self.assertTrue(ok_ap, msg_ap)
+            self.assertTrue((dst / "mods" / "a ").is_file())
+            self.assertTrue((dst / "plugins").is_dir())
+            self.assertFalse((dst / "config" / "old").exists())
+            self.assertTrue((dst / "logs").is_dir())
+
+            # 4. Full backup + restore preserves empty directories (plugins/)
+            arc = backup_manager.create_verified_tar_backup(src, bkps, cluster_id="smp-e")
+            shutil.rmtree(src / "plugins")
+            ok_r, msg_r = backup_manager.restore_tar_backup(arc, src, cluster_id="smp-e")
+            self.assertTrue(ok_r, msg_r)
+            self.assertTrue((src / "plugins").is_dir())
+
+            # 5. Agent HTTP /v1/cluster/* & /v1/local/* return 400 on list JSON body & bad expected_epoch + serve 'mods/a '
+            import http.server
+            import threading
+            import mc_agent
+
+            state_dir = root / "state"
+            state_dir.mkdir()
+            old_sd = os.environ.get("MC_CLUSTER_STATE_DIR")
+            srv_http = None
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(state_dir)
+                sec = "k" * 64
+                cfg_h = {
+                    "enabled": True,
+                    "cluster_id": "smp-e",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "cluster_secret": sec,
+                    "server_dir": str(src),
+                    "backups_dir": str(bkps),
+                    "agent_port": 0,
+                }
+                save_cluster_config(cfg_h)
+                save_ownership({"cluster_id": "smp-e", "owner_id": "host-a", "epoch": 1, "mc_state": "stopped"})
+                srv_http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mc_agent.AgentHandler)
+                th = threading.Thread(target=srv_http.serve_forever, daemon=True)
+                th.start()
+                ag_port = int(srv_http.server_address[1])
+
+                # Non-dict JSON body -> HTTP 400 (no connection drop)
+                b_list = b'["not-an-object"]'
+                h_list = cluster_state.sign_cluster_headers(sec, "POST", "/v1/cluster/handover/prepare", b_list, sender_id="host-b")
+                req1 = urllib.request.Request(f"http://127.0.0.1:{ag_port}/v1/cluster/handover/prepare", data=b_list, headers=h_list, method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx1:
+                    urllib.request.urlopen(req1, timeout=3)
+                self.assertEqual(ctx1.exception.code, 400)
+
+                # Bad expected_epoch -> HTTP 400
+                b_ep = b'{"requester_id":"host-b","expected_epoch":"abc"}'
+                h_ep = cluster_state.sign_cluster_headers(sec, "POST", "/v1/cluster/handover/prepare", b_ep, sender_id="host-b")
+                req2 = urllib.request.Request(f"http://127.0.0.1:{ag_port}/v1/cluster/handover/prepare", data=b_ep, headers=h_ep, method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req2, timeout=3)
+                self.assertEqual(ctx2.exception.code, 400)
+
+                # Trailing space file transfer returns 200 (not 404)
+                b_sf = json.dumps({"path": "mods/a "}).encode("utf-8")
+                h_sf = cluster_state.sign_cluster_headers(sec, "POST", "/v1/cluster/sync/file", b_sf, sender_id="host-b")
+                req3 = urllib.request.Request(f"http://127.0.0.1:{ag_port}/v1/cluster/sync/file", data=b_sf, headers=h_sf, method="POST")
+                with urllib.request.urlopen(req3, timeout=3) as r3:
+                    self.assertEqual(r3.status, 200)
+                    self.assertEqual(r3.read(), b"TRAILING_SPACE_MOD")
+
+                # 6. peer-add without --ip refuses instead of saving addressless peer
+                rc_pa = mc_cli.main(["peer-add", "--id", "friend-noip"])
+                self.assertEqual(rc_pa, 1)
+                self.assertNotIn("friend-noip", load_cluster_config().get("peers", {}))
+            finally:
+                if srv_http is not None:
+                    srv_http.shutdown()
+                    srv_http.server_close()
+                if old_sd is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_sd
 
 
 if __name__ == "__main__":

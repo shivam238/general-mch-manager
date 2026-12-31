@@ -164,7 +164,13 @@ def handle_handover_prepare(
     """Server-side handler on CURRENT OWNER: stop MC, create verified backup, build manifest."""
     requester_id = str(req_body.get("requester_id") or "").strip()
     requester_name = str(req_body.get("requester_name") or requester_id).strip()
-    expected_epoch = req_body.get("expected_epoch")
+    expected_epoch_raw = req_body.get("expected_epoch")
+    expected_epoch: int | None = None
+    if expected_epoch_raw is not None:
+        try:
+            expected_epoch = int(expected_epoch_raw)
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "msg": "Invalid expected_epoch"}
     requested_tid = str(req_body.get("transfer_id") or "").strip()
 
     if not requester_id or requester_id == cfg["node_id"]:
@@ -182,7 +188,7 @@ def handle_handover_prepare(
                 "ownership": own,
             }
 
-        if expected_epoch is not None and int(expected_epoch) != cur_epoch:
+        if expected_epoch is not None and expected_epoch != cur_epoch:
             return 409, {
                 "ok": False,
                 "msg": f"Epoch mismatch (expected {expected_epoch}, actual {cur_epoch}).",
@@ -329,7 +335,10 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
     new_owner_id = str(req_body.get("new_owner_id") or "").strip()
     new_owner_name = str(req_body.get("new_owner_name") or new_owner_id).strip()
     transfer_id = str(req_body.get("transfer_id") or "").strip()
-    expected_epoch = int(req_body.get("expected_epoch") or 0)
+    try:
+        expected_epoch = int(req_body.get("expected_epoch") or 0)
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "msg": "Invalid expected_epoch"}
     manifest_sha = str(req_body.get("manifest_sha256") or "").strip()
 
     with cluster_mutex(timeout_seconds=15.0):
