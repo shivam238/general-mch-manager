@@ -403,21 +403,33 @@ def is_console_allowed(cfg: dict[str, Any]) -> bool:
     return platform.system() != "Windows"
 
 
+_STATE_WRITE_LOCK = threading.RLock()
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=2)
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(raw)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if os.name != "nt":
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-        os.replace(tmp, path)
+        with _STATE_WRITE_LOCK:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if os.name == "nt" and attempt < 4:
+                        time.sleep(0.02)
+                        continue
+                    raise
     finally:
         tmp.unlink(missing_ok=True)
 

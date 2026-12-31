@@ -244,12 +244,7 @@ def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int
     """Collect sorted (full_path, rel_posix, size, mtime_ns) for non-excluded server files."""
     entries: list[tuple[Path, str, int, int]] = []
     world_names = set(get_world_dirs(server_path))
-    seen_inodes: set[tuple[int, int]] = set()
-    try:
-        st_root = os.stat(server_path)
-        seen_inodes.add((int(st_root.st_dev), int(st_root.st_ino)))
-    except OSError:
-        pass
+    seen_dirs: set[str] = {os.path.normcase(os.path.realpath(server_path))}
 
     stack: list[tuple[Path, tuple[str, ...]]] = [(server_path, ())]
     while stack:
@@ -268,24 +263,16 @@ def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int
                         if not rel_parts and name in world_names:
                             if not de.is_dir(follow_symlinks=True):
                                 raise RuntimeError(f"World directory '{name}' is a broken symlink: {de.path}")
-                            try:
-                                st_d = de.stat(follow_symlinks=True)
-                            except OSError as exc:
-                                raise RuntimeError(f"Cannot inspect symlinked world '{name}': {exc}") from exc
-                            ino_key = (int(st_d.st_dev), int(st_d.st_ino))
-                            if ino_key not in seen_inodes:
-                                seen_inodes.add(ino_key)
+                            real_d = os.path.normcase(os.path.realpath(de.path))
+                            if real_d not in seen_dirs:
+                                seen_dirs.add(real_d)
                                 subdirs.append((name, Path(de.path), child_parts))
                         continue
                     if de.is_dir(follow_symlinks=False):
-                        try:
-                            st_d = de.stat(follow_symlinks=False)
-                            ino_key = (int(st_d.st_dev), int(st_d.st_ino))
-                            if ino_key in seen_inodes:
-                                continue
-                            seen_inodes.add(ino_key)
-                        except OSError:
+                        real_d = os.path.normcase(os.path.realpath(de.path))
+                        if real_d in seen_dirs:
                             continue
+                        seen_dirs.add(real_d)
                         subdirs.append((name, Path(de.path), child_parts))
                     elif de.is_file(follow_symlinks=False):
                         try:

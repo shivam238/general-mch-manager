@@ -110,12 +110,7 @@ def _scan_persistent_stats(root: Path) -> tuple[list[tuple[str, str, int, int]],
     entries: list[tuple[str, str, int, int]] = []
     empty_dirs: list[str] = []
     world_names = _world_dir_names(root)
-    seen_inodes: set[tuple[int, int]] = set()
-    try:
-        st_root = os.stat(root)
-        seen_inodes.add((int(st_root.st_dev), int(st_root.st_ino)))
-    except OSError:
-        pass
+    seen_dirs: set[str] = {os.path.normcase(os.path.realpath(root))}
     stack: list[tuple[str, tuple[str, ...]]] = [(str(root), ())]
 
     while stack:
@@ -131,20 +126,18 @@ def _scan_persistent_stats(root: Path) -> tuple[list[tuple[str, str, int, int]],
                     if not rel_parts and name in world_names:
                         if not de.is_dir(follow_symlinks=True):
                             raise RuntimeError(f"World directory '{name}' is a broken symlink: {de.path}")
-                        st_d = de.stat(follow_symlinks=True)
-                        ino_key = (int(st_d.st_dev), int(st_d.st_ino))
-                        if ino_key not in seen_inodes:
-                            seen_inodes.add(ino_key)
+                        real_d = os.path.normcase(os.path.realpath(de.path))
+                        if real_d not in seen_dirs:
+                            seen_dirs.add(real_d)
                             subdirs.append((name, de.path, child_parts))
                     continue
                 try:
                     if de.is_dir(follow_symlinks=False):
                         if not is_excluded_rel(child_parts, is_dir=True):
-                            st_d = de.stat(follow_symlinks=False)
-                            ino_key = (int(st_d.st_dev), int(st_d.st_ino))
-                            if ino_key in seen_inodes:
+                            real_d = os.path.normcase(os.path.realpath(de.path))
+                            if real_d in seen_dirs:
                                 continue
-                            seen_inodes.add(ino_key)
+                            seen_dirs.add(real_d)
                             subdirs.append((name, de.path, child_parts))
                     elif de.is_file(follow_symlinks=False):
                         if not is_excluded_rel(child_parts, is_dir=False):
