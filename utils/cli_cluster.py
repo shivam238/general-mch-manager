@@ -27,6 +27,22 @@ def _format_op_elapsed(elapsed_s: Any) -> str:
     return f"{sec // 60}m {sec % 60}s" if sec >= 60 else f"{sec}s"
 
 
+def _check_any_peer_mc_running(cfg: dict[str, Any], *, skip_peer_poll: str = "") -> tuple[bool, str]:
+    """Check all configured peers in parallel to fail-closed if any peer is running Minecraft."""
+    c = _cli()
+    my_id = str(cfg.get("node_id") or "")
+    check_ids = [
+        pid for pid in (cfg.get("peers") or {}).keys()
+        if pid != my_id and pid != skip_peer_poll
+    ]
+    if not check_ids:
+        return True, ""
+    for pid, ok_p, _, pdata in c.query_peers_parallel(cfg, check_ids, timeout=2.5):
+        if ok_p and (pdata.get("runtime") or {}).get("running"):
+            return False, f"Fail-closed: peer '{pid}' reports Minecraft is running!"
+    return True, ""
+
+
 def _set_local_operation(cfg: dict[str, Any], state: str, detail: str = "", ttl_s: int = 1800) -> None:
     try:
         _cli()._local_post(cfg, "/v1/local/operation", {"state": state, "detail": detail, "ttl_s": ttl_s}, timeout=2.5)
@@ -258,13 +274,10 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     print(f"[FAIL] Cloud sync pull failed: {msg_pull}", file=sys.stderr)
                     return 1
 
-        for pid in (cfg.get("peers") or {}).keys():
-            if pid == my_id or pid == skip_peer_poll:
-                continue
-            ok_p, _, pdata = c.query_peer_status(cfg, pid, timeout=2.5)
-            if ok_p and (pdata.get("runtime") or {}).get("running"):
-                print(f"[FAIL] Fail-closed: peer '{pid}' reports Minecraft is running!", file=sys.stderr)
-                return 1
+        ok_run_peer, msg_run_peer = _check_any_peer_mc_running(cfg, skip_peer_poll=skip_peer_poll)
+        if not ok_run_peer:
+            print(f"[FAIL] {msg_run_peer}", file=sys.stderr)
+            return 1
 
         ok_acq, msg_acq, new_cstate = c.acquire_cloud_lock(cfg, expected_epoch=c_epoch)
         if not ok_acq:
@@ -371,13 +384,10 @@ def cmd_pre_resume(cfg: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                 file=sys.stderr,
             )
             return 1, {}
-        for pid in (cfg.get("peers") or {}).keys():
-            if pid == my_id:
-                continue
-            ok_p, _, pdata = c.query_peer_status(cfg, pid, timeout=2.5)
-            if ok_p and (pdata.get("runtime") or {}).get("running"):
-                print(f"[FAIL] Fail-closed: peer '{pid}' reports Minecraft is running!", file=sys.stderr)
-                return 1, {}
+        ok_run_peer, msg_run_peer = _check_any_peer_mc_running(cfg)
+        if not ok_run_peer:
+            print(f"[FAIL] {msg_run_peer}", file=sys.stderr)
+            return 1, {}
         if c_mc_state != "running" or c_owner != my_id:
             ok_acq, msg_acq, new_cstate = c.acquire_cloud_lock(cfg, expected_epoch=c_epoch)
             if not ok_acq:

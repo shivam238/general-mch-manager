@@ -3258,6 +3258,43 @@ class PauseAndResumeTests(unittest.TestCase):
                         "uninstall-mch-manager.bat" if os.name == "nt" else "uninstall-mch-manager.sh",
                     )
 
+    def test_apply_providers_and_peer_running_check_run_in_parallel(self):
+        from utils.providers_win import WindowsProviderManager
+
+        mgr = WindowsProviderManager()
+        barrier = threading.Barrier(3, timeout=2.0)
+
+        def fake_playit(_cfg):
+            barrier.wait()
+            mgr.playit_address = ""
+            return True, "Playit active"
+
+        def fake_relay(_cfg):
+            barrier.wait()
+            return True, "1.2.3.4:25565"
+
+        def fake_ts():
+            barrier.wait()
+            return {"connected": True, "ipv4": "100.64.0.10", "backend_state": "Running"}
+
+        with (
+            mock.patch.object(mgr, "start_playit", side_effect=fake_playit),
+            mock.patch.object(mgr, "start_relay", side_effect=fake_relay),
+            mock.patch("utils.providers_win.collect_tailscale_info", side_effect=fake_ts),
+            mock.patch("utils.providers_win.get_lan_ipv4", return_value="192.168.1.10"),
+            mock.patch("utils.providers_win.is_port_listening_udp", return_value=False),
+            mock.patch("utils.providers_win.sync_duckdns_for_active_host"),
+        ):
+            res = mgr.apply_providers({"mc_port": 25565, "voicechat_port": 24454}, ["playit", "tailscale", "azure"])
+
+        self.assertEqual(set(res["active_providers"]), {"playit", "tailscale", "azure"})
+
+        # Also verify _check_any_peer_mc_running fails closed when any parallel peer is running
+        with mock.patch("mc_cli.query_peers_parallel", return_value=[("peer-b", True, "OK", {"runtime": {"running": True}})]):
+            ok_chk, msg_chk = cli_cluster._check_any_peer_mc_running({"node_id": "host-a", "peers": {"peer-b": {}}})
+        self.assertFalse(ok_chk)
+        self.assertIn("peer-b", msg_chk)
+
 
 if __name__ == "__main__":
     unittest.main()

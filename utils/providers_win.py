@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import platform
@@ -730,22 +731,41 @@ class WindowsProviderManager:
             "local": f"localhost:{int(cfg.get('mc_port') or 25565)}",
             "lan": f"{get_lan_ipv4()}:{int(cfg.get('mc_port') or 25565)}",
         }
+        want_playit = "playit" in providers
+        want_tailscale = "tailscale" in providers
+        want_relay = ("azure" in providers or "relay" in providers)
 
-        if "playit" in providers:
-            ok, msg = self.start_playit(cfg)
-            results["playit"] = {"ok": ok, "msg": msg}
-            if ok:
+        def _do_playit() -> tuple[bool, str, str]:
+            if want_playit:
+                ok, msg = self.start_playit(cfg)
+                return ok, msg, self.playit_address
+            return self.stop_playit() + ("",)
+
+        def _do_relay() -> tuple[bool, str]:
+            if want_relay:
+                return self.start_relay(cfg)
+            return self.stop_relay()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            fut_playit = pool.submit(_do_playit)
+            fut_relay = pool.submit(_do_relay)
+            fut_ts = pool.submit(collect_tailscale_info) if want_tailscale else None
+
+            pl_ok, pl_msg, pl_addr = fut_playit.result()
+            rl_ok, rl_msg = fut_relay.result()
+            ts = fut_ts.result() if fut_ts is not None else None
+
+        if want_playit:
+            results["playit"] = {"ok": pl_ok, "msg": pl_msg}
+            if pl_ok:
                 active.append("playit")
-                if self.playit_address:
-                    ep_pl = resolve_playit_join_endpoints(self.playit_address)
-                    addresses["playit"] = ep_pl["playit"] or self.playit_address
+                if pl_addr:
+                    ep_pl = resolve_playit_join_endpoints(pl_addr)
+                    addresses["playit"] = ep_pl["playit"] or pl_addr
                     if ep_pl.get("playit_ip"):
                         addresses["playit_ip"] = ep_pl["playit_ip"]
-        else:
-            self.stop_playit()
 
-        if "tailscale" in providers:
-            ts = collect_tailscale_info()
+        if want_tailscale and ts is not None:
             ok = bool(ts.get("connected"))
             results["tailscale"] = {
                 "ok": ok,
@@ -760,14 +780,11 @@ class WindowsProviderManager:
                 if is_port_listening_udp(vc_port):
                     addresses["voicechat_tailscale"] = f"{ts['ipv4']}:{vc_port} (UDP)"
 
-        if "azure" in providers or "relay" in providers:
-            ok, msg = self.start_relay(cfg)
-            results["azure"] = {"ok": ok, "msg": msg}
-            if ok:
+        if want_relay:
+            results["azure"] = {"ok": rl_ok, "msg": rl_msg}
+            if rl_ok:
                 active.append("azure")
-                addresses["azure"] = msg
-        else:
-            self.stop_relay()
+                addresses["azure"] = rl_msg
 
         sync_duckdns_for_active_host(cfg, providers, results, addresses)
 
@@ -777,8 +794,11 @@ class WindowsProviderManager:
         return {"results": results, "active_providers": active, "addresses": addresses}
 
     def stop_all(self) -> dict[str, Any]:
-        p_ok, p_msg = self.stop_playit()
-        r_ok, r_msg = self.stop_relay()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_p = pool.submit(self.stop_playit)
+            fut_r = pool.submit(self.stop_relay)
+            p_ok, p_msg = fut_p.result()
+            r_ok, r_msg = fut_r.result()
         with self._lock:
             self.active_providers = []
         return {"playit": {"ok": p_ok, "msg": p_msg}, "azure": {"ok": r_ok, "msg": r_msg}}

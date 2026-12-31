@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import getpass
 import ipaddress
 import json
@@ -311,8 +312,8 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     print(f"This Host:   {my_name} ({my_id})")
     print(f"Known Peers: {', '.join(sorted((cfg.get('peers') or {}).keys())) or 'None'}")
     print(f"Owner:       {own['owner_name']} ({own['owner_id']}, epoch {own['epoch']})")
-    for pid in sorted((cfg.get('peers') or {}).keys()):
-        ok_p, msg_p, _ = c.query_peer_status(cfg, pid, timeout=4.0)
+    peer_ids = sorted((cfg.get('peers') or {}).keys())
+    for pid, ok_p, msg_p, _ in c.query_peers_parallel(cfg, peer_ids, timeout=4.0):
         print(f"Peer Check ({pid}): {'ONLINE (' + msg_p + ')' if ok_p else 'OFFLINE/UNREACHABLE (' + msg_p + ')'}")
     print("\nNext: run 'mcserver on crossplay' (or 'mcserver on local') whenever you want to host.")
     return 0
@@ -411,6 +412,37 @@ def _post_signed_to_peer(cfg: dict[str, Any], secret: str, peer_id: str, path: s
     return False, last_err
 
 
+def _post_to_peers_parallel(
+    cfg: dict[str, Any],
+    secret: str,
+    peer_ids: list[str],
+    path: str,
+    payload: dict[str, Any],
+) -> list[tuple[str, bool, str]]:
+    """Broadcast a signed POST to multiple peers concurrently, preserving input order."""
+    c = _cli()
+    if not peer_ids:
+        return []
+    if len(peer_ids) == 1:
+        pid = peer_ids[0]
+        ok_r, msg_r = c._post_signed_to_peer(cfg, secret, pid, path, payload)
+        return [(pid, bool(ok_r), str(msg_r))]
+    results_map: dict[str, tuple[bool, str]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(peer_ids))) as pool:
+        futs = {
+            pool.submit(c._post_signed_to_peer, cfg, secret, pid, path, payload): pid
+            for pid in peer_ids
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            pid_done = futs[fut]
+            try:
+                ok_r, msg_r = fut.result()
+                results_map[pid_done] = (bool(ok_r), str(msg_r))
+            except Exception as exc:
+                results_map[pid_done] = (False, str(exc))
+    return [(pid, *results_map[pid]) for pid in peer_ids]
+
+
 def _rotate_cluster_secret_and_sync(cfg: dict[str, Any], *, revoked_node_id: str = "") -> tuple[list[str], list[str]]:
     """Generate a new cluster_secret, push to online trusted peers, and persist locally."""
     c = _cli()
@@ -422,21 +454,16 @@ def _rotate_cluster_secret_and_sync(cfg: dict[str, Any], *, revoked_node_id: str
 
     rotated_ok: list[str] = []
     rotate_offline: list[str] = []
-    for other_id in sorted(peers.keys()):
+    peer_list = sorted(peers.keys())
+    if peer_list:
         payload: dict[str, Any] = {"new_secret": new_secret}
         if revoked_node_id:
             payload["revoked_node_id"] = revoked_node_id
-        ok_r, msg_r = c._post_signed_to_peer(
-            cfg,
-            old_secret,
-            other_id,
-            "/v1/cluster/rotate-secret",
-            payload,
-        )
-        if ok_r:
-            rotated_ok.append(other_id)
-        else:
-            rotate_offline.append(f"{other_id} ({msg_r})")
+        for other_id, ok_r, msg_r in _post_to_peers_parallel(cfg, old_secret, peer_list, "/v1/cluster/rotate-secret", payload):
+            if ok_r:
+                rotated_ok.append(other_id)
+            else:
+                rotate_offline.append(f"{other_id} ({msg_r})")
 
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()
@@ -560,11 +587,13 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
 
     secret = str(cfg.get("cluster_secret") or "")
     notified: list[str] = []
-    if secret:
-        for pid in sorted(peers.keys()):
-            ok_l, _ = c._post_signed_to_peer(cfg, secret, pid, "/v1/cluster/peer-leave", {"node_id": my_id})
-            if ok_l:
-                notified.append(pid)
+    peer_list = sorted(peers.keys())
+    if secret and peer_list:
+        notified = [
+            pid_done
+            for pid_done, ok_l, _ in _post_to_peers_parallel(cfg, secret, peer_list, "/v1/cluster/peer-leave", {"node_id": my_id})
+            if ok_l
+        ]
     if c.cloud_configured(cfg):
         c.remove_cloud_peer(cfg, my_id)
 
