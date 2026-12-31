@@ -2398,11 +2398,13 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
             root = Path(tmp)
             state_dir = root / "state"
             state_dir.mkdir(parents=True)
-            old_srv = root / "Games" / "minecraft" / "old_smp" / "server"
+            old_smp = root / "Games" / "minecraft" / "old_smp"
+            old_srv = old_smp / "server"
             old_srv.mkdir(parents=True)
             (old_srv / "world").mkdir()
             (old_srv / "world" / "level.dat").write_bytes(b"W")
-            bkp_dir = root / "Games" / "minecraft" / "old_smp" / "backups"
+            (old_srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+            bkp_dir = old_smp / "backups"
             bkp_dir.mkdir(parents=True)
 
             old_env = os.environ.get("MC_CLUSTER_STATE_DIR")
@@ -2416,7 +2418,7 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
                     "cluster_id": "my-smp",
                     "node_id": "host-a",
                     "node_name": "HostA",
-                    "smp_root": str(old_srv.parent),
+                    "smp_root": str(old_smp),
                     "server_dir": str(old_srv),
                     "backups_dir": str(bkp_dir),
                 }
@@ -2426,9 +2428,10 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
                 self.assertTrue(bool(saved.get("server_uid")))
                 self.assertTrue((old_srv / cluster_state.SERVER_MARKER_FILENAME).is_file())
 
-                # Move/rename server folder to a sibling folder under search roots
-                new_srv = root / "Games" / "minecraft" / "renamed_smp"
-                old_srv.rename(new_srv)
+                # Rename entire smp_root -> backups_dir must follow!
+                new_smp = root / "Games" / "minecraft" / "smp-renamed"
+                old_smp.rename(new_smp)
+                new_srv = new_smp / "server"
 
                 # Unrelated random folder with another world/jar must NOT match
                 decoy = root / "Games" / "minecraft" / "other_srv"
@@ -2446,11 +2449,45 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
                 self.assertIsNone(cluster_state.find_moved_server_dir(saved, search_roots=[root / "Games" / "minecraft"]))
                 (dup / cluster_state.SERVER_MARKER_FILENAME).unlink()
 
-                # Explicit set-path updates config cleanly
-                with mock.patch("mc_cli._agent_alive", return_value=False):
-                    self.assertEqual(mc_cli.main(["set-path", str(new_srv)]), 0)
+                # set-path safety guards: reject personal/Documents, missing server.properties, running MC, different cluster, no --yes
+                fake_home = root / "fake_home"
+                fake_docs = fake_home / "Documents"
+                fake_docs.mkdir(parents=True)
+                (fake_docs / "server.properties").write_text("decoy\n", encoding="utf-8")
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}), \
+                     mock.patch("pathlib.Path.home", return_value=fake_home):
+                    self.assertNotEqual(mc_cli.main(["set-path", str(fake_docs), "--yes"]), 0)
+
+                no_props = root / "Games" / "minecraft" / "random_docs"
+                no_props.mkdir()
+                (no_props / "thesis.txt").write_bytes(b"MY_THESIS")
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}):
+                    self.assertNotEqual(mc_cli.main(["set-path", str(no_props), "--yes"]), 0)
+
+                other_cluster_srv = root / "Games" / "minecraft" / "foreign_smp"
+                other_cluster_srv.mkdir()
+                (other_cluster_srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+                (other_cluster_srv / cluster_state.SERVER_MARKER_FILENAME).write_text(
+                    json.dumps({"server_uid": "u999", "cluster_id": "other-smp"}),
+                    encoding="utf-8",
+                )
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}):
+                    self.assertNotEqual(mc_cli.main(["set-path", str(other_cluster_srv), "--yes"]), 0)
+
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": True}):
+                    self.assertNotEqual(mc_cli.main(["set-path", str(new_srv), "--yes"]), 0)
+
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}):
+                    self.assertNotEqual(mc_cli.main(["set-path", str(new_srv)]), 0)
+
+                # Explicit set-path --yes updates server_dir, smp_root, AND colocated backups_dir cleanly
+                with mock.patch("mc_cli._agent_alive", return_value=False), \
+                     mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}):
+                    self.assertEqual(mc_cli.main(["set-path", str(new_srv), "--yes"]), 0)
                 cfg_after = load_cluster_config()
                 self.assertEqual(Path(cfg_after["server_dir"]), new_srv.resolve())
+                self.assertEqual(Path(cfg_after["smp_root"]), new_smp.resolve())
+                self.assertEqual(Path(cfg_after["backups_dir"]), (new_smp / "backups").resolve())
             finally:
                 if old_env is None:
                     os.environ.pop("MC_CLUSTER_STATE_DIR", None)
@@ -2460,6 +2497,31 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
                     os.environ.pop("MC_SERVER_PROFILE", None)
                 else:
                     os.environ["MC_SERVER_PROFILE"] = old_prof
+
+    def test_pre_sync_backup_runs_for_deletions_even_without_world_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            bkp = root / "bkp"
+            srv.mkdir()
+            bkp.mkdir()
+            (srv / "thesis.txt").write_bytes(b"IMPORTANT_DOC")
+
+            plan = {
+                "to_download": [],
+                "download_bytes": 0,
+                "unchanged": [],
+                "to_delete": ["thesis.txt"],
+                "empty_dirs": [],
+            }
+            arc = backup_manager.run_pre_sync_backup(
+                {"pre_sync_backup": "delta", "backup_retention": 10, "backups_dir": str(bkp), "cluster_id": "c1"},
+                srv,
+                plan,
+                transfer_id="tx-del-only",
+            )
+            self.assertIsNotNone(arc)
+            self.assertTrue(arc.is_file())
 
 
 if __name__ == "__main__":

@@ -1291,17 +1291,123 @@ def find_moved_server_dir(
     return matches[0] if len(matches) == 1 else None
 
 
-def apply_moved_server_dir(cfg: dict[str, Any], new_server_dir: Path) -> dict[str, Any]:
-    """Update cfg['server_dir'] (and smp_root if appropriate) after verifying a moved folder."""
-    old_srv = Path(str(cfg.get("server_dir") or "")).expanduser()
-    old_smp = Path(str(cfg.get("smp_root") or "")).expanduser()
-    new_srv = Path(new_server_dir).expanduser().resolve()
-    cfg["server_dir"] = str(new_srv)
+def validate_target_server_dir(
+    cfg: dict[str, Any],
+    raw_path: str | Path,
+) -> tuple[bool, str, Path | None]:
+    """Validate that a target path for `mcserver set-path` is a real, non-protected Minecraft server folder."""
+    s = str(raw_path or "").strip()
+    if not s:
+        return False, "Missing server folder path.", None
     try:
-        if old_srv.parent == old_smp or not old_smp.is_dir():
-            cfg["smp_root"] = str(new_srv.parent)
+        cand = Path(s).expanduser().resolve()
+    except OSError as exc:
+        return False, f"Invalid server folder path: {exc}", None
+    if not cand.is_dir():
+        return False, f"Server folder not found: {cand}", None
+
+    anchor = Path(cand.anchor) if cand.anchor else Path("/")
+    if cand == anchor or len(cand.parts) <= 2:
+        return False, f"Refusing unsafe root/top-level directory: {cand}", None
+
+    home = Path(os.path.realpath(Path.home()))
+    protected_user_names = {
+        "desktop", "documents", "downloads", "pictures", "videos",
+        "music", "public", "templates", "games",
+    }
+    protected_dirs = {
+        home,
+        home.parent,
+        get_base_state_dir().resolve(),
+        Path("/tmp"),
+        Path("/var"),
+        Path("/usr"),
+        Path("/etc"),
+        Path("/opt"),
+        Path("/home"),
+        Path("/root"),
+    }
+    for env_k in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA"):
+        ev = str(os.environ.get(env_k) or "").strip()
+        if ev:
+            try:
+                protected_dirs.add(Path(os.path.realpath(ev)))
+            except OSError:
+                pass
+    cand_real = Path(os.path.realpath(cand))
+    if cand_real in protected_dirs or (cand_real.parent == home and cand_real.name.lower() in protected_user_names):
+        return False, f"Refusing protected personal/system folder: {cand}", None
+
+    cand_key = os.path.normcase(str(cand_real))
+    cur_prof = str(cfg.get("profile_name") or "").strip()
+    try:
+        for prof in list_server_profiles():
+            if cur_prof and prof.get("profile") == cur_prof:
+                continue
+            od = str((prof.get("config") or {}).get("server_dir") or "").strip()
+            if od and os.path.normcase(os.path.realpath(Path(od).expanduser())) == cand_key:
+                return False, f"Folder belongs to another server profile ('{prof.get('profile')}').", None
     except Exception:
         pass
+
+    marker_p = cand / SERVER_MARKER_FILENAME
+    if marker_p.is_file():
+        try:
+            mdata = json.loads(marker_p.read_text(encoding="utf-8"))
+        except Exception:
+            mdata = {}
+        if isinstance(mdata, dict):
+            m_cid = str(mdata.get("cluster_id") or "").strip()
+            m_uid = str(mdata.get("server_uid") or "").strip()
+            my_cid = str(cfg.get("cluster_id") or "").strip()
+            my_uid = str(cfg.get("server_uid") or "").strip()
+            if m_cid and my_cid and m_cid != my_cid:
+                return False, f"Folder belongs to a different cluster ('{m_cid}').", None
+            if m_uid and my_uid and m_uid != my_uid:
+                return False, f"Folder belongs to a different server instance ('{m_uid}').", None
+
+    if not (cand / "server.properties").is_file():
+        return (
+            False,
+            f"Refused: '{cand}' does not contain server.properties (must point to an existing Minecraft server directory).",
+            None,
+        )
+
+    return True, "OK", cand
+
+
+def apply_moved_server_dir(cfg: dict[str, Any], new_server_dir: Path) -> dict[str, Any]:
+    """Update cfg['server_dir'], smp_root, and any colocated backups_dir after verifying a moved folder."""
+    old_srv_raw = Path(str(cfg.get("server_dir") or "")).expanduser()
+    old_smp_raw = Path(str(cfg.get("smp_root") or "")).expanduser()
+    old_bkp_raw = Path(str(cfg.get("backups_dir") or "")).expanduser()
+    new_srv = Path(new_server_dir).expanduser().resolve()
+    cfg["server_dir"] = str(new_srv)
+
+    try:
+        old_srv_abs = Path(os.path.abspath(os.fspath(old_srv_raw)))
+        old_smp_abs = Path(os.path.abspath(os.fspath(old_smp_raw)))
+        old_bkp_abs = Path(os.path.abspath(os.fspath(old_bkp_raw)))
+
+        new_smp = None
+        if old_srv_abs == old_smp_abs:
+            new_smp = new_srv
+        elif old_smp_abs in old_srv_abs.parents:
+            rel_srv = old_srv_abs.relative_to(old_smp_abs)
+            up_idx = len(rel_srv.parts) - 1
+            if up_idx < len(new_srv.parents):
+                new_smp = new_srv.parents[up_idx]
+        elif not old_smp_raw.is_dir():
+            new_smp = new_srv.parent
+
+        if new_smp is not None:
+            cfg["smp_root"] = str(new_smp)
+            if old_smp_abs in old_bkp_abs.parents and not old_bkp_raw.is_dir():
+                rel_bkp = old_bkp_abs.relative_to(old_smp_abs)
+                cfg["backups_dir"] = str(new_smp / rel_bkp)
+    except Exception:
+        pass
+
     saved = save_cluster_config(cfg)
     ensure_server_marker(saved)
     return saved

@@ -96,6 +96,7 @@ from utils.cluster_state import (
     evaluate_local_start_safety,
     find_moved_server_dir,
     find_profile,
+    validate_target_server_dir,
     generate_cluster_secret,
     get_active_profile_name,
     get_cluster_state_dir,
@@ -402,15 +403,44 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     rest = args[1:]
 
     if cmd == "set-path":
-        if not rest or not str(rest[0]).strip():
-            print("Usage: mcserver set-path <server_folder_path>", file=sys.stderr)
+        p = argparse.ArgumentParser()
+        p.add_argument("path", nargs="?")
+        p.add_argument("--yes", "-y", action="store_true")
+        ns = p.parse_args(rest)
+        if not ns.path or not str(ns.path).strip():
+            print("Usage: mcserver set-path <server_folder_path> [--yes]", file=sys.stderr)
             return 2
-        new_dir = Path(rest[0]).expanduser()
-        if not new_dir.is_dir():
-            print(f"[FAIL] Server folder not found: {new_dir}", file=sys.stderr)
+        rt_cur = inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        if rt_cur["running"]:
+            print("[FAIL] Minecraft is currently RUNNING. Stop it first ('mcserver off') before changing server path.", file=sys.stderr)
             return 1
-        cfg = apply_moved_server_dir(cfg, new_dir)
+        ok_v, msg_v, valid_dir = validate_target_server_dir(cfg, ns.path)
+        if not ok_v or valid_dir is None:
+            print(f"[FAIL] {msg_v}", file=sys.stderr)
+            return 1
+        if not ns.yes:
+            if not sys.stdin.isatty():
+                print("[FAIL] Refused non-interactive set-path without '--yes'.", file=sys.stderr)
+                return 1
+            print(f"Update server_dir for profile '{cfg.get('profile_name') or cfg.get('cluster_id')}' to:")
+            print(f"  {valid_dir}")
+            try:
+                ans = input("Proceed? [y/N]: ").strip().lower()
+            except EOFError:
+                ans = ""
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                return 130
+        old_bkp = cfg.get("backups_dir")
+        cfg = apply_moved_server_dir(cfg, valid_dir)
         print(f"[ OK ] Updated server_dir to: {cfg['server_dir']}")
+        if cfg.get("backups_dir") != old_bkp:
+            print(f"[ OK ] Updated backups_dir to: {cfg['backups_dir']}")
         if _agent_alive(cfg):
             try:
                 _local_post(cfg, "/v1/local/agent-shutdown", timeout=5.0)

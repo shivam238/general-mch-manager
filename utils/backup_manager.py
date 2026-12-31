@@ -67,9 +67,10 @@ def run_pre_sync_backup(
     """Run the configured pre-sync safety backup ('delta', 'full', or 'off') if changes affect existing local world."""
     server_path = Path(server_dir).expanduser().resolve()
     has_world = any((server_path / d).is_dir() for d in get_world_dirs(server_path))
-    has_changes = bool((plan.get("to_download") or []) or (plan.get("to_delete") or []))
+    has_deletes = bool(plan.get("to_delete") or [])
+    has_changes = bool((plan.get("to_download") or []) or has_deletes)
     mode = resolve_pre_sync_backup_mode(cfg, override=backup_mode)
-    if not has_world or not has_changes or mode == "off":
+    if (not has_world and not has_deletes) or not has_changes or mode == "off":
         return None
     keep = int(cfg.get("backup_retention", 10))
     if mode == "full":
