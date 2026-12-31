@@ -2316,6 +2316,151 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
             self.assertEqual((dst_srv / "mods" / "A.jar").read_bytes(), b"MODBYTES")
             self.assertEqual(os.listdir(dst_srv / "mods"), ["A.jar"])
 
+    def test_restore_supersedes_old_sync_journal_after_power_cut(self):
+        from utils import sync_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            bkp = root / "bkp"
+            (srv / "world").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"GOOD_WORLD_V1")
+            (srv / "fabric-server-launch.jar").write_bytes(b"JAR")
+
+            arc = backup_manager.create_verified_tar_backup(srv, bkp)
+
+            # Simulate an interrupted sync crash leaving an active .apply-journal.json inside .mc-sync-rollback/
+            rb_tx = srv / ".mc-sync-rollback" / "tx-crashed"
+            (rb_tx / "world").mkdir(parents=True)
+            (rb_tx / "world" / "level.dat").write_bytes(b"STALE_PRE_SYNC_WORLD")
+            (rb_tx / sync_manifest.SYNC_JOURNAL_FILENAME).write_text(
+                json.dumps({"transfer_id": "tx-crashed", "new_files": [], "to_delete": []}),
+                encoding="utf-8",
+            )
+
+            # Restore good backup (preserves salvaged files, must supersede the old journal)
+            ok, msg = backup_manager.restore_tar_backup(arc, srv, force=True)
+            self.assertTrue(ok, msg)
+            self.assertFalse((rb_tx / sync_manifest.SYNC_JOURNAL_FILENAME).exists())
+            self.assertTrue((rb_tx / f"{sync_manifest.SYNC_JOURNAL_FILENAME}.superseded").is_file())
+            self.assertEqual((rb_tx / "world" / "level.dat").read_bytes(), b"STALE_PRE_SYNC_WORLD")
+
+            # Subsequent startup recovery must NOT overwrite restored world with stale pre-sync world
+            ok_rec, msg_rec = sync_manifest.recover_incomplete_sync_rollbacks(srv)
+            self.assertTrue(ok_rec, msg_rec)
+            self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"GOOD_WORLD_V1")
+
+    def test_two_phase_directory_case_rename_removes_empty_old_dir(self):
+        from utils import sync_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_srv = root / "src"
+            dst_srv = root / "dst"
+            (src_srv / "world").mkdir(parents=True)
+            (dst_srv / "world").mkdir(parents=True)
+            (src_srv / "world" / "level.dat").write_bytes(b"W")
+            (dst_srv / "world" / "level.dat").write_bytes(b"W")
+            (src_srv / "config").mkdir()
+            (src_srv / "config" / "a.yml").write_bytes(b"A")
+            (src_srv / "config" / "b.yml").write_bytes(b"B")
+
+            manifest = sync_manifest.build_manifest(src_srv)
+            (dst_srv / "Config").mkdir()
+            (dst_srv / "Config" / "a.yml").write_bytes(b"A")
+            (dst_srv / "Config" / "b.yml").write_bytes(b"B")
+
+            plan = {
+                "to_download": [],
+                "download_bytes": 0,
+                "unchanged": ["world/level.dat", "config/a.yml", "config/b.yml"],
+                "to_delete": [],
+                "to_rename": [
+                    {"from": "Config/a.yml", "to": "config/a.yml"},
+                    {"from": "Config/b.yml", "to": "config/b.yml"},
+                ],
+                "empty_dirs": [],
+            }
+            tid = "tx-dir-case"
+            sync_manifest.staging_dir_for(dst_srv, tid).mkdir(parents=True, exist_ok=True)
+            ok, msg = sync_manifest.apply_staged_sync(dst_srv, tid, manifest, plan)
+            self.assertTrue(ok, msg)
+            self.assertIn("config", os.listdir(dst_srv))
+            if os.name != "nt":
+                self.assertNotIn("Config", os.listdir(dst_srv))
+            self.assertEqual((dst_srv / "config" / "a.yml").read_bytes(), b"A")
+            self.assertEqual((dst_srv / "config" / "b.yml").read_bytes(), b"B")
+
+    def test_safe_moved_server_dir_autodetect_and_set_path(self):
+        from utils import cluster_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+            old_srv = root / "Games" / "minecraft" / "old_smp" / "server"
+            old_srv.mkdir(parents=True)
+            (old_srv / "world").mkdir()
+            (old_srv / "world" / "level.dat").write_bytes(b"W")
+            bkp_dir = root / "Games" / "minecraft" / "old_smp" / "backups"
+            bkp_dir.mkdir(parents=True)
+
+            old_env = os.environ.get("MC_CLUSTER_STATE_DIR")
+            old_prof = os.environ.get("MC_SERVER_PROFILE")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(state_dir)
+                os.environ.pop("MC_SERVER_PROFILE", None)
+                cfg = {
+                    "enabled": True,
+                    "profile_name": "main",
+                    "cluster_id": "my-smp",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "smp_root": str(old_srv.parent),
+                    "server_dir": str(old_srv),
+                    "backups_dir": str(bkp_dir),
+                }
+                saved = cluster_state.save_cluster_config(cfg)
+                cluster_state.ensure_server_marker(saved)
+                saved = load_cluster_config()
+                self.assertTrue(bool(saved.get("server_uid")))
+                self.assertTrue((old_srv / cluster_state.SERVER_MARKER_FILENAME).is_file())
+
+                # Move/rename server folder to a sibling folder under search roots
+                new_srv = root / "Games" / "minecraft" / "renamed_smp"
+                old_srv.rename(new_srv)
+
+                # Unrelated random folder with another world/jar must NOT match
+                decoy = root / "Games" / "minecraft" / "other_srv"
+                decoy.mkdir()
+                (decoy / "world").mkdir()
+                (decoy / "server.jar").write_bytes(b"J")
+
+                found = cluster_state.find_moved_server_dir(saved, search_roots=[root / "Games" / "minecraft"])
+                self.assertEqual(found, new_srv.resolve())
+
+                # Duplicate marker on disk (ambiguous) -> must fail closed (None)
+                dup = root / "Games" / "minecraft" / "dup_srv"
+                dup.mkdir()
+                shutil.copy2(new_srv / cluster_state.SERVER_MARKER_FILENAME, dup / cluster_state.SERVER_MARKER_FILENAME)
+                self.assertIsNone(cluster_state.find_moved_server_dir(saved, search_roots=[root / "Games" / "minecraft"]))
+                (dup / cluster_state.SERVER_MARKER_FILENAME).unlink()
+
+                # Explicit set-path updates config cleanly
+                with mock.patch("mc_cli._agent_alive", return_value=False):
+                    self.assertEqual(mc_cli.main(["set-path", str(new_srv)]), 0)
+                cfg_after = load_cluster_config()
+                self.assertEqual(Path(cfg_after["server_dir"]), new_srv.resolve())
+            finally:
+                if old_env is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_env
+                if old_prof is None:
+                    os.environ.pop("MC_SERVER_PROFILE", None)
+                else:
+                    os.environ["MC_SERVER_PROFILE"] = old_prof
+
 
 if __name__ == "__main__":
     unittest.main()

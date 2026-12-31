@@ -90,8 +90,11 @@ from utils.cluster_state import (
     allocate_next_mc_port,
     allocate_next_vc_port,
     append_history,
+    apply_moved_server_dir,
     cluster_mutex,
+    ensure_server_marker,
     evaluate_local_start_safety,
+    find_moved_server_dir,
     find_profile,
     generate_cluster_secret,
     get_active_profile_name,
@@ -353,6 +356,38 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["MC_SERVER_PROFILE"] = prev_prof_env
 
 
+def _maybe_resolve_moved_server_dir(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Ensure local `.pmw-server.json` marker exists, or interactively recover a moved/renamed server_dir."""
+    srv_p = Path(str(cfg.get("server_dir") or "")).expanduser()
+    if srv_p.is_dir():
+        ensure_server_marker(cfg)
+        return cfg
+    if not sys.stdin.isatty():
+        return cfg
+    found = find_moved_server_dir(cfg)
+    if found is None:
+        return cfg
+    prof_lbl = str(cfg.get("profile_name") or cfg.get("cluster_id") or "default")
+    print(f"\n[INFO] Configured server folder missing: {srv_p}")
+    print(f"       Found matching server folder for '{prof_lbl}' at: {found}")
+    try:
+        ans = input("Update config to use this folder? [Y/n]: ").strip().lower()
+    except EOFError:
+        return cfg
+    if ans and ans not in ("y", "yes"):
+        return cfg
+    updated = apply_moved_server_dir(cfg, found)
+    print(f"[ OK ] Updated server_dir to: {updated['server_dir']}")
+    if _agent_alive(updated):
+        try:
+            _local_post(updated, "/v1/local/agent-shutdown", timeout=5.0)
+            time.sleep(0.3)
+            ensure_local_agent(updated)
+        except Exception:
+            pass
+    return updated
+
+
 def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     if not args or args[0] in ("help", "-h", "--help"):
         try:
@@ -365,6 +400,28 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     cfg = load_cluster_config()
     cmd = args[0].lower()
     rest = args[1:]
+
+    if cmd == "set-path":
+        if not rest or not str(rest[0]).strip():
+            print("Usage: mcserver set-path <server_folder_path>", file=sys.stderr)
+            return 2
+        new_dir = Path(rest[0]).expanduser()
+        if not new_dir.is_dir():
+            print(f"[FAIL] Server folder not found: {new_dir}", file=sys.stderr)
+            return 1
+        cfg = apply_moved_server_dir(cfg, new_dir)
+        print(f"[ OK ] Updated server_dir to: {cfg['server_dir']}")
+        if _agent_alive(cfg):
+            try:
+                _local_post(cfg, "/v1/local/agent-shutdown", timeout=5.0)
+                time.sleep(0.3)
+                ensure_local_agent(cfg)
+            except Exception:
+                pass
+        return 0
+
+    if cmd in ("on", "start", "status", "backup", "restore", "sync-push", "cloud-seed"):
+        cfg = _maybe_resolve_moved_server_dir(cfg)
 
     if cmd in ("servers", "profiles"):
         return cmd_servers()

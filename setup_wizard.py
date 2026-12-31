@@ -465,6 +465,11 @@ def run_setup_wizard(
             merge_remote_peers(cfg, payload["all_peers"], persist=False)
         cfg["peers"].pop(d_id, None)
         save_cluster_config(cfg)
+        try:
+            from utils.cluster_state import ensure_server_marker
+            ensure_server_marker(cfg)
+        except Exception:
+            pass
 
         own = load_ownership(cfg)
         own["cluster_id"] = cid
@@ -652,6 +657,11 @@ def run_setup_wizard(
     cfg["portable_cli"] = True
     cfg["peers"] = dict(cfg.get("peers") or {})
     save_cluster_config(cfg)
+    try:
+        from utils.cluster_state import ensure_server_marker
+        ensure_server_marker(cfg)
+    except Exception:
+        pass
 
     own = load_ownership(cfg)
     own["cluster_id"] = cid

@@ -580,6 +580,7 @@ def load_cluster_config() -> dict[str, Any]:
         "java_bin": str(raw.get("java_bin") or ""),
         "min_ram": str(raw.get("min_ram") or "1536M"),
         "max_ram": str(raw.get("max_ram") or "3584M"),
+        "server_uid": str(raw.get("server_uid") or "").strip(),
         "backup_retention": _safe_int(raw.get("backup_retention"), 10),
         "pre_sync_backup": str(raw.get("pre_sync_backup") or "delta"),
         "auto_sync_offline_changes": bool(raw.get("auto_sync_offline_changes", True)),
@@ -1144,3 +1145,163 @@ def evaluate_local_start_safety(
         "owner_id": my_id,
         "reason": "Local exclusive ownership verified.",
     }
+
+
+SERVER_MARKER_FILENAME = ".pmw-server.json"
+
+
+def ensure_server_marker(cfg: dict[str, Any]) -> None:
+    """Write a machine-local unique identity marker into an existing server_dir for safe move detection."""
+    sdir_raw = str(cfg.get("server_dir") or "").strip()
+    if not sdir_raw:
+        return
+    sdir = Path(sdir_raw).expanduser()
+    if not sdir.is_dir():
+        return
+    uid = str(cfg.get("server_uid") or "").strip()
+    if not uid:
+        uid = secrets.token_hex(12)
+        cfg["server_uid"] = uid
+        try:
+            if cluster_config_path().is_file():
+                save_cluster_config(cfg)
+        except Exception:
+            pass
+    marker = {
+        "server_uid": uid,
+        "cluster_id": str(cfg.get("cluster_id") or ""),
+        "profile": str(cfg.get("profile_name") or ""),
+    }
+    marker_p = sdir / SERVER_MARKER_FILENAME
+    try:
+        cur_txt = marker_p.read_text(encoding="utf-8") if marker_p.is_file() else ""
+        cur_obj = json.loads(cur_txt) if cur_txt else {}
+        if isinstance(cur_obj, dict) and cur_obj.get("server_uid") == uid and cur_obj.get("cluster_id") == marker["cluster_id"]:
+            return
+    except Exception:
+        pass
+    try:
+        _atomic_write_json(marker_p, marker)
+    except OSError:
+        pass
+
+
+def find_moved_server_dir(
+    cfg: dict[str, Any],
+    *,
+    search_roots: list[Path] | None = None,
+) -> Path | None:
+    """Safely detect a renamed/moved server_dir ONLY on exact 1-to-1 server_uid + cluster_id marker match."""
+    cur_srv = Path(str(cfg.get("server_dir") or "")).expanduser()
+    if cur_srv.is_dir():
+        return None
+    uid = str(cfg.get("server_uid") or "").strip()
+    cid = str(cfg.get("cluster_id") or "").strip()
+    if not uid or not cid:
+        return None
+
+    other_dirs: set[str] = set()
+    cur_prof = str(cfg.get("profile_name") or "").strip()
+    try:
+        for prof in list_server_profiles():
+            if cur_prof and prof.get("profile") == cur_prof:
+                continue
+            od = str((prof.get("config") or {}).get("server_dir") or "").strip()
+            if od:
+                other_dirs.add(os.path.normcase(os.path.realpath(Path(od).expanduser())))
+    except Exception:
+        pass
+
+    if search_roots is None:
+        home = Path.home()
+        old_smp = Path(str(cfg.get("smp_root") or "")).expanduser()
+        candidates = [
+            cur_srv.parent,
+            cur_srv.parent.parent,
+            old_smp,
+            old_smp.parent,
+            home / "Games" / "minecraft",
+            home / "Games",
+            home / "Desktop",
+            home / "Documents",
+        ]
+    else:
+        candidates = list(search_roots)
+
+    roots: list[Path] = []
+    seen_roots: set[str] = set()
+    for cand in candidates:
+        try:
+            rp = cand.expanduser().resolve()
+        except OSError:
+            continue
+        key = os.path.normcase(str(rp))
+        if rp.is_dir() and key not in seen_roots:
+            seen_roots.add(key)
+            roots.append(rp)
+
+    matches: list[Path] = []
+    seen_dirs: set[str] = set()
+    visited = 0
+    max_visits = 400
+
+    def _scan(dir_p: Path, depth: int) -> None:
+        nonlocal visited
+        if visited >= max_visits or depth > 2:
+            return
+        try:
+            key = os.path.normcase(os.path.realpath(dir_p))
+        except OSError:
+            return
+        if key in seen_dirs:
+            return
+        seen_dirs.add(key)
+        visited += 1
+
+        mp = dir_p / SERVER_MARKER_FILENAME
+        if mp.is_file() and key not in other_dirs:
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                if (
+                    isinstance(data, dict)
+                    and str(data.get("server_uid") or "").strip() == uid
+                    and str(data.get("cluster_id") or "").strip() == cid
+                ):
+                    matches.append(dir_p.resolve())
+                    return
+            except Exception:
+                pass
+
+        if depth < 2:
+            try:
+                with os.scandir(dir_p) as it:
+                    for de in it:
+                        if de.is_dir(follow_symlinks=False) and not de.name.startswith("."):
+                            _scan(Path(de.path), depth + 1)
+                            if visited >= max_visits:
+                                return
+            except OSError:
+                pass
+
+    for r in roots:
+        _scan(r, 0)
+        if len(matches) > 1 or visited >= max_visits:
+            break
+
+    return matches[0] if len(matches) == 1 else None
+
+
+def apply_moved_server_dir(cfg: dict[str, Any], new_server_dir: Path) -> dict[str, Any]:
+    """Update cfg['server_dir'] (and smp_root if appropriate) after verifying a moved folder."""
+    old_srv = Path(str(cfg.get("server_dir") or "")).expanduser()
+    old_smp = Path(str(cfg.get("smp_root") or "")).expanduser()
+    new_srv = Path(new_server_dir).expanduser().resolve()
+    cfg["server_dir"] = str(new_srv)
+    try:
+        if old_srv.parent == old_smp or not old_smp.is_dir():
+            cfg["smp_root"] = str(new_srv.parent)
+    except Exception:
+        pass
+    saved = save_cluster_config(cfg)
+    ensure_server_marker(saved)
+    return saved

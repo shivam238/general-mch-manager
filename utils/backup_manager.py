@@ -23,7 +23,7 @@ BACKUP_MANIFEST_NAME = ".mc-backup-manifest.json"
 DIFF_MANIFEST_NAME = ".mc-diff-manifest.json"
 DELTA_MANIFEST_NAME = ".mc-delta-manifest.json"
 TAR_BACKUP_SUFFIX = ".tar.gz"
-TAR_EXCLUDE_TOP = {"cache", "logs", "libraries", "versions", ".paper", ".fabric", "crash-reports", "backups"}
+TAR_EXCLUDE_TOP = {"cache", "logs", "libraries", "versions", ".paper", ".fabric", "crash-reports", "backups", ".pmw-server.json"}
 TAR_EXCLUDE_PREFIXES = (".mc-sync-staging", ".mc-sync-rollback", ".mc-backup-", ".mcserver-backup-", ".mcserver-restore-", ".mc-host-shared")
 BACKUP_METADATA_FILES = {BACKUP_MANIFEST_NAME, DIFF_MANIFEST_NAME, DELTA_MANIFEST_NAME}
 
@@ -1278,6 +1278,7 @@ def restore_delta_backup(
 
         safe_rmtree(stage_dir)
         safe_rmtree(rollback_dir)
+        _supersede_sync_journals(server_path)
         if progress_cb is not None:
             progress_cb(100, "Delta pre-sync state restored and verified.")
         return True, (
@@ -1333,6 +1334,26 @@ def _extract_tar_to_stage(archive: Path, stage_dir: Path) -> None:
             tf.extractall(stage_dir, members=safe_members, filter="data")
         except TypeError:
             tf.extractall(stage_dir, members=safe_members)
+
+
+def _supersede_sync_journals(server_path: Path) -> None:
+    """Disable any old `.apply-journal.json` inside `.mc-sync-rollback` after a deliberate restore."""
+    rb_base = server_path / ".mc-sync-rollback"
+    if not rb_base.is_dir():
+        return
+    try:
+        for rb_tx in rb_base.iterdir():
+            if not rb_tx.is_dir():
+                continue
+            jp = rb_tx / ".apply-journal.json"
+            if jp.is_file():
+                sup = rb_tx / ".apply-journal.json.superseded"
+                try:
+                    os.replace(jp, sup)
+                except OSError:
+                    jp.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Path) -> None:
@@ -1402,7 +1423,7 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
 
     if rollback_dir.exists():
         # Reclaim excluded top-level runtime/install directories, salvaged rollback files, & local keys after swap.
-        preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json", ".mc-sync-rollback"}
+        preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json", ".mc-sync-rollback", ".pmw-server.json"}
         for name in preserve_names:
             old_item = rollback_dir / name
             dst_item = server_path / name
@@ -1411,6 +1432,7 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
                     shutil.move(str(old_item), str(dst_item))
                 except Exception:
                     pass
+        _supersede_sync_journals(server_path)
         safe_rmtree(rollback_dir)
 
 

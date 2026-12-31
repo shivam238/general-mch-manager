@@ -38,6 +38,7 @@ SYNC_EXCLUDE_FILES = {
     "session.lock",
     ".mc_project_key",
     ".remote_console.json",
+    ".pmw-server.json",
     ".mc-runner.pid",
     ".mc-runner.log",
     ".mc-runner.lock",
@@ -786,16 +787,29 @@ def apply_staged_sync(
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
 
-        # 3b. Case-only renames (via hop inside rollback_root so NTFS case collisions apply cleanly)
+        # 3b. Two-phase case-only renames: hop ALL sources out first so empty parent dirs (e.g. Config/ -> config/)
+        # get removed before recreating destinations on case-insensitive filesystems like NTFS.
+        hopped_renames: list[tuple[Path, Path]] = []
         for fr_rel, to_rel in rename_pairs:
             src_r = root / fr_rel
-            dst_r = root / to_rel
             if src_r.exists() and not src_r.is_symlink():
                 hop_r = rollback_root / ".rename_hop" / fr_rel
                 hop_r.parent.mkdir(parents=True, exist_ok=True)
-                dst_r.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(src_r), str(hop_r))
-                shutil.move(str(hop_r), str(dst_r))
+                hopped_renames.append((hop_r, root / to_rel))
+        for fr_rel, _ in rename_pairs:
+            parent_r = (root / fr_rel).parent
+            while parent_r != root and parent_r.is_dir():
+                try:
+                    if any(parent_r.iterdir()):
+                        break
+                    parent_r.rmdir()
+                    parent_r = parent_r.parent
+                except OSError:
+                    break
+        for hop_r, dst_r in hopped_renames:
+            dst_r.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(hop_r), str(dst_r))
 
         # 4. Create empty persistent directories from manifest
         for ed in plan.get("empty_dirs") or []:
