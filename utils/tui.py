@@ -604,6 +604,8 @@ def print_startup_summary(
     if "tailscale" in providers and ts_info.get("ipv4"):
         addr_rows.append(f"  {BOLD}Tailscale:{RESET}         {CYAN}{ts_info['ipv4']}:{mc_port}{RESET}")
         addr_rows.append(f"  {BOLD}Voice Chat (TS):{RESET}   {CYAN}{ts_info['ipv4']}:{vc_port} (UDP){RESET}")
+    if addrs.get("duckdns"):
+        addr_rows.append(f"  {BOLD}Domain (DDNS):{RESET}     {GREEN}{addrs['duckdns']}{RESET}")
     if "azure" in providers and addrs.get("azure"):
         addr_rows.append(f"  {BOLD}Relay / Azure:{RESET}     {addrs['azure']}")
 
@@ -814,6 +816,8 @@ def print_status_box(
             h_rows.extend(_kv_wrapped_rows("Join (Tailscale):", str(addrs["tailscale"]), inner_width=inner, label_col=lbl_w, value_prefix=f"{CYAN}{BOLD}", value_suffix=RESET))
         if addrs.get("voicechat_tailscale"):
             h_rows.extend(_kv_wrapped_rows("Voice Chat (TS):", str(addrs["voicechat_tailscale"]), inner_width=inner, label_col=lbl_w, value_prefix=CYAN, value_suffix=RESET))
+        if addrs.get("duckdns"):
+            h_rows.extend(_kv_wrapped_rows("Join (DDNS):", str(addrs["duckdns"]), inner_width=inner, label_col=lbl_w, value_prefix=f"{GREEN}{BOLD}", value_suffix=RESET))
         if addrs.get("azure"):
             h_rows.extend(_kv_wrapped_rows("Join (Azure):", str(addrs["azure"]), inner_width=inner, label_col=lbl_w, value_prefix=CYAN, value_suffix=RESET))
         if active_host["is_self"]:
@@ -957,7 +961,8 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
         ("mcserver rotate-secret", "Rotate shared cluster secret (invalidate leaked tokens)"),
         ("mcserver leave [--force-abandon]", "Leave this cluster cleanly and notify peers"),
         ("mcserver recover --confirm-peer-offline", "Break-glass ownership recovery when peer PC is dead"),
-        ("mcserver agent [start|status]", "Start or check background cluster agent daemon"),
+        ("mcserver domain [set <dom> <tok>|off]", "Configure constant DuckDNS subdomain for Tailscale joins"),
+        ("mcserver agent [start|stop|status]", "Start, stop, or check background cluster agent daemon"),
     ]
     return [
         ("SERVER LIFECYCLE", lifecycle),

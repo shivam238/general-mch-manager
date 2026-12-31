@@ -82,6 +82,7 @@ from utils.cloud_sync import (
     reserve_cloud_start,
 )
 from utils.cluster_state import (
+    CorruptStateError,
     LOCAL_TOKEN_HEADER,
     _slugify_profile,
     allocate_next_agent_port,
@@ -121,6 +122,7 @@ from utils.providers_win import (
     collect_tailscale_info,
     get_lan_ipv4,
     has_systemd_playit,
+    normalize_duckdns_domain,
     other_profiles_using_playit,
 )
 from utils.tui import (
@@ -336,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
                     shutil.rmtree(pdir, ignore_errors=True)
             return rc
         return _dispatch_main(args, server_override=server_override)
+    except CorruptStateError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 1
     finally:
         if prev_state_env is None:
             os.environ.pop("MC_CLUSTER_STATE_DIR", None)
@@ -348,12 +353,15 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
-    cfg = load_cluster_config()
-
     if not args or args[0] in ("help", "-h", "--help"):
-        print_win_help(cfg)
+        try:
+            cfg_help = load_cluster_config()
+        except CorruptStateError:
+            cfg_help = None
+        print_win_help(cfg_help)
         return 0
 
+    cfg = load_cluster_config()
     cmd = args[0].lower()
     rest = args[1:]
 
@@ -379,6 +387,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("--voicechat-port", type=int, default=None)
         p.add_argument("--cloud-url", default="")
         p.add_argument("--cloud-sas", default="")
+        p.add_argument("--duckdns-domain", default="")
+        p.add_argument("--duckdns-token", default="")
         p.add_argument("--token", default="")
         p.add_argument("--profile", default="")
         p.add_argument("--new-profile", action="store_true")
@@ -398,6 +408,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             voicechat_port=ns.voicechat_port,
             cloud_url=ns.cloud_url,
             cloud_sas=ns.cloud_sas,
+            duckdns_domain=ns.duckdns_domain,
+            duckdns_token=ns.duckdns_token,
             invite_token=ns.token,
             allow_console_friends=(True if ns.allow_friends_console else None),
             non_interactive=ns.non_interactive,
@@ -490,9 +502,65 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             ok, msg = ensure_local_agent(cfg)
             print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
             return 0 if ok else 1
+        if sub == "stop":
+            if not _agent_alive(cfg):
+                print(f"MC Host Agent: already stopped (port {cfg.get('agent_port', 7842)})")
+                return 0
+            try:
+                code_s, data_s = _local_post(cfg, "/v1/local/agent-shutdown", timeout=5.0)
+            except Exception as exc:
+                print(f"[FAIL] Could not stop agent: {exc}", file=sys.stderr)
+                return 1
+            if code_s == 200 and data_s.get("ok"):
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and _agent_alive(cfg):
+                    time.sleep(0.1)
+                print(f"[ OK ] MC Host Agent stopped (port {cfg.get('agent_port', 7842)})")
+                return 0
+            print(f"[FAIL] {data_s.get('msg') or f'HTTP {code_s}'}", file=sys.stderr)
+            return 1
         alive = _agent_alive(cfg)
         print(f"MC Host Agent: {'running' if alive else 'stopped'} (port {cfg.get('agent_port', 7842)})")
         return 0 if alive else 1
+    if cmd in ("domain", "ddns"):
+        sub = rest[0].lower() if rest else "status"
+        if sub in ("off", "clear", "disable"):
+            cfg["duckdns_domain"] = ""
+            cfg["duckdns_token"] = ""
+            save_cluster_config(cfg)
+            print("[ OK ] DuckDNS constant domain disabled for this profile.")
+            return 0
+        if sub == "set":
+            if len(rest) < 3:
+                print("Usage: mcserver domain set <subdomain.duckdns.org> <token>", file=sys.stderr)
+                return 2
+            s_dom, full_dom = normalize_duckdns_domain(rest[1])
+            tok = rest[2].strip()
+            if not s_dom or not tok:
+                print("[FAIL] Invalid DuckDNS subdomain or empty token.", file=sys.stderr)
+                return 1
+            cur_prof = str(cfg.get("profile_name") or "")
+            for prof in list_server_profiles():
+                p_name = str(prof.get("profile") or "")
+                p_dom = str((prof.get("config") or {}).get("duckdns_domain") or "").strip().lower()
+                if p_name != cur_prof and p_dom == full_dom:
+                    print(f"[WARN] Profile '{p_name}' already uses '{full_dom}'. Use a distinct subdomain per server profile.")
+            cfg["duckdns_domain"] = full_dom
+            cfg["duckdns_token"] = tok
+            save_cluster_config(cfg)
+            print(f"[ OK ] Configured DuckDNS domain: {full_dom}")
+            print("       Tailscale crossplay starts will auto-update this domain to the active host.")
+            return 0
+        dom = str(cfg.get("duckdns_domain") or "").strip()
+        tok = str(cfg.get("duckdns_token") or "").strip()
+        if not dom or not tok:
+            print("DuckDNS Domain: not configured")
+            print("Usage: mcserver domain set <subdomain.duckdns.org> <token>  |  mcserver domain off")
+            return 0
+        mc_p = int(cfg.get("mc_port") or 25565)
+        disp = dom if mc_p == 25565 else f"{dom}:{mc_p}"
+        print(f"DuckDNS Domain: {disp} (token configured)")
+        return 0
 
     # Full native server lifecycle commands (used on Windows, or directly via mc_cli.py)
     if cmd in ("on", "start"):

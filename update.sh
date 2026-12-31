@@ -272,7 +272,10 @@ if [[ -n "$SOURCE_OVERRIDE" ]]; then
         echo "[FAIL] Source path not found: $SOURCE_OVERRIDE" >&2
         exit 1
     fi
-elif [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
+elif (( ALREADY_INSTALLED == 1 )) && [[ -d "$REPO_INSTALL/.git" ]] && command -v git >/dev/null 2>&1; then
+    # Installed repo is git-managed; Step 3B backs it up and fast-forwards with rollback protection.
+    STAGED_SRC="$REPO_INSTALL"
+elif [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/.git" && "$SCRIPT_DIR" == "$REPO_INSTALL" ]] && command -v git >/dev/null 2>&1; then
     echo "[FETCH] Pulling latest '$BRANCH' in $SCRIPT_DIR..."
     if git -C "$SCRIPT_DIR" pull --ff-only origin "$BRANCH"; then
         COMMIT_LABEL="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
@@ -356,7 +359,9 @@ mkdir -p "$SHARE_BASE" "$LOCAL_BIN"
 
 SAME_DIR=0
 if [[ -d "$REPO_INSTALL" ]] && [[ "$(cd "$STAGED_SRC" && pwd)" == "$(cd "$REPO_INSTALL" && pwd)" ]]; then
-    SAME_DIR=1
+    if ! [[ -d "$REPO_INSTALL/.git" && -z "$SOURCE_OVERRIDE" ]]; then
+        SAME_DIR=1
+    fi
 fi
 
 verify_staged_python() {

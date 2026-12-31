@@ -215,7 +215,9 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
         "server_jar": cfg.get("server_jar", ""),
         "mc_port": int(cfg.get("mc_port") or 25565),
-        "voicechat_port": int(cfg.get("voicechat_port") or 24454),
+        "voicechat_port": (0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)),
+        "duckdns_domain": str(cfg.get("duckdns_domain") or ""),
+        "duckdns_token": str(cfg.get("duckdns_token") or ""),
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
@@ -261,6 +263,8 @@ def run_setup_wizard(
     voicechat_port: int | None = None,
     cloud_url: str = "",
     cloud_sas: str = "",
+    duckdns_domain: str = "",
+    duckdns_token: str = "",
     invite_token: str = "",
     allow_console_friends: bool | None = None,
     non_interactive: bool = False,
@@ -383,6 +387,10 @@ def run_setup_wizard(
         else:
             allow_con = False
 
+        if not str(payload.get("cluster_secret") or "").strip():
+            print("[FAIL] Invalid pairing token: missing 'cluster_secret'.", file=sys.stderr)
+            return 1
+
         cfg["enabled"] = True
         cfg["cluster_id"] = cid
         cfg["cluster_secret"] = payload["cluster_secret"]
@@ -390,6 +398,9 @@ def run_setup_wizard(
         cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
         cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
         cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
+        if payload.get("duckdns_domain") and payload.get("duckdns_token"):
+            cfg["duckdns_domain"] = str(payload["duckdns_domain"]).strip().lower()
+            cfg["duckdns_token"] = str(payload["duckdns_token"]).strip()
         if not cfg.get("profile_name"):
             cfg["profile_name"] = get_active_profile_name() or _slugify_profile(cid)
         if not cfg.get("agent_port") or (len(list_server_profiles()) > 1 and int(cfg["agent_port"]) == 7842):
@@ -545,12 +556,21 @@ def run_setup_wizard(
             c_url = _prompt("Cloudflare Worker URL (e.g. https://mc-host-coordinator.yourname.workers.dev)", "")
             c_sas = _prompt("Azure Blob Container SAS URL (rcwl permissions)", "")
 
+    dd_dom = str(duckdns_domain or cfg.get("duckdns_domain") or "").strip().lower()
+    dd_tok = str(duckdns_token or cfg.get("duckdns_token") or "").strip()
+    if dd_dom:
+        from utils.providers_win import normalize_duckdns_domain
+        _, full_dd = normalize_duckdns_domain(dd_dom)
+        dd_dom = full_dd
+
     secret = cfg.get("cluster_secret") or generate_cluster_secret()
     cfg["enabled"] = True
     cfg["cluster_id"] = cid
     cfg["cluster_secret"] = secret
     cfg["cloud_coordinator_url"] = c_url.rstrip("/")
     cfg["cloud_blob_sas_url"] = c_sas
+    cfg["duckdns_domain"] = dd_dom if (dd_dom and dd_tok) else ""
+    cfg["duckdns_token"] = dd_tok if (dd_dom and dd_tok) else ""
     prof_slug = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or cid)
     cfg["profile_name"] = prof_slug
     if os.name != "nt":
@@ -605,5 +625,7 @@ def run_setup_wizard(
         print("    Sharing one Worker across multiple servers? Set CLUSTER_SECRETS JSON mapping {\"<cluster_id>\": \"<secret>\", ...}.")
     print("\n  Share this Invite Token (via private DM) with any friend:")
     print(f'    mcserver pair-join "{token}"')
+    if not (cfg.get("duckdns_domain") and cfg.get("duckdns_token")):
+        print("  Tip: Want a constant address? Run: mcserver domain set <name.duckdns.org> <token>")
     print("\n  Try now:  mcserver status   |   mcserver on crossplay   |   mcserver off")
     return 0

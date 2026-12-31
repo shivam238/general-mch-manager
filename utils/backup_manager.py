@@ -243,26 +243,67 @@ def _finalize_tar_archive(
 def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int]]:
     """Collect sorted (full_path, rel_posix, size, mtime_ns) for non-excluded server files."""
     entries: list[tuple[Path, str, int, int]] = []
-    for root, dirs, files in os.walk(server_path, topdown=True, followlinks=False):
-        root_p = Path(root)
-        rel_root = root_p.relative_to(server_path)
-        dirs[:] = [
-            d for d in sorted(dirs)
-            if not (root_p / d).is_symlink() and not _tar_exclude_filter(rel_root.parts + (d,))
-        ]
-        for fn in sorted(files):
-            fp = root_p / fn
-            if fp.is_symlink() or not fp.is_file():
-                continue
-            rel = fp.relative_to(server_path)
-            if _tar_exclude_filter(rel.parts):
-                continue
-            try:
-                st = fp.stat()
-            except OSError:
-                continue
-            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
-            entries.append((fp, rel.as_posix(), int(st.st_size), mtime_ns))
+    world_names = set(get_world_dirs(server_path))
+    seen_inodes: set[tuple[int, int]] = set()
+    try:
+        st_root = os.stat(server_path)
+        seen_inodes.add((int(st_root.st_dev), int(st_root.st_ino)))
+    except OSError:
+        pass
+
+    stack: list[tuple[Path, tuple[str, ...]]] = [(server_path, ())]
+    while stack:
+        cur_p, rel_parts = stack.pop()
+        subdirs: list[tuple[str, Path, tuple[str, ...]]] = []
+        try:
+            with os.scandir(cur_p) as it:
+                for de in it:
+                    name = de.name
+                    child_parts = rel_parts + (name,)
+                    if _tar_exclude_filter(child_parts):
+                        continue
+                    is_sym = de.is_symlink()
+                    if is_sym:
+                        # Only follow valid world-directory symlinks; reject broken world symlinks & file symlinks.
+                        if not rel_parts and name in world_names:
+                            if not de.is_dir(follow_symlinks=True):
+                                raise RuntimeError(f"World directory '{name}' is a broken symlink: {de.path}")
+                            try:
+                                st_d = de.stat(follow_symlinks=True)
+                            except OSError as exc:
+                                raise RuntimeError(f"Cannot inspect symlinked world '{name}': {exc}") from exc
+                            ino_key = (int(st_d.st_dev), int(st_d.st_ino))
+                            if ino_key not in seen_inodes:
+                                seen_inodes.add(ino_key)
+                                subdirs.append((name, Path(de.path), child_parts))
+                        continue
+                    if de.is_dir(follow_symlinks=False):
+                        try:
+                            st_d = de.stat(follow_symlinks=False)
+                            ino_key = (int(st_d.st_dev), int(st_d.st_ino))
+                            if ino_key in seen_inodes:
+                                continue
+                            seen_inodes.add(ino_key)
+                        except OSError:
+                            continue
+                        subdirs.append((name, Path(de.path), child_parts))
+                    elif de.is_file(follow_symlinks=False):
+                        try:
+                            st_f = de.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        mtime_ns = int(getattr(st_f, "st_mtime_ns", int(st_f.st_mtime * 1_000_000_000)))
+                        rel_posix = "/".join(child_parts)
+                        entries.append((Path(de.path), rel_posix, int(st_f.st_size), mtime_ns))
+        except OSError:
+            continue
+
+        subdirs.sort(key=lambda x: x[0])
+        for _, child_p, child_parts in reversed(subdirs):
+            stack.append((child_p, child_parts))
+
+    entries.sort(key=lambda item: item[1])
+    return entries
     return entries
 
 
@@ -1308,6 +1349,16 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
         shutil.move(str(server_path), str(rollback_dir))
     shutil.move(str(stage_dir), str(server_path))
     if rollback_dir.exists():
+        # Reclaim excluded top-level runtime/install directories & local machine keys after successful swap.
+        preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json"}
+        for name in preserve_names:
+            old_item = rollback_dir / name
+            dst_item = server_path / name
+            if (old_item.exists() or old_item.is_symlink()) and not (dst_item.exists() or dst_item.is_symlink()):
+                try:
+                    shutil.move(str(old_item), str(dst_item))
+                except Exception:
+                    pass
         safe_rmtree(rollback_dir)
 
 

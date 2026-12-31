@@ -43,7 +43,7 @@ class ServerController:
     def is_running(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, server_dir, jar_name, java_args, shared_dir=None):
+    def start(self, server_dir, jar_name, java_args, shared_dir=None, java_bin=""):
         if self.is_running(): return False, "Already running"
         
         server_path = Path(server_dir)
@@ -60,7 +60,7 @@ class ServerController:
 
         cmd: list[str]
         system = platform.system()
-        env = self._build_process_env()
+        env = self._build_process_env(java_bin=java_bin)
         if system == "Windows" and start_bat.exists():
             cmd = ["cmd", "/d", "/s", "/c", "call", "start.bat"]
         elif system == "Windows" and run_bat.exists():
@@ -73,8 +73,8 @@ class ServerController:
             jar_file = self._resolve_server_jar(server_path, jar_name)
             if jar_file is None:
                 return False, f"Server jar not found in {server_path}. Set correct 'server_jar' in Options."
-            java_bin = self._resolve_java_binary()
-            cmd = [java_bin] + java_args.split() + ["-jar", jar_file.name, "nogui"]
+            resolved_java = self._resolve_java_binary(java_bin=java_bin)
+            cmd = [resolved_java] + java_args.split() + ["-jar", jar_file.name, "nogui"]
 
         try:
             with self.state_lock:
@@ -151,7 +151,13 @@ class ServerController:
             return False, str(e)
 
     @staticmethod
-    def _resolve_java_binary() -> str:
+    def _resolve_java_binary(java_bin: str = "") -> str:
+        explicit = str(java_bin or "").strip()
+        if explicit:
+            p = Path(explicit).expanduser()
+            if p.is_file():
+                return str(p)
+            return explicit
         try:
             from utils.dependency_manager import resolve_java_binary
 
@@ -159,13 +165,13 @@ class ServerController:
         except Exception:
             return "java"
 
-    def _build_process_env(self) -> dict[str, str]:
+    def _build_process_env(self, java_bin: str = "") -> dict[str, str]:
         env = os.environ.copy()
-        java_bin = self._resolve_java_binary()
-        if java_bin == "java":
+        resolved = self._resolve_java_binary(java_bin=java_bin)
+        if resolved == "java":
             return env
 
-        java_path = Path(java_bin)
+        java_path = Path(resolved)
         java_dir = java_path.parent
         if not java_dir:
             return env

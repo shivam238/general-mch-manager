@@ -18,6 +18,103 @@ from utils.cluster_state import _read_json, get_cluster_state_dir, list_server_p
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, is_port_listening_udp
 
 
+def normalize_duckdns_domain(raw: str) -> tuple[str, str]:
+    """Return (subdomain_label, full_duckdns_domain) or ('', '') when empty/invalid."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return "", ""
+    if s.endswith(".duckdns.org"):
+        s = s[: -len(".duckdns.org")]
+    s = s.strip(".")
+    if not s or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s):
+        return "", ""
+    return s, f"{s}.duckdns.org"
+
+
+def update_duckdns_record(domain: str, token: str, ip_addr: str, *, timeout: float = 3.5) -> tuple[bool, str]:
+    """Best-effort DuckDNS A-record update; never raises."""
+    sub, full_dom = normalize_duckdns_domain(domain)
+    tok = str(token or "").strip()
+    ip_s = str(ip_addr or "").strip()
+    if not sub or not tok or not ip_s:
+        return False, "Missing DuckDNS subdomain, token, or IPv4 address"
+    url = "https://www.duckdns.org/update"
+    params = {"domains": sub, "token": tok, "ip": ip_s}
+    try:
+        try:
+            import requests as _req
+            resp = _req.get(url, params=params, timeout=timeout)
+            ok = resp.status_code == 200 and resp.text.strip().upper().startswith("OK")
+            return ok, (
+                f"Updated {full_dom} -> {ip_s}"
+                if ok
+                else f"DuckDNS returned HTTP {resp.status_code}: {resp.text.strip()[:80]}"
+            )
+        except ImportError:
+            from urllib.parse import urlencode
+            from urllib.request import urlopen
+            full_url = f"{url}?{urlencode(params)}"
+            with urlopen(full_url, timeout=timeout) as resp:
+                txt = resp.read().decode("utf-8", errors="replace").strip()
+                ok = resp.status == 200 and txt.upper().startswith("OK")
+                return ok, (
+                    f"Updated {full_dom} -> {ip_s}"
+                    if ok
+                    else f"DuckDNS returned HTTP {resp.status}: {txt[:80]}"
+                )
+    except Exception as exc:
+        return False, f"DuckDNS update failed: {exc}"
+
+
+def sync_duckdns_for_active_host(
+    cfg: dict[str, Any],
+    providers: list[str],
+    results: dict[str, Any],
+    addresses: dict[str, str],
+) -> None:
+    """Update DuckDNS subdomain when active host exposes a fixed-port endpoint (Tailscale or Relay IP)."""
+    sub, full_dom = normalize_duckdns_domain(str(cfg.get("duckdns_domain") or ""))
+    tok = str(cfg.get("duckdns_token") or "").strip()
+    if not sub or not tok or not providers:
+        return
+
+    mc_port = int(cfg.get("mc_port") or 25565)
+    join_addr = full_dom if mc_port == 25565 else f"{full_dom}:{mc_port}"
+
+    target_ip = ""
+    source_lbl = ""
+    if "tailscale" in providers and (results.get("tailscale") or {}).get("ok"):
+        ts_info = (results["tailscale"].get("info") or {}) if isinstance(results["tailscale"], dict) else {}
+        ts_ip = str(ts_info.get("ipv4") or "").strip()
+        if ts_ip:
+            target_ip = ts_ip
+            source_lbl = "Tailscale"
+
+    if not target_ip and ("azure" in providers or "relay" in providers) and (results.get("azure") or {}).get("ok"):
+        raw_az = str(addresses.get("azure") or "").strip()
+        az_host, _, az_port = raw_az.partition(":")
+        if az_host and (not az_port or az_port == str(mc_port)):
+            try:
+                socket.inet_aton(az_host)
+                target_ip = az_host
+                source_lbl = "Azure Relay"
+            except OSError:
+                pass
+
+    if not target_ip:
+        results["duckdns"] = {
+            "ok": False,
+            "skipped": True,
+            "msg": "Skipped (Playit uses dynamic port; enable Tailscale for constant domain)",
+        }
+        return
+
+    ok, msg = update_duckdns_record(sub, tok, target_ip)
+    results["duckdns"] = {"ok": ok, "msg": f"{msg} ({source_lbl})" if ok else msg}
+    if ok:
+        addresses["duckdns"] = join_addr
+
+
 def get_lan_ipv4() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -663,6 +760,8 @@ class WindowsProviderManager:
                 addresses["azure"] = msg
         else:
             self.stop_relay()
+
+        sync_duckdns_for_active_host(cfg, providers, results, addresses)
 
         with self._lock:
             self.active_providers = active

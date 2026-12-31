@@ -11,6 +11,7 @@ import shutil
 import socket
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -404,13 +405,37 @@ def is_console_allowed(cfg: dict[str, Any]) -> bool:
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=2)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(raw)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class CorruptStateError(RuntimeError):
+    """Raised when an existing cluster state or configuration JSON file cannot be parsed."""
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return default
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -421,6 +446,24 @@ def _read_json(path: Path) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _read_json_strict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw_text = path.read_text(encoding="utf-8-sig")
+    except Exception as exc:
+        raise CorruptStateError(f"Cannot read state file {path}: {exc}") from exc
+    if not raw_text.strip():
+        raise CorruptStateError(f"Empty/corrupt JSON state file: {path}")
+    try:
+        data = json.loads(raw_text)
+    except Exception as exc:
+        raise CorruptStateError(f"Corrupt JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CorruptStateError(f"Invalid JSON structure (expected object) in {path}")
+    return data
 
 
 @contextmanager
@@ -464,7 +507,7 @@ def default_smp_root() -> Path:
 
 
 def load_cluster_config() -> dict[str, Any]:
-    raw = _read_json(cluster_config_path())
+    raw = _read_json_strict(cluster_config_path())
     root = Path(raw.get("smp_root") or default_smp_root()).expanduser()
     server_dir = Path(raw.get("server_dir") or (root / DEFAULT_SERVER_SUBDIR)).expanduser()
     backups_dir = Path(raw.get("backups_dir") or (root / DEFAULT_BACKUPS_SUBDIR)).expanduser()
@@ -472,6 +515,11 @@ def load_cluster_config() -> dict[str, Any]:
     default_node_id = f"{hostname.lower().split('.')[0]}-{'win11' if os.name == 'nt' else 'linux'}"
     prof_nm = str(raw.get("profile_name") or get_active_profile_name() or "")
     default_tmux = (f"mc-{_slugify_profile(prof_nm)}" if prof_nm else DEFAULT_TMUX_SESSION) if os.name != "nt" else ""
+    raw_vc = raw.get("voicechat_port")
+    if raw_vc is not None and str(raw_vc).strip() == "0":
+        vc_port = 0
+    else:
+        vc_port = _safe_int(raw_vc, 24454)
     cfg: dict[str, Any] = {
         "enabled": bool(raw.get("enabled", False)),
         "profile_name": prof_nm,
@@ -484,18 +532,20 @@ def load_cluster_config() -> dict[str, Any]:
         "backups_dir": str(backups_dir),
         "server_jar": str(raw.get("server_jar") or DEFAULT_SERVER_JAR),
         "tmux_session": str(raw.get("tmux_session") or default_tmux),
-        "mc_port": int(raw.get("mc_port") or 25565),
-        "voicechat_port": int(raw.get("voicechat_port") or 24454),
-        "agent_port": int(raw.get("agent_port") or DEFAULT_AGENT_PORT),
+        "mc_port": _safe_int(raw.get("mc_port"), 25565),
+        "voicechat_port": vc_port,
+        "agent_port": _safe_int(raw.get("agent_port"), DEFAULT_AGENT_PORT),
         "cluster_secret": str(raw.get("cluster_secret") or ""),
         "coordinator_url": str(raw.get("coordinator_url") or ""),
         "cloud_coordinator_url": str(raw.get("cloud_coordinator_url") or ""),
         "cloud_blob_sas_url": str(raw.get("cloud_blob_sas_url") or ""),
         "cloud_prefix": str(raw.get("cloud_prefix") or "").strip().strip("/"),
+        "duckdns_domain": str(raw.get("duckdns_domain") or "").strip().lower(),
+        "duckdns_token": str(raw.get("duckdns_token") or "").strip(),
         "java_bin": str(raw.get("java_bin") or ""),
         "min_ram": str(raw.get("min_ram") or "1536M"),
         "max_ram": str(raw.get("max_ram") or "3584M"),
-        "backup_retention": int(raw.get("backup_retention") or 10),
+        "backup_retention": _safe_int(raw.get("backup_retention"), 10),
         "pre_sync_backup": str(raw.get("pre_sync_backup") or "delta"),
         "auto_sync_offline_changes": bool(raw.get("auto_sync_offline_changes", True)),
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
@@ -604,7 +654,7 @@ def merge_remote_peers(
 def load_ownership(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     if cfg is None:
         cfg = load_cluster_config()
-    raw = _read_json(cluster_ownership_path())
+    raw = _read_json_strict(cluster_ownership_path())
     if not raw:
         return {
             "cluster_id": cfg["cluster_id"],

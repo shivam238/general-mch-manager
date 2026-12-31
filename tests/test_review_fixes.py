@@ -1156,5 +1156,365 @@ console.log('WORKER_PER_CLUSTER_SECRETS_OK');
                     proc.wait(timeout=5)
 
 
+class SharmaAuditAndDuckDNSTests(unittest.TestCase):
+    def test_full_restore_preserves_excluded_runtime_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "server"
+            bkp = root / "backups"
+            srv.mkdir()
+            bkp.mkdir()
+            (srv / "world").mkdir()
+            (srv / "world" / "level.dat").write_bytes(b"OLD_WORLD")
+            (srv / "libraries").mkdir()
+            (srv / "libraries" / "forge.jar").write_bytes(b"FORGE_LIB")
+            (srv / "versions" / "1.21").mkdir(parents=True)
+            (srv / "versions" / "1.21" / "vanilla.jar").write_bytes(b"VANILLA")
+            (srv / "logs").mkdir()
+            (srv / "logs" / "latest.log").write_text("hi\n", encoding="utf-8")
+            (srv / ".mc_project_key").write_text("secret-key\n", encoding="utf-8")
+
+            arc = backup_manager.create_verified_tar_backup(srv, bkp, cluster_id="cid-1")
+            (srv / "world" / "level.dat").write_bytes(b"MODIFIED_WORLD")
+
+            ok, msg = backup_manager.restore_tar_backup(arc, srv, cluster_id="cid-1")
+            self.assertTrue(ok, msg)
+            self.assertEqual((srv / "world" / "level.dat").read_bytes(), b"OLD_WORLD")
+            self.assertEqual((srv / "libraries" / "forge.jar").read_bytes(), b"FORGE_LIB")
+            self.assertEqual((srv / "versions" / "1.21" / "vanilla.jar").read_bytes(), b"VANILLA")
+            self.assertEqual((srv / "logs" / "latest.log").read_text(encoding="utf-8"), "hi\n")
+            self.assertEqual((srv / ".mc_project_key").read_text(encoding="utf-8"), "secret-key\n")
+
+    def test_symlinked_world_synced_backed_up_and_broken_symlink_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_world = root / "ssd_world"
+            real_world.mkdir()
+            (real_world / "region.mca").write_bytes(b"REGION_DATA")
+
+            srv = root / "server"
+            bkp = root / "backups"
+            srv.mkdir()
+            bkp.mkdir()
+            try:
+                (srv / "world").symlink_to(real_world, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"Directory symlinks unavailable on this runner: {exc}")
+
+            manifest = sync_manifest.build_manifest(srv)
+            self.assertIn("world/region.mca", manifest["files"])
+
+            arc = backup_manager.create_verified_tar_backup(srv, bkp, cluster_id="cid-sym")
+            srv_other = root / "server_other"
+            srv_other.mkdir()
+            ok_r, msg_r = backup_manager.restore_tar_backup(arc, srv_other, force=True)
+            self.assertTrue(ok_r, msg_r)
+            self.assertEqual((srv_other / "world" / "region.mca").read_bytes(), b"REGION_DATA")
+
+            # Broken world symlink must fail closed rather than silently syncing 0 world files
+            broken = root / "srv_broken"
+            broken.mkdir()
+            (broken / "world").symlink_to(root / "does_not_exist", target_is_directory=True)
+            with self.assertRaises(RuntimeError):
+                sync_manifest.build_manifest(broken)
+
+    def test_nested_cache_or_logs_inside_mods_not_excluded_by_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp)
+            (srv / "cache").mkdir()
+            (srv / "cache" / "skip.bin").write_bytes(b"skip")
+            (srv / "logs").mkdir()
+            (srv / "logs" / "latest.log").write_text("skip\n", encoding="utf-8")
+            (srv / "mods" / "my_mod" / "cache").mkdir(parents=True)
+            (srv / "mods" / "my_mod" / "cache" / "config.json").write_text("{}", encoding="utf-8")
+            (srv / "mods" / "my_mod" / "logs").mkdir(parents=True)
+            (srv / "mods" / "my_mod" / "logs" / "mod.txt").write_text("keep\n", encoding="utf-8")
+
+            m = sync_manifest.build_manifest(srv)
+            self.assertNotIn("cache/skip.bin", m["files"])
+            self.assertNotIn("logs/latest.log", m["files"])
+            self.assertIn("mods/my_mod/cache/config.json", m["files"])
+            self.assertIn("mods/my_mod/logs/mod.txt", m["files"])
+
+    def test_post_stop_aborts_cloud_push_when_mark_stopped_rejected(self):
+        from utils import cli_cluster
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp) / "srv"
+            srv.mkdir()
+            cfg = {
+                "enabled": True,
+                "node_id": "host-a",
+                "node_name": "HostA",
+                "server_dir": str(srv),
+                "backups_dir": str(Path(tmp) / "bkp"),
+                "cloud_coordinator_url": "https://worker.example",
+                "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=1",
+                "cluster_secret": "s" * 64,
+                "cluster_id": "cid-1",
+                "mc_port": 25565,
+            }
+            old_state_env = os.environ.get("MC_CLUSTER_STATE_DIR")
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(Path(tmp) / "state")
+            try:
+                save_ownership({"cluster_id": "cid-1", "owner_id": "host-a", "epoch": 4})
+                with mock.patch.object(mc_cli, "inspect_minecraft_runtime", return_value={"running": False}), \
+                     mock.patch.object(mc_cli, "mark_cloud_stopped", return_value=(False, "Not owner", {"owner_id": "host-b", "owner_name": "HostB", "epoch": 7})), \
+                     mock.patch.object(mc_cli, "push_server_to_cloud") as mock_push, \
+                     mock.patch("sys.stderr", new_callable=io.StringIO):
+                    rc = cli_cluster.cmd_post_stop(cfg)
+                self.assertEqual(rc, 1)
+                mock_push.assert_not_called()
+            finally:
+                if old_state_env is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_state_env
+
+    def test_corrupt_state_files_fail_closed_concurrent_writes_and_permissions(self):
+        from utils import cluster_state
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = os.environ.get("MC_CLUSTER_STATE_DIR")
+            os.environ["MC_CLUSTER_STATE_DIR"] = tmp
+            try:
+                save_cluster_config({"enabled": True, "cluster_id": "c1", "cluster_secret": "x" * 64, "voicechat_port": 0})
+                cfg_loaded = load_cluster_config()
+                self.assertEqual(cfg_loaded["voicechat_port"], 0)
+                if os.name != "nt":
+                    mode = os.stat(cluster_state.cluster_config_path()).st_mode & 0o777
+                    self.assertEqual(mode, 0o600)
+
+                # Concurrent saves from multiple threads must not raise FileNotFoundError
+                errors: list[Exception] = []
+                def writer(idx: int) -> None:
+                    try:
+                        for j in range(15):
+                            save_ownership({"cluster_id": "c1", "owner_id": f"h{idx}", "epoch": j + 1})
+                    except Exception as exc:
+                        errors.append(exc)
+                threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+
+                # Corrupt ownership file must fail closed
+                cluster_state.cluster_ownership_path().write_text("{corrupt", encoding="utf-8")
+                with self.assertRaises(cluster_state.CorruptStateError):
+                    cluster_state.load_ownership(cfg_loaded)
+
+                # Corrupt config file with invalid mc_port still allows 'help', blocks operational cmds
+                cluster_state.cluster_config_path().write_text('{"mc_port": "abc", "enabled": true}', encoding="utf-8")
+                cfg_bad_port = load_cluster_config()
+                self.assertEqual(cfg_bad_port["mc_port"], 25565)
+                cluster_state.cluster_config_path().write_text("{bad json", encoding="utf-8")
+                with mock.patch("sys.stderr", new_callable=io.StringIO), mock.patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(mc_cli.main(["help"]), 0)
+                    self.assertEqual(mc_cli.main(["status"]), 1)
+            finally:
+                if old_state is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_state
+
+    def test_handover_prepare_blocks_third_host_while_transferring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = os.environ.get("MC_CLUSTER_STATE_DIR")
+            os.environ["MC_CLUSTER_STATE_DIR"] = tmp
+            try:
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "cid-1",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": tmp,
+                    "backups_dir": tmp,
+                }
+                save_ownership({
+                    "cluster_id": "cid-1",
+                    "owner_id": "host-a",
+                    "epoch": 2,
+                    "transfer_state": "transferring",
+                    "transfer_id": "tid-b",
+                    "pending_new_owner": "host-b",
+                })
+                code, resp = handover.handle_handover_prepare(cfg, {"requester_id": "host-c", "requester_name": "HostC"})
+                self.assertEqual(code, 409)
+                self.assertIn("host-b", resp["msg"])
+            finally:
+                if old_state is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_state
+
+    @unittest.skipIf(os.name == "nt", "Linux bash updater tested on ubuntu-latest")
+    def test_update_sh_running_inside_repo_install_rolls_back_broken_git_pull(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        up_sh = repo_root / "update.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_bare = root / "remote.git"
+            work_src = root / "work_src"
+            share = root / "share"
+            state = root / "state"
+            lbin = root / "bin"
+            utmp = root / "tmp"
+            lbin.mkdir(parents=True)
+            utmp.mkdir(parents=True)
+            (state / "mc-host-manager").mkdir(parents=True)
+            (state / "mc-host-manager" / "cluster_config.json").write_text('{"node_id":"g2"}', encoding="utf-8")
+
+            work_src.mkdir()
+            (work_src / "utils").mkdir()
+            (work_src / "linux").mkdir()
+            (work_src / "utils" / "cluster_state.py").write_text("OK = True\n", encoding="utf-8")
+            (work_src / "mc_cli.py").write_text("print('good')\n", encoding="utf-8")
+            (work_src / "mc_agent.py").write_text("GOOD = 'v1'\n", encoding="utf-8")
+            (work_src / "linux" / "mcserver").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            shutil.copy2(up_sh, work_src / "update.sh")
+
+            subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "config", "user.name", "T"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "commit", "-m", "v1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "remote", "add", "origin", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            installed_repo = share / "mc-host-manager" / "repo"
+            installed_repo.parent.mkdir(parents=True)
+            subprocess.run(["git", "clone", "-b", "main", str(remote_bare), str(installed_repo)], check=True, capture_output=True)
+
+            (work_src / "mc_agent.py").write_text("def broken(:\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_src), "commit", "-am", "broken"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "push", "origin", "main"], check=True, capture_output=True)
+
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "XDG_DATA_HOME": str(share),
+                "XDG_STATE_HOME": str(state),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "MCH_LOCAL_BIN": str(lbin),
+                "TMPDIR": str(utmp),
+            }
+            (root / "home").mkdir()
+            # Run update.sh located INSIDE installed_repo directly!
+            r = subprocess.run(["bash", str(installed_repo / "update.sh"), "--no-restart"], env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual((installed_repo / "mc_agent.py").read_text(encoding="utf-8"), "GOOD = 'v1'\n")
+
+    def test_duckdns_cli_invite_sync_and_provider_updates(self):
+        from utils import providers_win
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_a = root / "state_a"
+            st_b = root / "state_b"
+            srv_a = root / "srv_a"
+            bkp_a = root / "bkp_a"
+            srv_b = root / "srv_b"
+            bkp_b = root / "bkp_b"
+            for d in (st_a, st_b, srv_a, bkp_a, srv_b, bkp_b):
+                d.mkdir(parents=True)
+
+            old_env = os.environ.get("MC_CLUSTER_STATE_DIR")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_a)
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "ddns-smp",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "cluster_secret": "s" * 64,
+                    "server_dir": str(srv_a),
+                    "backups_dir": str(bkp_a),
+                    "mc_port": 25565,
+                    "voicechat_port": 0,
+                })
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(mc_cli.main(["domain", "set", "My-SMP.duckdns.org", "tok-abc"]), 0)
+                cfg_a = load_cluster_config()
+                self.assertEqual(cfg_a["duckdns_domain"], "my-smp.duckdns.org")
+                self.assertEqual(cfg_a["duckdns_token"], "tok-abc")
+
+                # Tailscale provider triggers DuckDNS update with Tailscale IP
+                with mock.patch.object(providers_win, "collect_tailscale_info", return_value={"connected": True, "ipv4": "100.77.88.99"}), \
+                     mock.patch.object(providers_win, "update_duckdns_record", return_value=(True, "Updated my-smp.duckdns.org -> 100.77.88.99")) as mock_ddns:
+                    res = providers_win.WindowsProviderManager().apply_providers(cfg_a, ["tailscale"])
+                mock_ddns.assert_called_once_with("my-smp", "tok-abc", "100.77.88.99")
+                self.assertEqual(res["addresses"].get("duckdns"), "my-smp.duckdns.org")
+
+                # Playit-only cleanly skips DuckDNS (does not call update)
+                mgr = providers_win.WindowsProviderManager()
+                with mock.patch.object(mgr, "start_playit", return_value=(True, "abc.ply.gg:12345")), \
+                     mock.patch.object(providers_win, "resolve_playit_join_endpoints", return_value={"playit": "abc.ply.gg:12345", "playit_ip": "1.2.3.4:12345"}), \
+                     mock.patch.object(providers_win, "update_duckdns_record") as mock_ddns_skip:
+                    mgr.playit_address = "abc.ply.gg:12345"
+                    res_pl = mgr.apply_providers(cfg_a, ["playit"])
+                mock_ddns_skip.assert_not_called()
+                self.assertTrue(res_pl["results"]["duckdns"]["skipped"])
+
+                # Universal invite carries DuckDNS domain & token to joining friend B (and missing secret token fails cleanly)
+                buf_inv = io.StringIO()
+                with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                     mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.1:7842"]), \
+                     mock.patch("sys.stdout", buf_inv):
+                    self.assertEqual(mc_cli.main(["pair-init", "--invite"]), 0)
+                tok = next(ln.strip().split('"')[1] for ln in buf_inv.getvalue().splitlines() if "MCHOST-PAIR-v1:" in ln)
+
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_b)
+                with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                     mock.patch.object(mc_cli, "query_peer_status", return_value=(False, "off", {})), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(mc_cli.main(["pair-join", tok, "--my-id", "host-b", "--my-name", "HostB"]), 0)
+                cfg_b = load_cluster_config()
+                self.assertEqual(cfg_b["duckdns_domain"], "my-smp.duckdns.org")
+                self.assertEqual(cfg_b["duckdns_token"], "tok-abc")
+                self.assertEqual(cfg_b["voicechat_port"], 0)
+
+                # Token missing cluster_secret fails cleanly with rc=1 instead of KeyError
+                import base64 as _b64
+                bad_tok = "MCHOST-PAIR-v1:" + _b64.urlsafe_b64encode(json.dumps({"cluster_id": "x"}).encode()).decode("ascii")
+                with mock.patch("sys.stderr", new_callable=io.StringIO):
+                    self.assertEqual(mc_cli.main(["pair-join", bad_tok]), 1)
+
+                # Agent stop & failed initial cloud rollback tests
+                with mock.patch.object(mc_cli, "_agent_alive", side_effect=[True, False]), \
+                     mock.patch.object(mc_cli, "_local_post", return_value=(200, {"ok": True})) as mock_shut, \
+                     mock.patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(mc_cli.main(["agent", "stop"]), 0)
+                mock_shut.assert_called_once()
+            finally:
+                if old_env is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_env
+
+    def test_failed_initial_cloud_start_preserves_local_owner_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_env = os.environ.get("MC_CLUSTER_STATE_DIR")
+            os.environ["MC_CLUSTER_STATE_DIR"] = tmp
+            try:
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "cid-1",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "cloud_coordinator_url": "https://w.example",
+                    "cloud_blob_sas_url": "https://a.blob.core.windows.net/c?sv=1",
+                    "cluster_secret": "s" * 64,
+                }
+                with mock.patch.object(mc_cli, "abort_cloud_start", return_value=(True, "aborted", {"epoch": 0, "owner_id": ""})):
+                    cli_lifecycle._rollback_failed_cloud_start(cfg)
+                own_after = handover.load_ownership(cfg)
+                self.assertEqual(own_after["owner_id"], "host-a")
+            finally:
+                if old_env is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_env
+
+
 if __name__ == "__main__":
     unittest.main()

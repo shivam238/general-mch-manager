@@ -353,10 +353,19 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
             if c.cloud_configured(cfg):
                 c._set_local_operation(cfg, "pushing_cloud", "Uploading updated server to Cloud")
                 try:
-                    ok_ms, _msg_ms, cs_stopped = c.mark_cloud_stopped(cfg)
+                    ok_ms, msg_ms, cs_stopped = c.mark_cloud_stopped(cfg)
+                    if not ok_ms:
+                        if isinstance(cs_stopped, dict) and cs_stopped.get("owner_id"):
+                            own["owner_id"] = str(cs_stopped.get("owner_id") or "")
+                            own["owner_name"] = str(cs_stopped.get("owner_name") or own["owner_id"])
+                            if cs_stopped.get("epoch") is not None:
+                                own["epoch"] = int(cs_stopped["epoch"])
+                            c.save_ownership(own)
+                        print(f"[FAIL] Refusing Cloud push: could not mark host stopped in Cloud ({msg_ms}).", file=sys.stderr)
+                        return 1
                     exp_ep = (
                         int(cs_stopped["epoch"])
-                        if (ok_ms and isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None)
+                        if (isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None)
                         else None
                     )
                     if not c.ui_is_live():

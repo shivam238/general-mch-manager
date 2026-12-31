@@ -128,7 +128,9 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
         "server_jar": cfg.get("server_jar", ""),
         "mc_port": int(cfg.get("mc_port") or 25565),
-        "voicechat_port": int(cfg.get("voicechat_port") or 24454),
+        "voicechat_port": (0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)),
+        "duckdns_domain": str(cfg.get("duckdns_domain") or ""),
+        "duckdns_token": str(cfg.get("duckdns_token") or ""),
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
@@ -174,6 +176,13 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         print(f"[FAIL] Invalid pairing token: {e}", file=sys.stderr)
         return 1
 
+    if not str(payload.get("cluster_secret") or "").strip():
+        print("[FAIL] Invalid pairing token: missing 'cluster_secret'.", file=sys.stderr)
+        return 1
+    if not str(payload.get("initial_owner_id") or "").strip():
+        print("[FAIL] Invalid pairing token: missing 'initial_owner_id'.", file=sys.stderr)
+        return 1
+
     token_cid = str(payload.get("cluster_id") or cfg["cluster_id"])
     existing_profs = c.list_server_profiles()
     if (
@@ -213,6 +222,9 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
     cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
     cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
+    if payload.get("duckdns_domain") and payload.get("duckdns_token"):
+        cfg["duckdns_domain"] = str(payload["duckdns_domain"]).strip().lower()
+        cfg["duckdns_token"] = str(payload["duckdns_token"]).strip()
     cfg["node_id"] = my_id
     cfg["node_name"] = my_name
     cfg["agent_port"] = port

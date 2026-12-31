@@ -11,6 +11,7 @@ from typing import Any
 
 from utils import backup_manager
 from utils.cluster_state import (
+    CorruptStateError,
     LOCAL_TOKEN_HEADER,
     append_history,
     cluster_mutex,
@@ -579,13 +580,21 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             _send_json(handler, {"ok": False, "msg": "Invalid JSON body"}, code=400)
             return True
 
-        cfg = load_cluster_config()
+        try:
+            cfg = load_cluster_config()
+        except CorruptStateError as exc:
+            _send_json(handler, {"ok": False, "msg": str(exc)}, code=500)
+            return True
 
         if path == "/v1/local/start":
             with _local_op_lock:
                 providers = list(body.get("providers") or [])
                 with cluster_mutex(timeout_seconds=15.0):
-                    own = load_ownership(cfg)
+                    try:
+                        own = load_ownership(cfg)
+                    except CorruptStateError as exc:
+                        _send_json(handler, {"ok": False, "msg": str(exc)}, code=500)
+                        return True
                     if cfg.get("enabled") and own.get("owner_id") != cfg["node_id"]:
                         _send_json(handler, {"ok": False, "msg": f"Cannot start: owner is {own.get('owner_id')}"}, code=409)
                         return True
@@ -620,7 +629,12 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     )
                     # Apply optional local voice_host override if configured in machine-local providers
                     java_args = f"-Xms{cfg.get('min_ram', '1536M')} -Xmx{cfg.get('max_ram', '3584M')} -XX:+UseG1GC"
-                    ok_s, msg_s = mc_server.start(server_dir, cfg.get("server_jar", "fabric-server-launch.jar"), java_args)
+                    ok_s, msg_s = mc_server.start(
+                        server_dir,
+                        cfg.get("server_jar", "fabric-server-launch.jar"),
+                        java_args,
+                        java_bin=str(cfg.get("java_bin") or ""),
+                    )
                     if not ok_s:
                         _send_json(handler, {"ok": False, "msg": msg_s}, code=500)
                         return True

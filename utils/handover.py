@@ -212,8 +212,13 @@ def handle_handover_prepare(
                 except Exception:
                     pass
 
-        if own.get("transfer_state") not in ("idle", "preparing", "transferring"):
-            return 409, {"ok": False, "msg": f"Busy transfer state: {own.get('transfer_state')}", "ownership": own}
+        cur_tstate = str(own.get("transfer_state") or "idle")
+        if cur_tstate != "idle":
+            return 409, {
+                "ok": False,
+                "msg": f"Handover already in progress ({cur_tstate} for '{own.get('pending_new_owner') or '?'}'). Wait for it to finish or abort.",
+                "ownership": own,
+            }
 
         transfer_id = requested_tid or f"xfer-{int(time.time())}-{uuid.uuid4().hex[:8]}"
         own["transfer_state"] = "preparing"

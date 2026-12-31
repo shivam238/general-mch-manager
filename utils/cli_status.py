@@ -115,6 +115,8 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
             print(f"  Join (Tailscale):    {h_addrs['tailscale']}")
         if h_addrs.get("voicechat_tailscale"):
             print(f"  Voice Chat (TS):     {h_addrs['voicechat_tailscale']}")
+        if h_addrs.get("duckdns"):
+            print(f"  Join (Domain/DDNS):  {h_addrs['duckdns']}")
         if h_addrs.get("azure"):
             print(f"  Join (Azure):        {h_addrs['azure']}")
         if active_host["is_self"] and h_addrs.get("lan"):

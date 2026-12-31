@@ -112,6 +112,8 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
         if ts.get("ipv4"):
             print(f"  Tailscale:         {ts['ipv4']}:{mc_port}")
             print(f"  Voice Chat (TS):   {ts['ipv4']}:{vc_port} (UDP)")
+    if addrs.get("duckdns"):
+        print(f"  Domain (DDNS):     {addrs['duckdns']}")
     if "azure" in providers and addrs.get("azure"):
         print(f"  Relay/Azure:       {addrs['azure']}")
     print()
@@ -130,10 +132,14 @@ def _rollback_failed_cloud_start(cfg: dict[str, Any]) -> None:
     try:
         with c.cluster_mutex(timeout_seconds=5.0):
             own = c.load_ownership(cfg)
-            if isinstance(st, dict) and st.get("epoch"):
-                own["epoch"] = int(st.get("epoch") or own.get("epoch") or 1)
-                own["owner_id"] = str(st.get("owner_id") or "")
-                own["owner_name"] = str(st.get("owner_name") or own["owner_id"])
+            if isinstance(st, dict) and st.get("epoch") is not None:
+                own["epoch"] = max(1, int(st.get("epoch") or own.get("epoch") or 1))
+                if str(st.get("owner_id") or "").strip():
+                    own["owner_id"] = str(st["owner_id"]).strip()
+                    own["owner_name"] = str(st.get("owner_name") or own["owner_id"])
+                elif int(st.get("epoch") or 0) == 0:
+                    own["owner_id"] = str(cfg.get("node_id") or "")
+                    own["owner_name"] = str(cfg.get("node_name") or own["owner_id"])
                 own["last_manifest_sha256"] = str(st.get("manifest_sha256") or "")
             own["mc_state"] = "stopped"
             own["transfer_state"] = "idle"

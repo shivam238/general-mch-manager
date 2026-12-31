@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -25,6 +27,8 @@ SYNC_EXCLUDE_DIRS = {
     ".git",
     "__pycache__",
 }
+
+SYNC_EXCLUDE_ANY_DEPTH_DIRS = {".git", "__pycache__"}
 
 SYNC_EXCLUDE_FILES = {
     "start.sh",
@@ -61,8 +65,10 @@ def is_excluded_rel(rel_parts: tuple[str, ...], is_dir: bool = False) -> bool:
         for pref in SYNC_EXCLUDE_PREFIXES:
             if part.startswith(pref):
                 return True
+        if idx == 0 and (part in SYNC_EXCLUDE_DIRS or low in SYNC_EXCLUDE_DIRS):
+            return True
         if idx < len(rel_parts) - 1 or is_dir:
-            if part in SYNC_EXCLUDE_DIRS or low in SYNC_EXCLUDE_DIRS:
+            if part in SYNC_EXCLUDE_ANY_DEPTH_DIRS or low in SYNC_EXCLUDE_ANY_DEPTH_DIRS:
                 return True
     if not is_dir:
         name = rel_parts[-1]
@@ -83,36 +89,70 @@ def validate_rel_posix(rel_posix: str) -> Path:
     return p
 
 
+def _world_dir_names(root: Path) -> set[str]:
+    level_name = "world"
+    prop_path = root / "server.properties"
+    if prop_path.is_file():
+        try:
+            for line in prop_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "=" in line and not line.strip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    if k.strip() == "level-name" and v.strip():
+                        level_name = v.strip()
+                        break
+        except OSError:
+            pass
+    return {level_name, f"{level_name}_nether", f"{level_name}_the_end", "world", "world_nether", "world_the_end"}
+
+
 def _scan_persistent_stats(root: Path) -> tuple[list[tuple[str, str, int, int]], list[str]]:
     """Fast os.scandir traversal returning (full_path, rel_posix, size, mtime_ns) and sorted empty_dirs."""
     entries: list[tuple[str, str, int, int]] = []
     empty_dirs: list[str] = []
+    world_names = _world_dir_names(root)
+    seen_inodes: set[tuple[int, int]] = set()
+    try:
+        st_root = os.stat(root)
+        seen_inodes.add((int(st_root.st_dev), int(st_root.st_ino)))
+    except OSError:
+        pass
     stack: list[tuple[str, tuple[str, ...]]] = [(str(root), ())]
 
     while stack:
         cur_dir, rel_parts = stack.pop()
         subdirs: list[tuple[str, str, tuple[str, ...]]] = []
         cur_files: list[tuple[str, str, int, int]] = []
-        try:
-            with os.scandir(cur_dir) as it:
-                for de in it:
-                    try:
-                        if de.is_symlink():
-                            continue
-                        name = de.name
-                        child_parts = rel_parts + (name,)
-                        if de.is_dir(follow_symlinks=False):
-                            if not is_excluded_rel(child_parts, is_dir=True):
-                                subdirs.append((name, de.path, child_parts))
-                        elif de.is_file(follow_symlinks=False):
-                            if not is_excluded_rel(child_parts, is_dir=False):
-                                st = de.stat(follow_symlinks=False)
-                                mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
-                                cur_files.append((name, de.path, int(st.st_size), mtime_ns))
-                    except OSError:
-                        continue
-        except OSError:
-            continue
+        with os.scandir(cur_dir) as it:
+            for de in it:
+                name = de.name
+                child_parts = rel_parts + (name,)
+                if de.is_symlink():
+                    # Follow valid symlinked world directories; reject broken world symlinks & ignore file symlinks.
+                    if not rel_parts and name in world_names:
+                        if not de.is_dir(follow_symlinks=True):
+                            raise RuntimeError(f"World directory '{name}' is a broken symlink: {de.path}")
+                        st_d = de.stat(follow_symlinks=True)
+                        ino_key = (int(st_d.st_dev), int(st_d.st_ino))
+                        if ino_key not in seen_inodes:
+                            seen_inodes.add(ino_key)
+                            subdirs.append((name, de.path, child_parts))
+                    continue
+                try:
+                    if de.is_dir(follow_symlinks=False):
+                        if not is_excluded_rel(child_parts, is_dir=True):
+                            st_d = de.stat(follow_symlinks=False)
+                            ino_key = (int(st_d.st_dev), int(st_d.st_ino))
+                            if ino_key in seen_inodes:
+                                continue
+                            seen_inodes.add(ino_key)
+                            subdirs.append((name, de.path, child_parts))
+                    elif de.is_file(follow_symlinks=False):
+                        if not is_excluded_rel(child_parts, is_dir=False):
+                            st = de.stat(follow_symlinks=False)
+                            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+                            cur_files.append((name, de.path, int(st.st_size), mtime_ns))
+                except OSError:
+                    continue
 
         subdirs.sort(key=lambda x: x[0])
         cur_files.sort(key=lambda x: x[0])
@@ -157,7 +197,7 @@ def load_manifest_cache(cache_path: str | Path) -> dict[str, Any] | None:
 def save_manifest_cache(cache_path: str | Path, manifest: dict[str, Any]) -> None:
     p = Path(cache_path).expanduser()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
     try:
         tmp.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
         os.replace(tmp, p)
@@ -422,24 +462,11 @@ def compute_sync_plan(
         to_download.sort(key=lambda x: x["path"])
         unchanged.sort()
 
-    to_delete: list[str] = []
-    for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
-        cur_p = Path(cur_root)
-        rel_root = cur_p.relative_to(root)
-        dirs[:] = [
-            d for d in sorted(dirs)
-            if not (cur_p / d).is_symlink() and not is_excluded_rel(rel_root.parts + (d,), is_dir=True)
-        ]
-        for fn in sorted(files):
-            fp = cur_p / fn
-            if fp.is_symlink() or not fp.is_file():
-                continue
-            rel_parts = rel_root.parts + (fn,)
-            if is_excluded_rel(rel_parts, is_dir=False):
-                continue
-            rel_posix = "/".join(rel_parts)
-            if rel_posix not in remote_files:
-                to_delete.append(rel_posix)
+    local_entries, _ = _scan_persistent_stats(root)
+    to_delete: list[str] = [
+        rel_posix for _, rel_posix, _, _ in local_entries
+        if rel_posix not in remote_files
+    ]
 
     return {
         "to_download": to_download,
