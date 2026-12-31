@@ -3617,6 +3617,14 @@ class PauseAndResumeTests(unittest.TestCase):
         ):
             self.assertEqual(cli_lifecycle._prompt_mode_and_providers(), ("crossplay", ["tailscale"]))
 
+        # Release installer auto-sync workflow keeps passmyworld-linux.sh / passmyworld-windows.bat fresh
+        wf_sync = (root / ".github" / "workflows" / "sync-release-installers.yml").read_text(encoding="utf-8")
+        self.assertIn("update.sh", wf_sync)
+        self.assertIn("update.bat", wf_sync)
+        self.assertIn("passmyworld-linux.sh", wf_sync)
+        self.assertIn("passmyworld-windows.bat", wf_sync)
+        self.assertIn("gh release upload", wf_sync)
+
 
 if __name__ == "__main__":
     unittest.main()

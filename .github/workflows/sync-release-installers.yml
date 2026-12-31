@@ -1,0 +1,62 @@
+name: Sync Release Installers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "update.sh"
+      - "update.bat"
+      - ".github/workflows/sync-release-installers.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-installers:
+    name: Update Latest GitHub Release Installers
+    runs-on: ubuntu-latest
+    if: github.repository == 'shivam238/passmyworld-cli'
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Validate scripts and run unit tests
+        run: |
+          bash -n update.sh
+          python - <<'PY'
+          from pathlib import Path
+          raw = Path("update.bat").read_bytes()
+          assert b"\r\n" in raw, "update.bat missing CRLF"
+          assert b"\n" not in raw.replace(b"\r\n", b""), "update.bat contains bare LF"
+          PY
+          python -m pip install -r requirements.txt pytest pytest-xdist
+          python -m pytest -n auto --dist load tests
+
+      - name: Upload passmyworld-linux.sh and passmyworld-windows.bat to latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$(gh release list --limit 1 --json tagName -q '.[0].tagName')"
+          if [ -z "$TAG" ]; then
+            echo "[FAIL] No existing GitHub release found to update."
+            exit 1
+          fi
+          TMP_REL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_REL"' EXIT
+          cp update.sh "$TMP_REL/passmyworld-linux.sh"
+          cp update.bat "$TMP_REL/passmyworld-windows.bat"
+          chmod +x "$TMP_REL/passmyworld-linux.sh"
+          gh release upload "$TAG" "$TMP_REL/passmyworld-linux.sh" "$TMP_REL/passmyworld-windows.bat" --clobber
+          echo "[OK] Synced passmyworld-linux.sh and passmyworld-windows.bat on release $TAG."
