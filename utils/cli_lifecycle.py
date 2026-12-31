@@ -437,6 +437,12 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
         print("[FAIL] Usage: mcserver backup [all]", file=sys.stderr)
         return 2
 
+    srv_raw = str(cfg.get("server_dir") or "").strip()
+    srv_dir = Path(srv_raw).expanduser() if srv_raw else None
+    if srv_dir is None or not srv_dir.is_dir():
+        print(f"[FAIL] Server directory not found: {srv_raw or '(unset)'}", file=sys.stderr)
+        return 1
+
     rt = c.inspect_minecraft_runtime(
         cfg["server_dir"],
         server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
@@ -449,18 +455,22 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
     if not c.ui_is_live():
         lbl_hdr = "FULL BACKUP" if mode == "full" else "INCREMENTAL BACKUP"
         print(f"\n========== {lbl_hdr} ==========")
-    res, bkp_s = c.run_with_progress_box(
-        "MC SERVER • FULL BACKUP" if mode == "full" else "MC SERVER • BACKUP",
-        lambda cb: c.backup_manager.create_smart_backup(
-            cfg["server_dir"],
-            cfg["backups_dir"],
-            mode=mode,
-            keep=int(cfg.get("backup_retention", 10)),
-            progress_cb=cb,
-            cluster_id=str(cfg.get("cluster_id") or ""),
-        ),
-        label="Full Archive" if mode == "full" else "Diff Archive",
-    )
+    try:
+        res, bkp_s = c.run_with_progress_box(
+            "MC SERVER • FULL BACKUP" if mode == "full" else "MC SERVER • BACKUP",
+            lambda cb: c.backup_manager.create_smart_backup(
+                cfg["server_dir"],
+                cfg["backups_dir"],
+                mode=mode,
+                keep=int(cfg.get("backup_retention", 10)),
+                progress_cb=cb,
+                cluster_id=str(cfg.get("cluster_id") or ""),
+            ),
+            label="Full Archive" if mode == "full" else "Diff Archive",
+        )
+    except Exception as exc:
+        print(f"[FAIL] Backup failed: {exc}", file=sys.stderr)
+        return 1
     kind = str(res.get("kind") or "")
     arc = res.get("archive")
     if kind == "unchanged":

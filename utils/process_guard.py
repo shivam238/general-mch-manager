@@ -274,8 +274,8 @@ def wait_for_minecraft_stopped(
     timeout_seconds: float = 180.0,
     poll_interval: float = 0.5,
 ) -> tuple[bool, dict[str, Any]]:
-    """Block until Java process(es), tmux session, and TCP port have ALL completely exited."""
-    deadline = time.monotonic() + max(5.0, float(timeout_seconds))
+    """Block until Java process(es), tmux session, TCP port, and tracked runner PID have all exited."""
+    deadline = time.monotonic() + max(0.2, float(timeout_seconds))
     last_state: dict[str, Any] = {}
     while time.monotonic() < deadline:
         last_state = inspect_minecraft_runtime(
@@ -284,7 +284,7 @@ def wait_for_minecraft_stopped(
             tmux_session=tmux_session,
             mc_port=mc_port,
         )
-        if not last_state["java_pids"] and not last_state["tmux_session"] and not last_state["tcp_port_open"]:
+        if not last_state["running"]:
             return True, last_state
         time.sleep(poll_interval)
     last_state = inspect_minecraft_runtime(
@@ -293,5 +293,4 @@ def wait_for_minecraft_stopped(
         tmux_session=tmux_session,
         mc_port=mc_port,
     )
-    ok = not last_state["java_pids"] and not last_state["tmux_session"] and not last_state["tcp_port_open"]
-    return ok, last_state
+    return not last_state["running"], last_state

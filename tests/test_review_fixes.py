@@ -1095,6 +1095,66 @@ console.log('WORKER_PER_CLUSTER_SECRETS_OK');
             self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
             self.assertIn("WORKER_PER_CLUSTER_SECRETS_OK", res.stdout)
 
+    def test_backup_command_returns_clean_error_when_server_dir_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_srv = root / "missing-server"
+            bkp = root / "backups"
+            bkp.mkdir()
+            cfg = {
+                "server_dir": str(missing_srv),
+                "backups_dir": str(bkp),
+                "mc_port": 25565,
+            }
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc = cli_lifecycle.cmd_win_backup(cfg, [])
+            self.assertEqual(rc, 1)
+            self.assertIn("Server directory not found", err_buf.getvalue())
+
+    def test_wait_for_minecraft_stopped_agrees_with_runner_pid_runtime_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = Path(tmp)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_free:
+                s_free.bind(("127.0.0.1", 0))
+                free_port = s_free.getsockname()[1]
+
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+            try:
+                (srv / ".mc-runner.pid").write_text(str(proc.pid), encoding="utf-8")
+                rt_up = process_guard.inspect_minecraft_runtime(srv, server_jar="none.jar", tmux_session="", mc_port=free_port)
+                self.assertTrue(rt_up["running"])
+                self.assertTrue(rt_up["runner_alive"])
+
+                ok_while_alive, rt_mid = process_guard.wait_for_minecraft_stopped(
+                    srv,
+                    server_jar="none.jar",
+                    tmux_session="",
+                    mc_port=free_port,
+                    timeout_seconds=0.35,
+                    poll_interval=0.05,
+                )
+                self.assertFalse(ok_while_alive, "Must not report stopped while runner_alive=True")
+                self.assertTrue(rt_mid["running"])
+
+                proc.terminate()
+                proc.wait(timeout=5)
+
+                ok_after_exit, rt_down = process_guard.wait_for_minecraft_stopped(
+                    srv,
+                    server_jar="none.jar",
+                    tmux_session="",
+                    mc_port=free_port,
+                    timeout_seconds=2.0,
+                    poll_interval=0.05,
+                )
+                self.assertTrue(ok_after_exit)
+                self.assertFalse(rt_down["running"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
