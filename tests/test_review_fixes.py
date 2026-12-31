@@ -3386,6 +3386,72 @@ class PauseAndResumeTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 1)
                 self.assertIn("PAUSED", res.stderr)
 
+    def test_interactive_launcher_menu_options_navigation_and_launchers(self):
+        from utils import tui
+
+        root = Path(__file__).resolve().parent.parent
+        # Non-interactive terminal fails cleanly instead of blocking
+        with mock.patch("mc_cli.ui_is_live", return_value=False):
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                self.assertEqual(cli_lifecycle.cmd_menu({}), 1)
+            self.assertIn("interactive terminal", err_buf.getvalue())
+
+        # State-specific menu options
+        stopped_kind, stopped_opts = cli_lifecycle._build_menu_options({}, {"mc_state": "stopped"}, {"running": False})
+        self.assertEqual(stopped_kind, "stopped")
+        self.assertIn("on", [k for k, _, _ in stopped_opts])
+        self.assertIn("handover", [k for k, _, _ in stopped_opts])
+
+        running_kind, running_opts = cli_lifecycle._build_menu_options({}, {"mc_state": "running"}, {"running": True})
+        self.assertEqual(running_kind, "running")
+        self.assertEqual([k for k, _, _ in running_opts[:4]], ["pause", "pause_force", "off", "restart"])
+
+        paused_kind, paused_opts = cli_lifecycle._build_menu_options({}, {"mc_state": "paused", "paused_force": False}, {"running": False})
+        self.assertEqual(paused_kind, "paused")
+        self.assertIn("resume", [k for k, _, _ in paused_opts])
+        self.assertIn("pause_force", [k for k, _, _ in paused_opts])
+
+        # prompt_menu_tui arrow / digit navigation & confirm
+        keys = iter(["DOWN", "DOWN", "ENTER"])
+        with (
+            mock.patch("utils.tui.ui_is_live", return_value=True),
+            mock.patch("utils.tui.read_key", side_effect=lambda timeout=None: next(keys)),
+            mock.patch("utils.tui._terminal_cbreak"),
+            mock.patch("utils.tui._hidden_cursor"),
+            mock.patch("utils.tui._redraw_lines", return_value=5),
+            mock.patch("utils.tui._clear_drawn_lines"),
+        ):
+            picked = tui.prompt_menu_tui(
+                "TEST MENU",
+                [("a", "Alpha", "desc a"), ("b", "Beta", "desc b"), ("c", "Gamma", "desc c")],
+            )
+        self.assertEqual(picked, "c")
+
+        # cmd_menu dispatches 'pause' then 'shell' (returns MENU_EXIT_SHELL = 20)
+        fake_cfg = {"cluster_id": "test-smp", "node_id": "host-a", "node_name": "HostA", "mc_port": 25565, "server_dir": "/tmp/srv"}
+        choices = iter(["pause", "shell"])
+        with (
+            mock.patch("mc_cli.ui_is_live", return_value=True),
+            mock.patch("mc_cli.load_cluster_config", return_value=fake_cfg),
+            mock.patch("mc_cli.load_ownership", return_value={"mc_state": "running", "owner_name": "HostA"}),
+            mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": True}),
+            mock.patch("mc_cli.prompt_menu_tui", side_effect=lambda *_a, **_kw: next(choices)),
+            mock.patch("mc_cli.cmd_win_pause", return_value=0) as mock_pause,
+            mock.patch("utils.cli_lifecycle._pause_before_menu"),
+        ):
+            rc_menu = cli_lifecycle.cmd_menu(fake_cfg)
+        self.assertEqual(rc_menu, cli_lifecycle.MENU_EXIT_SHELL)
+        mock_pause.assert_called_once()
+
+        # Both OS launchers invoke `mcserver menu` and handle exit code 20 shell fallback
+        sh_txt = (root / "linux" / "passmyworld-launch.sh").read_text(encoding="utf-8")
+        cmd_txt = (root / "windows" / "passmyworld-launch.cmd").read_text(encoding="utf-8")
+        self.assertIn('"$MC" menu', sh_txt)
+        self.assertIn("menu_rc != 20", sh_txt)
+        self.assertIn('call "%PMW_MC%" menu', cmd_txt)
+        self.assertIn('"20"', cmd_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

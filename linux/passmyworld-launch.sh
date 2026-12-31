@@ -33,7 +33,13 @@ if [[ -x "$MC" ]]; then
             fi
         fi
     fi
-    "$MC" status || true
+    set +e
+    "$MC" menu
+    menu_rc=$?
+    set -e
+    if (( menu_rc != 20 )); then
+        exit "$menu_rc"
+    fi
 else
     echo "[FAIL] mcserver not found at $MC"
 fi

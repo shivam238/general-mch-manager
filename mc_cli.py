@@ -40,10 +40,11 @@ from utils.cli_lifecycle import (
     _prompt_providers,
     _rollback_failed_cloud_start,
     _stop_systemd_playit_if_needed,
+    cmd_launch_check,
+    cmd_menu,
     cmd_restart,
     cmd_self_uninstall,
     cmd_self_update,
-    cmd_launch_check,
     cmd_win_backup,
     cmd_win_console,
     cmd_win_off,
@@ -149,6 +150,7 @@ from utils.tui import (
     print_help_box,
     print_startup_summary,
     print_status_box,
+    prompt_menu_tui,
     prompt_mode_tui,
     prompt_providers_tui,
     resolve_active_host_info,
@@ -459,7 +461,7 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
                 pass
         return 0
 
-    if cmd in ("on", "start", "resume", "status", "backup", "restore", "sync-push", "cloud-seed"):
+    if cmd in ("on", "start", "resume", "menu", "status", "backup", "restore", "sync-push", "cloud-seed"):
         cfg = _maybe_resolve_moved_server_dir(cfg)
 
     if cmd in ("servers", "profiles"):
@@ -696,6 +698,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         return cmd_self_update(cfg, rest)
     if cmd == "uninstall":
         return cmd_self_uninstall(cfg, rest)
+    if cmd == "menu":
+        return cmd_menu(cfg)
     if cmd == "status":
         watch_flag = any(a in ("--watch", "-w") for a in rest)
         return cmd_status(cfg, brief=False, watch=watch_flag)

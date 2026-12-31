@@ -1242,7 +1242,7 @@ def _resolve_installed_repo_root() -> Path:
     return Path.home() / ".local" / "share" / "mc-host-manager" / "repo"
 
 
-def _exec_temp_script(src_path: Path, args: list[str], *, label: str) -> int:
+def _exec_temp_script(src_path: Path, args: list[str], *, label: str, replace_process: bool = True) -> int:
     import tempfile
 
     if not src_path.is_file():
@@ -1263,18 +1263,22 @@ def _exec_temp_script(src_path: Path, args: list[str], *, label: str) -> int:
     tmp_copy = Path(tmp_name)
     tmp_copy.write_bytes(src_path.read_bytes())
     os.chmod(tmp_copy, 0o700)
-    os.execvp(
+    cmd_argv = [
         "bash",
-        [
-            "bash",
-            "-c",
-            'rc=0; bash "$1" "${@:2}" || rc=$?; rm -f "$1"; exit "$rc"',
-            "_",
-            str(tmp_copy),
-            *args,
-        ],
-    )
-    return 0
+        "-c",
+        'rc=0; bash "$1" "${@:2}" || rc=$?; rm -f "$1"; exit "$rc"',
+        "_",
+        str(tmp_copy),
+        *args,
+    ]
+    if replace_process:
+        os.execvp("bash", cmd_argv)
+        return 0
+    try:
+        res = subprocess.run(cmd_argv, check=False)
+        return int(res.returncode)
+    finally:
+        tmp_copy.unlink(missing_ok=True)
 
 
 def _run_maintenance_script(
@@ -1285,6 +1289,7 @@ def _run_maintenance_script(
     win_rel: str,
     linux_rel: str,
     args: list[str] | None = None,
+    replace_process: bool = True,
 ) -> int:
     c = _cli()
     rt = c.inspect_minecraft_runtime(
@@ -1302,10 +1307,10 @@ def _run_maintenance_script(
         return 1
     repo = _resolve_installed_repo_root()
     script = repo / (win_rel if _is_windows() else linux_rel)
-    return _exec_temp_script(script, list(args or []), label=label)
+    return _exec_temp_script(script, list(args or []), label=label, replace_process=replace_process)
 
 
-def cmd_self_update(cfg: dict[str, Any], args: list[str] | None = None) -> int:
+def cmd_self_update(cfg: dict[str, Any], args: list[str] | None = None, *, replace_process: bool = True) -> int:
     """Update passmyworld-cli cleanly using the bundled updater script."""
     return _run_maintenance_script(
         cfg,
@@ -1314,10 +1319,11 @@ def cmd_self_update(cfg: dict[str, Any], args: list[str] | None = None) -> int:
         win_rel="update.bat",
         linux_rel="update.sh",
         args=args,
+        replace_process=replace_process,
     )
 
 
-def cmd_self_uninstall(cfg: dict[str, Any], args: list[str] | None = None) -> int:
+def cmd_self_uninstall(cfg: dict[str, Any], args: list[str] | None = None, *, replace_process: bool = True) -> int:
     """Safely uninstall passmyworld-cli while keeping worlds/backups unless explicitly deleted."""
     return _run_maintenance_script(
         cfg,
@@ -1326,5 +1332,301 @@ def cmd_self_uninstall(cfg: dict[str, Any], args: list[str] | None = None) -> in
         win_rel="windows/uninstall-mch-manager.bat",
         linux_rel="linux/uninstall-mch-manager.sh",
         args=args,
+        replace_process=replace_process,
     )
+
+
+MENU_EXIT_SHELL = 20
+
+
+def _menu_snapshot(cfg: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Load fresh config, ownership, and fast runtime status for the interactive menu."""
+    c = _cli()
+    cur_cfg = c.load_cluster_config()
+    if cur_cfg.get("server_dir"):
+        cur_cfg = dict(cur_cfg)
+    own = c.load_ownership(cur_cfg)
+    rt = c.inspect_minecraft_runtime(
+        cur_cfg.get("server_dir", ""),
+        server_jar=cur_cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cur_cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cur_cfg.get("mc_port", 25565)),
+    )
+    return cur_cfg, own, rt
+
+
+def _build_menu_options(cur_cfg: dict[str, Any], own: dict[str, Any], rt: dict[str, Any]) -> tuple[str, list[tuple[str, str, str]]]:
+    """Build state-specific launcher options for running, paused, or stopped servers."""
+    is_running = bool(rt.get("running"))
+    is_paused = (not is_running) and str(own.get("mc_state") or "") == "paused"
+
+    if is_running:
+        opts: list[tuple[str, str, str]] = [
+            ("pause", "Pause Server (15m)", "Stop Minecraft only; keep services on for 15 min"),
+            ("pause_force", "Pause Server (--force)", "Stop Minecraft; keep services on without timeout"),
+            ("off", "Stop Server (Off)", "Full shutdown, backup prompt & Cloud sync"),
+            ("restart", "Restart Server", "Restart Minecraft preserving active services"),
+            ("console", "Open Console", "View live Minecraft logs & run commands"),
+            ("status", "Full Status", "Ports, Cloud lock, DuckDNS & peer details"),
+            ("switch_profile", "Switch Profile", "Change active server profile"),
+            ("shell", "Open CLI Shell", "Drop to command prompt / bash in this window"),
+            ("quit", "Quit", "Close PassMyWorld launcher"),
+        ]
+        return "running", opts
+
+    if is_paused:
+        opts = [
+            ("resume", "Resume Server", "Restart Minecraft reusing kept services"),
+            ("backup", "Backup World", "Create verified Diff or Full backup safely"),
+            ("restore", "Restore Backup", "Restore Full, Diff, or Delta backup"),
+            ("off", "Stop Server (Off)", "Stop remaining services, backup prompt & Cloud sync"),
+        ]
+        if not own.get("paused_force"):
+            opts.append(("pause_force", "Upgrade Pause (--force)", "Disable 15m auto-cleanup timer"))
+        opts.extend([
+            ("status_watch", "Live Pause Status", "Full status with live countdown view"),
+            ("switch_profile", "Switch Profile", "Change active server profile"),
+            ("shell", "Open CLI Shell", "Drop to command prompt / bash in this window"),
+            ("quit", "Quit", "Close PassMyWorld launcher"),
+        ])
+        return "paused", opts
+
+    opts = [
+        ("on", "Start Server", "Launch Local or Crossplay hosting"),
+        ("handover", "Handover / Sync Peer", "Pull latest world from online host & take turn"),
+        ("status", "Full Status", "Ports, Cloud lock, DuckDNS & peer details"),
+        ("backup", "Backup World", "Create verified Diff or Full backup"),
+        ("restore", "Restore Backup", "Restore Full, Diff, or Delta backup"),
+        ("switch_profile", "Switch Profile", "Change active server profile"),
+        ("tools", "Cluster & Tools", "Setup, Domain, Peers, Cloud cleanup, Update"),
+        ("shell", "Open CLI Shell", "Drop to command prompt / bash in this window"),
+        ("quit", "Quit", "Close PassMyWorld launcher"),
+    ]
+    return "stopped", opts
+
+
+def _pause_before_menu() -> None:
+    if _cli().sys.stdin.isatty():
+        try:
+            input("\nPress Enter to return to PassMyWorld menu...")
+        except EOFError:
+            pass
+
+
+def _menu_pick_profile(cur_cfg: dict[str, Any]) -> bool:
+    c = _cli()
+    profs = c.list_server_profiles()
+    if len(profs) <= 1:
+        c.cmd_servers()
+        return True
+    opts = []
+    cur_slug = str(cur_cfg.get("profile_name") or "").strip().lower()
+    for p in profs:
+        slug = str(p["profile"])
+        pcfg = p.get("config") or {}
+        cid = str(pcfg.get("cluster_id") or "-")
+        active_mark = " (active)" if p.get("active") else ""
+        opts.append((slug, f"{slug}{active_mark}", f"cluster={cid} · port={pcfg.get('mc_port', 25565)}"))
+    opts.append(("__back__", "Back", "Return to main menu"))
+    picked = c.prompt_menu_tui("PASSMYWORLD • SWITCH PROFILE", opts, default_key=cur_slug)
+    if picked and picked != "__back__":
+        rc_u = c.cmd_use([picked])
+        if rc_u == 0 and "MC_SERVER_PROFILE" in os.environ:
+            os.environ["MC_SERVER_PROFILE"] = picked
+        return True
+    return False
+
+
+def _menu_run_tools(cur_cfg: dict[str, Any]) -> str:
+    """Sub-menu for less-frequent cluster & maintenance actions. Returns '', 'reloaded', 'uninstalled', or 'shell'."""
+    c = _cli()
+    opts = [
+        ("update", "Update PassMyWorld", "Update CLI & agent cleanly (keeps worlds)"),
+        ("setup", "Setup Wizard", "Configure new server or join with invite token"),
+        ("domain", "DuckDNS Domain", "View or set constant tailscale/DDNS domain"),
+        ("peers", "Cluster Peers", "Show configured peers & addresses"),
+        ("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"),
+        ("recover", "Break-Glass Recover", "Take ownership if peer PC is confirmed OFF"),
+        ("uninstall", "Uninstall Tool", "Remove PassMyWorld (worlds safe by default)"),
+        ("__back__", "Back", "Return to main menu"),
+    ]
+    choice = c.prompt_menu_tui("PASSMYWORLD • CLUSTER & TOOLS", opts)
+    if not choice or choice == "__back__":
+        return ""
+    if choice == "update":
+        rc = c.cmd_self_update(cur_cfg, [], replace_process=False)
+        _pause_before_menu()
+        return "reloaded" if rc == 0 else ""
+    if choice == "uninstall":
+        rc = c.cmd_self_uninstall(cur_cfg, [], replace_process=False)
+        if rc == 0:
+            return "uninstalled"
+        _pause_before_menu()
+        return ""
+    if choice == "setup":
+        from setup_wizard import run_setup_wizard
+        run_setup_wizard(ensure_agent_cb=c.ensure_local_agent)
+        _pause_before_menu()
+        return ""
+    if choice == "domain":
+        dom = str(cur_cfg.get("duckdns_domain") or "").strip()
+        print(f"\nCurrent DuckDNS domain: {dom or '(not configured)'}")
+        if c.sys.stdin.isatty():
+            sub_dom = input("Enter new <subdomain.duckdns.org> (or Enter to keep / 'off' to disable): ").strip()
+            if sub_dom.lower() == "off":
+                cur_cfg["duckdns_domain"] = ""
+                cur_cfg["duckdns_token"] = ""
+                c.save_cluster_config(cur_cfg)
+                print("[ OK ] DuckDNS disabled.")
+            elif sub_dom:
+                tok = input("DuckDNS token: ").strip()
+                c.main(["domain", "set", sub_dom, tok])
+        _pause_before_menu()
+        return ""
+    if choice == "peers":
+        c.cmd_peers(cur_cfg)
+        _pause_before_menu()
+        return ""
+    if choice == "cleanup":
+        from utils.cloud_sync import cleanup_cloud_storage
+        ok_c, msg_c, _ = cleanup_cloud_storage(
+            cur_cfg,
+            keep_manifests=5,
+            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+        )
+        print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}")
+        _pause_before_menu()
+        return ""
+    if choice == "recover":
+        if c.sys.stdin.isatty():
+            ans = input("\nConfirm previous host PC is COMPLETELY OFF? Type RECOVER to proceed: ").strip()
+            if ans == "RECOVER":
+                ok_r, msg_r, _ = c.recover_ownership(cur_cfg, confirm_peer_offline=True)
+                print(f"[{' OK ' if ok_r else 'FAIL'}] {msg_r}")
+            else:
+                print("Cancelled.")
+        _pause_before_menu()
+        return ""
+    return ""
+
+
+def _reload_menu_process() -> int:
+    c = _cli()
+    cli_path = Path(c.__file__).resolve()
+    cmd = [c.sys.executable, str(cli_path), "menu"]
+    if _is_windows():
+        return int(subprocess.call(cmd))
+    os.execv(c.sys.executable, cmd)
+    return 0
+
+
+def cmd_menu(cfg: dict[str, Any]) -> int:
+    """Interactive PassMyWorld launcher dashboard menu."""
+    c = _cli()
+    if not c.ui_is_live():
+        print("[FAIL] 'mcserver menu' requires an interactive terminal.", file=sys.stderr)
+        return 1
+
+    last_choice = ""
+    while True:
+        cur_cfg, own, rt = _menu_snapshot(cfg)
+        state_kind, options = _build_menu_options(cur_cfg, own, rt)
+
+        def _header_rows() -> list[str]:
+            # Re-read lightweight ownership so paused countdown updates cleanly on poll ticks
+            own_live = c.load_ownership(cur_cfg)
+            prof_lbl = str(cur_cfg.get("profile_name") or cur_cfg.get("cluster_id") or "default")
+            if rt.get("running"):
+                st_str = "Running"
+            elif str(own_live.get("mc_state") or "") == "paused":
+                st_str = c.format_pause_summary(own_live)
+            else:
+                st_str = "Stopped"
+            owner_lbl = str(own_live.get("owner_name") or own_live.get("owner_id") or cur_cfg.get("node_name") or "-")
+            addrs = own_live.get("joining_addresses") or {}
+            join_hint = str(
+                addrs.get("duckdns")
+                or addrs.get("playit")
+                or addrs.get("tailscale")
+                or addrs.get("azure")
+                or (f"localhost:{cur_cfg.get('mc_port', 25565)}" if (rt.get("running") or str(own_live.get("mc_state") or "") == "paused") else "-")
+            )
+            return [
+                f"  Profile: {prof_lbl} ({cur_cfg.get('cluster_id', '-')})   |   State: {st_str}",
+                f"  Owner:   {owner_lbl}   |   Join: {join_hint}",
+            ]
+
+        choice = c.prompt_menu_tui(
+            "PASSMYWORLD • SERVER MANAGER",
+            options,
+            header_fn=_header_rows,
+            default_key=last_choice,
+            poll_seconds=(1.0 if state_kind == "paused" else None),
+        )
+        if not choice or choice == "quit":
+            return 0
+        last_choice = choice
+
+        if choice == "shell":
+            return MENU_EXIT_SHELL
+        if choice == "on":
+            c.cmd_win_on(cur_cfg, [])
+            _pause_before_menu()
+        elif choice == "pause":
+            c.cmd_win_pause(cur_cfg, [])
+            _pause_before_menu()
+        elif choice == "pause_force":
+            c.cmd_win_pause(cur_cfg, ["--force"])
+            _pause_before_menu()
+        elif choice == "resume":
+            c.cmd_win_resume(cur_cfg, [])
+            _pause_before_menu()
+        elif choice == "off":
+            c.cmd_win_off(cur_cfg)
+            _pause_before_menu()
+        elif choice == "restart":
+            c.cmd_restart(cur_cfg)
+            _pause_before_menu()
+        elif choice == "console":
+            c.cmd_win_console(cur_cfg)
+            _pause_before_menu()
+        elif choice == "status":
+            c.cmd_status(cur_cfg, brief=False, watch=False)
+            _pause_before_menu()
+        elif choice == "status_watch":
+            c.cmd_status(cur_cfg, brief=False, watch=True)
+            _pause_before_menu()
+        elif choice == "handover":
+            c.ensure_local_agent(cur_cfg)
+            ok_h, msg_h, _ = c.perform_handover_to_me(
+                cur_cfg,
+                progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+            )
+            print(f"[{' OK ' if ok_h else 'FAIL'}] {msg_h}")
+            _pause_before_menu()
+        elif choice == "backup":
+            b_pick = c.prompt_menu_tui(
+                "PASSMYWORLD • BACKUP TYPE",
+                [
+                    ("diff", "Changes-Only Backup", "Fast incremental snapshot since last Full backup"),
+                    ("full", "Full Backup (all)", "Complete server archive"),
+                    ("__back__", "Back", "Cancel"),
+                ],
+            )
+            if b_pick in ("diff", "full"):
+                c.cmd_win_backup(cur_cfg, ["all"] if b_pick == "full" else [])
+                _pause_before_menu()
+        elif choice == "restore":
+            c.cmd_win_restore(cur_cfg, [])
+            _pause_before_menu()
+        elif choice == "switch_profile":
+            if _menu_pick_profile(cur_cfg):
+                cfg = c.load_cluster_config()
+                _pause_before_menu()
+        elif choice == "tools":
+            res_t = _menu_run_tools(cur_cfg)
+            if res_t == "uninstalled":
+                return 0
+            if res_t == "reloaded":
+                return _reload_menu_process()
 

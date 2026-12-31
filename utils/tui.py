@@ -445,6 +445,62 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
                 return None
 
 
+def prompt_menu_tui(
+    title: str,
+    options: list[tuple[str, str, str]],
+    *,
+    header_fn: Callable[[], list[str]] | None = None,
+    footer: str = "Up/Down Navigate   1-9 Select   Enter Confirm   Esc Quit",
+    default_key: str = "",
+    poll_seconds: float | None = None,
+) -> str | None:
+    """Render an interactive arrow-key / number menu and return the chosen key or None on cancel."""
+    if not options:
+        return None
+    cursor = 0
+    if default_key:
+        for idx, (k, _lbl, _desc) in enumerate(options):
+            if k == default_key:
+                cursor = idx
+                break
+    ch = _box_chars()
+    lines_drawn = 0
+    with _hidden_cursor(), _terminal_cbreak():
+        while True:
+            hdr_rows = list(header_fn() or []) if header_fn is not None else []
+            opt_rows: list[str] = [""]
+            for idx, (_key, label, desc) in enumerate(options):
+                num_tag = f"[{idx + 1}]" if idx < 9 else "[ ]"
+                padded = f"{num_tag} {label:<22}"
+                if idx == cursor:
+                    ptr = f"{CYAN}{BOLD}{ch['ptr']}{RESET}"
+                    opt_rows.append(f"  {ptr} {BOLD}{WHITE}{padded}{RESET} {desc}")
+                else:
+                    opt_rows.append(f"    {padded} {DIM}{desc}{RESET}")
+            opt_rows.extend(["", f"  {DIM}{footer}{RESET}"])
+            sections = [hdr_rows, opt_rows] if hdr_rows else [opt_rows]
+            lines = box_lines(title, [], width=88, sections=sections)
+            lines_drawn = _redraw_lines(lines_drawn, lines)
+
+            key = read_key(timeout=poll_seconds)
+            if not key:
+                continue
+            if key == "UP":
+                cursor = (cursor - 1) % len(options)
+            elif key == "DOWN":
+                cursor = (cursor + 1) % len(options)
+            elif key in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+                idx_pick = int(key) - 1
+                if idx_pick < len(options):
+                    cursor = idx_pick
+            elif key == "ENTER":
+                _clear_drawn_lines(lines_drawn)
+                return options[cursor][0]
+            elif key in ("ESC", "Q", "CTRL_C", "EOF"):
+                _clear_drawn_lines(lines_drawn)
+                return None
+
+
 def detect_mc_log_stage(server_dir: str | Path, elapsed_s: float) -> str:
     """Inspect latest.log lightly for steady, accurate live startup stage messages."""
     latest = Path(server_dir).expanduser() / "logs" / "latest.log"
@@ -991,6 +1047,7 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
         ("mcserver full restart", "Full stop + restart of Minecraft and providers"),
     ]
     monitor = [
+        ("mcserver menu", "Open interactive PassMyWorld arrow-key launcher menu"),
         ("mcserver status [--watch]", "Show status (use --watch for live pause countdown)"),
     ]
     if allow_console:

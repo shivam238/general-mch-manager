@@ -28,12 +28,16 @@ if /i "%PMW_ANS%"=="y" goto do_update
 if /i "%PMW_ANS%"=="yes" goto do_update
 
 :status
-call "%PMW_MC%" status
-echo.
-exit /b
+call "%PMW_MC%" menu
+set "PMW_MENU_RC=%ERRORLEVEL%"
+if "%PMW_MENU_RC%"=="20" (
+    echo.
+    cmd /k
+)
+exit /b %PMW_MENU_RC%
 
 :do_update
 set "PMW_TMP_UPD=%TEMP%\pmw-auto-update-%RANDOM%%RANDOM%.bat"
 copy /y "%PMW_REPO%\update.bat" "%PMW_TMP_UPD%" >nul
 echo [AUTO-UPDATE] Updating passmyworld-cli to latest version...
-(call "%PMW_TMP_UPD%" --no-pause && (for /f "tokens=1,2" %%a in ("%PMW_LINE%") do if "%%a"=="UPDATE" if not "%%b"=="" call "%PMW_MC%" launch-check --record "%%b" >nul 2>nul)) & del /q "%PMW_TMP_UPD%" 2>nul & call "%PMW_MC%" status & echo. & exit /b
+(call "%PMW_TMP_UPD%" --no-pause && (for /f "tokens=1,2" %%a in ("%PMW_LINE%") do if "%%a"=="UPDATE" if not "%%b"=="" call "%PMW_MC%" launch-check --record "%%b" >nul 2>nul)) & del /q "%PMW_TMP_UPD%" 2>nul & call "%PMW_MC%" menu & (if errorlevel 20 cmd /k) & exit /b
