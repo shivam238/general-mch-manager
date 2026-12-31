@@ -1,0 +1,40 @@
+name: Deploy Cloudflare Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cloudflare_worker/**"
+      - ".github/workflows/deploy-worker.yml"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy mc-host-coordinator Worker
+    runs-on: ubuntu-latest
+    if: github.repository == 'shivam238/passmyworld-cli'
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Verify Worker JS syntax
+        working-directory: cloudflare_worker
+        run: node --check worker.js
+
+      - name: Deploy Worker via Wrangler (when Cloudflare secrets are set)
+        working-directory: cloudflare_worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "[SKIP] Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in GitHub Repo Settings -> Secrets and variables -> Actions to enable auto-deploy."
+            exit 0
+          fi
+          npx --yes wrangler deploy
