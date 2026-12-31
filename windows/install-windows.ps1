@@ -470,8 +470,9 @@ New-Item -ItemType Directory -Force -Path $SmpRoot, $serverDir, $backupsDir | Ou
 Write-Step "Installing mcserver CLI to '$binDir'..."
 # Stop any existing mc_agent.py process before refreshing repo files
 try {
+    $scopedRepo = [System.IO.Path]::GetFullPath($repoLink).TrimEnd('\')
     Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -like "*mc_agent.py*" } |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*mc_agent.py*" -and $_.CommandLine -like "*$scopedRepo*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 } catch {}
 

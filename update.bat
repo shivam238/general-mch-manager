@@ -262,8 +262,9 @@ try {
         Write-Step 'Stopping local background agent for file swap...'
         $agentStoppedForUpdate = $true
         try {
+            $scopedBase = [System.IO.Path]::GetFullPath($installBase).TrimEnd('\')
             Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -and $_.CommandLine -like '*mc_agent.py*' } |
+                Where-Object { $_.CommandLine -and $_.CommandLine -like '*mc_agent.py*' -and $_.CommandLine -like "*$scopedBase*" } |
                 ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         } catch {}
         Start-Sleep -Milliseconds 400

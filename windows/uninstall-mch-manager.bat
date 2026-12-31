@@ -200,8 +200,9 @@ try {
 }
 
 try {
+    $scopedBase = [System.IO.Path]::GetFullPath($installBase).TrimEnd('\')
     Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -like '*mc_agent.py*' -or $_.CommandLine -like '*mc-host-manager*') } |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$scopedBase*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 1
 } catch {}
