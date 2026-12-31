@@ -21,6 +21,7 @@ from utils.cluster_state import (
     load_ownership,
     save_cluster_config,
     save_ownership,
+    sync_local_server_port_files,
     verify_cluster_headers,
 )
 from utils.handover import (
@@ -603,6 +604,11 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     _send_json(handler, {"ok": False, "msg": f"Server directory missing: {server_dir}"}, code=400)
                     return True
 
+                sync_local_server_port_files(
+                    server_dir,
+                    int(cfg.get("mc_port") or 25565),
+                    int(cfg.get("voicechat_port") or 0),
+                )
                 # Apply optional local voice_host override if configured in machine-local providers
                 java_args = f"-Xms{cfg.get('min_ram', '1536M')} -Xmx{cfg.get('max_ram', '3584M')} -XX:+UseG1GC"
                 ok_s, msg_s = mc_server.start(server_dir, cfg.get("server_jar", "fabric-server-launch.jar"), java_args)

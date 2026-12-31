@@ -2399,6 +2399,111 @@ assert.equal(corruptResp.status, 500);
         self.assertIn("fake-srv.tun.ply.gg:60686", out_plain.getvalue())
         self.assertIn("147.185.221.225:60686", out_plain.getvalue())
 
+    def test_multiserver_auto_port_allocation_server_properties_sync_and_playit_refcount(self):
+        import base64
+        import io
+        import mc_cli
+        import setup_wizard
+        from utils import providers_win
+        from utils.cluster_state import _atomic_write_json, load_cluster_config, sync_local_server_port_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_base = root / "state"
+            srv1 = root / "srv1" / "server"
+            srv2 = root / "srv2" / "server"
+            srv3 = root / "srv3" / "server"
+            for sd in (srv1, srv2, srv3):
+                (sd / "config" / "voicechat").mkdir(parents=True, exist_ok=True)
+                (sd / "server.jar").write_bytes(b"JAR")
+                (sd / "server.properties").write_text("motd=Test\nserver-port=25565\nonline-mode=true\n", encoding="utf-8")
+                (sd / "config" / "voicechat" / "voicechat-server.properties").write_text("port=24454\nmax_voice_distance=48\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st_base), "MC_PAIR_SKIP_AUTO_IP": "1"}), \
+                 mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "mock")):
+
+                # 1. Profile 1 takes default 25565 / 24454
+                rc1 = mc_cli.main([
+                    "setup", "--non-interactive", "--role", "host", "--profile", "smp1",
+                    "--cluster", "smp1", "--my-name", "Host", "--my-id", "host-1", "--server-path", str(srv1),
+                ])
+                self.assertEqual(rc1, 0)
+                c1 = load_cluster_config()
+                self.assertEqual(c1["mc_port"], 25565)
+                self.assertEqual(c1["voicechat_port"], 24454)
+
+                # 2. Profile 2 created WITHOUT explicit ports MUST auto-bump to 25566 / 24455 AND write server.properties + voicechat config!
+                rc2 = mc_cli.main([
+                    "setup", "--non-interactive", "--new-profile", "--profile", "smp2",
+                    "--role", "host", "--cluster", "smp2", "--my-name", "Host", "--my-id", "host-1", "--server-path", str(srv2),
+                ])
+                self.assertEqual(rc2, 0)
+                c2 = load_cluster_config()
+                self.assertEqual(c2["mc_port"], 25566)
+                self.assertEqual(c2["voicechat_port"], 24455)
+                self.assertNotEqual(c2["agent_port"], c1["agent_port"])
+                if os.name != "nt":
+                    self.assertNotEqual(c2["tmux_session"], c1["tmux_session"])
+                self.assertIn("server-port=25566", (srv2 / "server.properties").read_text(encoding="utf-8"))
+                self.assertIn("port=24455", (srv2 / "config" / "voicechat" / "voicechat-server.properties").read_text(encoding="utf-8"))
+
+                # 3. Joining a 3rd cluster whose token says mc_port=25565 MUST auto-bump local port to 25567
+                tok_payload = {
+                    "v": 2,
+                    "cluster_id": "smp3",
+                    "cluster_secret": "f" * 64,
+                    "mc_port": 25565,
+                    "voicechat_port": 24454,
+                    "initial_owner_id": "friend-1",
+                    "initial_owner_name": "Friend1",
+                    "epoch": 1,
+                    "peer": {"node_id": "friend-1", "name": "Friend1", "endpoints": ["100.64.0.9:7842"], "port": 7842},
+                }
+                tok = "MCHOST-PAIR-v1:" + base64.urlsafe_b64encode(json.dumps(tok_payload).encode("utf-8")).decode("ascii")
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    rc3 = mc_cli.main([
+                        "--server", "smp3", "pair-join", tok,
+                        "--my-id", "host-1", "--my-name", "Host", "--smp-root", str(srv3.parent),
+                    ])
+                self.assertEqual(rc3, 0)
+                c3 = load_cluster_config()
+                self.assertEqual(c3["mc_port"], 25567)
+                self.assertEqual(c3["voicechat_port"], 24456)
+                self.assertIn("server-port=25567", (srv3 / "server.properties").read_text(encoding="utf-8"))
+
+                # 4. Idempotent sync_local_server_port_files: no-op when matching, repairs after pull overwrite
+                self.assertFalse(sync_local_server_port_files(srv2, 25566, 24455))
+                (srv2 / "server.properties").write_text("motd=Remote\nserver-port=25565\n", encoding="utf-8")
+                self.assertTrue(sync_local_server_port_files(srv2, 25566, 24455))
+                self.assertIn("server-port=25566", (srv2 / "server.properties").read_text(encoding="utf-8"))
+
+                # 5. Shared systemd playit.service MUST stay running while another profile (smp1) is actively hosting with Playit
+                p1_state = st_base / "profiles" / "smp1"
+                p2_state = st_base / "profiles" / "smp2"
+                _atomic_write_json(p1_state / "ownership.json", {"cluster_id": "smp1", "owner_id": "host-1", "mc_state": "running", "active_providers": ["playit", "tailscale"]})
+                with mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
+                     mock.patch.object(providers_win, "_systemd_playit_active", return_value=True), \
+                     mock.patch.object(providers_win, "inspect_minecraft_runtime", return_value={"running": True}), \
+                     mock.patch.object(providers_win, "get_cluster_state_dir", return_value=p2_state), \
+                     mock.patch.object(providers_win.subprocess, "run") as mock_sub:
+                    mgr = providers_win.WindowsProviderManager()
+                    ok_sp, msg_sp = mgr.stop_playit()
+                self.assertTrue(ok_sp)
+                self.assertIn("kept active", msg_sp.lower())
+                mock_sub.assert_not_called()
+
+                # When smp1 is stopped, stop_playit actually stops playit.service cleanly
+                with mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
+                     mock.patch.object(providers_win, "_systemd_playit_active", return_value=True), \
+                     mock.patch.object(providers_win, "inspect_minecraft_runtime", return_value={"running": False}), \
+                     mock.patch.object(providers_win, "get_cluster_state_dir", return_value=p2_state), \
+                     mock.patch.object(providers_win.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as mock_sub2:
+                    mgr = providers_win.WindowsProviderManager()
+                    ok_sp2, msg_sp2 = mgr.stop_playit()
+                self.assertTrue(ok_sp2)
+                self.assertIn("stopped", msg_sp2.lower())
+                mock_sub2.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

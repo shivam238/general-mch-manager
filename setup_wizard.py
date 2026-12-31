@@ -19,6 +19,8 @@ from utils.cluster_state import (
     DEFAULT_SERVER_SUBDIR,
     _slugify_profile,
     allocate_next_agent_port,
+    allocate_next_mc_port,
+    allocate_next_vc_port,
     find_profile,
     find_shared_azure_container,
     generate_cluster_secret,
@@ -31,6 +33,7 @@ from utils.cluster_state import (
     save_cluster_config,
     save_ownership,
     set_active_profile_name,
+    sync_local_server_port_files,
 )
 from utils.providers_win import collect_tailscale_info, get_lan_ipv4
 
@@ -400,9 +403,23 @@ def run_setup_wizard(
         if payload.get("server_jar"):
             cfg["server_jar"] = str(payload["server_jar"])
         if payload.get("mc_port") is not None:
-            cfg["mc_port"] = int(payload["mc_port"])
+            raw_mc_p = int(payload["mc_port"])
+            prof_slug_j = str(cfg.get("profile_name") or _slugify_profile(cid))
+            free_mc_p = allocate_next_mc_port(raw_mc_p, exclude_profile=prof_slug_j)
+            if free_mc_p != raw_mc_p:
+                print(f"[INFO] Port {raw_mc_p} already assigned to another profile; using local TCP port {free_mc_p} for '{prof_slug_j}'.")
+            cfg["mc_port"] = free_mc_p
         if payload.get("voicechat_port") is not None:
-            cfg["voicechat_port"] = int(payload["voicechat_port"])
+            raw_vc_p = int(payload["voicechat_port"])
+            prof_slug_j = str(cfg.get("profile_name") or _slugify_profile(cid))
+            free_vc_p = allocate_next_vc_port(raw_vc_p, exclude_profile=prof_slug_j)
+            if free_vc_p != raw_vc_p:
+                print(f"[INFO] VoiceChat port {raw_vc_p} already assigned to another profile; using local UDP port {free_vc_p}.")
+            cfg["voicechat_port"] = free_vc_p
+        prof_slug_j = str(cfg.get("profile_name") or _slugify_profile(cid))
+        if os.name != "nt":
+            cfg["tmux_session"] = f"mc-{_slugify_profile(prof_slug_j)}"
+        sync_local_server_port_files(server_dir, int(cfg.get("mc_port") or 25565), int(cfg.get("voicechat_port") or 0))
         _ensure_launch_script(server_dir, str(cfg.get("server_jar") or "server.jar"), chosen_min, chosen_max)
         cfg["allow_console"] = allow_con
         cfg["portable_cli"] = True
@@ -493,10 +510,18 @@ def run_setup_wizard(
             chosen_jar = "server.jar" if non_interactive else _prompt("Server JAR filename (e.g. server.jar, paper.jar, fabric-server-launch.jar)", "server.jar")
 
     det_mc, det_vc = _read_server_properties_ports(server_dir)
-    chosen_mc_port = mc_port if mc_port is not None else (det_mc if non_interactive else int(_prompt("Minecraft TCP port", str(det_mc))))
-    chosen_vc_port = voicechat_port if voicechat_port is not None else (det_vc if non_interactive else int(_prompt("Simple Voice Chat UDP port (0 if unused)", str(det_vc))))
+    prof_slug_preview = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or cid)
+    free_mc = allocate_next_mc_port(det_mc, exclude_profile=prof_slug_preview)
+    free_vc = allocate_next_vc_port(det_vc, exclude_profile=prof_slug_preview)
+    if mc_port is None and free_mc != det_mc:
+        print(f"[INFO] Port {det_mc} already used by another server profile; suggesting free TCP port {free_mc}.")
+    if voicechat_port is None and free_vc != det_vc:
+        print(f"[INFO] VoiceChat port {det_vc} already used by another server profile; suggesting free UDP port {free_vc}.")
+    chosen_mc_port = mc_port if mc_port is not None else (free_mc if non_interactive else int(_prompt("Minecraft TCP port", str(free_mc))))
+    chosen_vc_port = voicechat_port if voicechat_port is not None else (free_vc if non_interactive else int(_prompt("Simple Voice Chat UDP port (0 if unused)", str(free_vc))))
     chosen_min = min_ram or ("2G" if non_interactive else _prompt("Minimum RAM (-Xms)", "2G"))
     chosen_max = max_ram or ("4G" if non_interactive else _prompt("Maximum RAM (-Xmx)", "4G"))
+    sync_local_server_port_files(server_dir, chosen_mc_port, chosen_vc_port)
     _ensure_launch_script(server_dir, chosen_jar, chosen_min, chosen_max)
 
     if allow_console_friends is not None:
@@ -527,6 +552,8 @@ def run_setup_wizard(
     cfg["cloud_blob_sas_url"] = c_sas
     prof_slug = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or cid)
     cfg["profile_name"] = prof_slug
+    if os.name != "nt":
+        cfg["tmux_session"] = f"mc-{_slugify_profile(prof_slug)}"
     if c_sas and not cfg.get("cloud_prefix"):
         shared_with = find_shared_azure_container(c_sas, exclude_profile=prof_slug)
         if shared_with:

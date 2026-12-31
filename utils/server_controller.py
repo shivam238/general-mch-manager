@@ -23,7 +23,7 @@ class ServerController:
         re.compile(r"Done \([0-9.]+s\)!", re.IGNORECASE),
         re.compile(r"For help, type \"help\"", re.IGNORECASE),
         re.compile(r"RCON running on", re.IGNORECASE),
-        re.compile(r"Listening on .*25565", re.IGNORECASE),
+        re.compile(r"Listening on .+?:[0-9]{2,5}", re.IGNORECASE),
         re.compile(r"Thread RCON Listener started", re.IGNORECASE),
     )
     JOIN_PATTERN = re.compile(r":\s+([A-Za-z0-9_]{1,32}) joined the game", re.IGNORECASE)

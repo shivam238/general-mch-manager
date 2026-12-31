@@ -301,10 +301,12 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
 def _stop_systemd_playit_if_needed() -> bool:
     """Stop active Linux playit.service on the user's TTY when agent's non-interactive sudo couldn't.
 
-    Returns True when no orphaned playit.service remains active.
+    Returns True when no orphaned playit.service remains active (or when shared by another running profile).
     """
     c = _cli()
     if not (c.has_systemd_playit() and c._systemd_playit_active()):
+        return True
+    if c.other_profiles_using_playit(c.get_cluster_state_dir()):
         return True
     r_ns = c.subprocess.run(["sudo", "-n", "systemctl", "stop", "playit.service"], capture_output=True, timeout=10, check=False)
     if r_ns.returncode != 0 and c.sys.stdin.isatty():

@@ -85,6 +85,8 @@ from utils.cluster_state import (
     LOCAL_TOKEN_HEADER,
     _slugify_profile,
     allocate_next_agent_port,
+    allocate_next_mc_port,
+    allocate_next_vc_port,
     append_history,
     cluster_mutex,
     evaluate_local_start_safety,
@@ -109,6 +111,7 @@ from utils.cluster_state import (
     select_server_profile,
     set_active_profile_name,
     sign_cluster_headers,
+    sync_local_server_port_files,
 )
 from utils.handover import perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp
@@ -118,6 +121,7 @@ from utils.providers_win import (
     collect_tailscale_info,
     get_lan_ipv4,
     has_systemd_playit,
+    other_profiles_using_playit,
 )
 from utils.tui import (
     BOLD,

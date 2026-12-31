@@ -216,11 +216,25 @@ def select_server_profile(name: str) -> tuple[bool, str, dict[str, Any] | None]:
     return True, f"Switched active server profile to '{slug}'", load_cluster_config()
 
 
-def allocate_next_agent_port(start_port: int = DEFAULT_AGENT_PORT) -> int:
+def _other_profile_ports(key: str, *, exclude_profile: str = "") -> set[int]:
     used: set[int] = set()
+    excl_slug = _slugify_profile(exclude_profile, "") if exclude_profile else ""
     for item in list_server_profiles():
-        p = int((item.get("config") or {}).get("agent_port") or DEFAULT_AGENT_PORT)
-        used.add(p)
+        if excl_slug and item["profile"] == excl_slug:
+            continue
+        raw_val = (item.get("config") or {}).get(key)
+        if raw_val is not None and str(raw_val).strip():
+            try:
+                val = int(raw_val)
+                if val > 0:
+                    used.add(val)
+            except (TypeError, ValueError):
+                pass
+    return used
+
+
+def allocate_next_agent_port(start_port: int = DEFAULT_AGENT_PORT, *, exclude_profile: str = "") -> int:
+    used = _other_profile_ports("agent_port", exclude_profile=exclude_profile)
     cand = max(1024, int(start_port))
     while cand < 65000:
         if cand not in used:
@@ -230,6 +244,77 @@ def allocate_next_agent_port(start_port: int = DEFAULT_AGENT_PORT) -> int:
                     return cand
         cand += 1
     return start_port
+
+
+def allocate_next_mc_port(start_port: int = 25565, *, exclude_profile: str = "") -> int:
+    used = _other_profile_ports("mc_port", exclude_profile=exclude_profile)
+    cand = max(1024, int(start_port or 25565))
+    while cand < 65000:
+        if cand not in used:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.15)
+                if s.connect_ex(("127.0.0.1", cand)) != 0:
+                    return cand
+        cand += 1
+    return start_port
+
+
+def allocate_next_vc_port(start_port: int = 24454, *, exclude_profile: str = "") -> int:
+    base = int(start_port or 0)
+    if base <= 0:
+        return 0
+    used = _other_profile_ports("voicechat_port", exclude_profile=exclude_profile)
+    cand = max(1024, base)
+    while cand < 65000:
+        if cand not in used:
+            return cand
+        cand += 1
+    return base
+
+
+def _update_properties_port(prop_path: Path, key: str, port: int) -> bool:
+    """Update a numeric `key=port` line in a .properties file only when it differs."""
+    if not prop_path.is_file():
+        return False
+    lines = prop_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    target = f"{key}={int(port)}"
+    out: list[str] = []
+    found = False
+    changed = False
+    for line in lines:
+        stripped = line.lstrip()
+        if not stripped.startswith("#") and "=" in line:
+            k_part, v_part = line.split("=", 1)
+            if k_part.strip() == key:
+                found = True
+                eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                if v_part.strip() != str(int(port)):
+                    changed = True
+                    out.append(target + eol)
+                else:
+                    out.append(line)
+                continue
+        out.append(line)
+    if not found:
+        if out and not out[-1].endswith(("\n", "\r")):
+            out.append("\n")
+        out.append(target + "\n")
+        changed = True
+    if changed:
+        prop_path.write_text("".join(out), encoding="utf-8")
+    return changed
+
+
+def sync_local_server_port_files(server_dir: str | Path, mc_port: int, voicechat_port: int = 0) -> bool:
+    """Ensure local server.properties and VoiceChat config match this profile's allocated ports."""
+    srv_p = Path(server_dir).expanduser()
+    changed = False
+    if mc_port > 0:
+        changed |= _update_properties_port(srv_p / "server.properties", "server-port", int(mc_port))
+    if voicechat_port > 0:
+        vc_prop = srv_p / "config" / "voicechat" / "voicechat-server.properties"
+        changed |= _update_properties_port(vc_prop, "port", int(voicechat_port))
+    return changed
 
 
 def find_shared_azure_container(sas_url: str, *, exclude_profile: str = "") -> str | None:
@@ -369,9 +454,11 @@ def load_cluster_config() -> dict[str, Any]:
     backups_dir = Path(raw.get("backups_dir") or (root / DEFAULT_BACKUPS_SUBDIR)).expanduser()
     hostname = socket.gethostname()
     default_node_id = f"{hostname.lower().split('.')[0]}-{'win11' if os.name == 'nt' else 'linux'}"
+    prof_nm = str(raw.get("profile_name") or get_active_profile_name() or "")
+    default_tmux = (f"mc-{_slugify_profile(prof_nm)}" if prof_nm else DEFAULT_TMUX_SESSION) if os.name != "nt" else ""
     cfg: dict[str, Any] = {
         "enabled": bool(raw.get("enabled", False)),
-        "profile_name": str(raw.get("profile_name") or get_active_profile_name() or ""),
+        "profile_name": prof_nm,
         "cluster_id": str(raw.get("cluster_id") or DEFAULT_CLUSTER_ID),
         "node_id": str(raw.get("node_id") or default_node_id),
         "node_name": str(raw.get("node_name") or hostname),
@@ -380,7 +467,7 @@ def load_cluster_config() -> dict[str, Any]:
         "server_dir": str(server_dir),
         "backups_dir": str(backups_dir),
         "server_jar": str(raw.get("server_jar") or DEFAULT_SERVER_JAR),
-        "tmux_session": str(raw.get("tmux_session") or ("" if os.name == "nt" else DEFAULT_TMUX_SESSION)),
+        "tmux_session": str(raw.get("tmux_session") or default_tmux),
         "mc_port": int(raw.get("mc_port") or 25565),
         "voicechat_port": int(raw.get("voicechat_port") or 24454),
         "agent_port": int(raw.get("agent_port") or DEFAULT_AGENT_PORT),

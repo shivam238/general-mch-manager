@@ -14,7 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from utils.process_guard import is_port_listening_tcp, is_port_listening_udp
+from utils.cluster_state import _read_json, get_cluster_state_dir, list_server_profiles
+from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp, is_port_listening_udp
 
 
 def get_lan_ipv4() -> str:
@@ -385,6 +386,38 @@ def _query_systemd_playit_address(fallback: str = "") -> str:
     return fallback
 
 
+def other_profiles_using_playit(exclude_state_dir: str | Path | None = None) -> bool:
+    """Return True if another server profile on this host is actively running with Playit."""
+    try:
+        excl = Path(exclude_state_dir).expanduser().resolve() if exclude_state_dir else get_cluster_state_dir().resolve()
+    except OSError:
+        excl = None
+    for item in list_server_profiles():
+        sdir_raw = item.get("state_dir")
+        if not sdir_raw:
+            continue
+        try:
+            sdir = Path(sdir_raw).expanduser().resolve()
+        except OSError:
+            continue
+        if excl is not None and sdir == excl:
+            continue
+        pcfg = item.get("config") or {}
+        own = _read_json(sdir / "ownership.json")
+        provs = [str(p).lower() for p in (own.get("active_providers") or [])]
+        if "playit" not in provs or str(own.get("mc_state") or "") != "running":
+            continue
+        rt = inspect_minecraft_runtime(
+            str(pcfg.get("server_dir") or ""),
+            server_jar=str(pcfg.get("server_jar") or "fabric-server-launch.jar"),
+            tmux_session=str(pcfg.get("tmux_session") or ""),
+            mc_port=int(pcfg.get("mc_port") or 25565),
+        )
+        if rt.get("running"):
+            return True
+    return False
+
+
 class WindowsProviderManager:
     """Manages machine-local providers (Playit.gg CLI or Linux systemd service, Tailscale check, optional SSH relay)."""
 
@@ -483,8 +516,10 @@ class WindowsProviderManager:
         addr = self.playit_address or fallback_addr or "Check Playit dashboard / output"
         return True, f"Playit active ({addr})"
 
-    def stop_playit(self) -> tuple[bool, str]:
+    def stop_playit(self, *, keep_if_shared: bool = True) -> tuple[bool, str]:
         if has_systemd_playit() and _systemd_playit_active():
+            if keep_if_shared and other_profiles_using_playit():
+                return True, "playit.service kept active (used by another running profile)"
             try:
                 r = subprocess.run(
                     ["sudo", "-n", "systemctl", "stop", "playit.service"],

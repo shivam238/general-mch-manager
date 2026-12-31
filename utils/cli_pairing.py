@@ -224,10 +224,23 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         cfg["allow_console"] = bool(payload["default_allow_console"])
     if payload.get("server_jar"):
         cfg["server_jar"] = str(payload["server_jar"])
+    prof_slug_pj = str(cfg.get("profile_name") or c._slugify_profile(token_cid))
     if payload.get("mc_port") is not None:
-        cfg["mc_port"] = int(payload["mc_port"])
+        raw_mc_p = int(payload["mc_port"])
+        free_mc_p = c.allocate_next_mc_port(raw_mc_p, exclude_profile=prof_slug_pj)
+        if free_mc_p != raw_mc_p:
+            print(f"[INFO] Port {raw_mc_p} already assigned to another profile; using local TCP port {free_mc_p} for '{prof_slug_pj}'.")
+        cfg["mc_port"] = free_mc_p
     if payload.get("voicechat_port") is not None:
-        cfg["voicechat_port"] = int(payload["voicechat_port"])
+        raw_vc_p = int(payload["voicechat_port"])
+        free_vc_p = c.allocate_next_vc_port(raw_vc_p, exclude_profile=prof_slug_pj)
+        if free_vc_p != raw_vc_p:
+            print(f"[INFO] VoiceChat port {raw_vc_p} already assigned to another profile; using local UDP port {free_vc_p}.")
+        cfg["voicechat_port"] = free_vc_p
+    if os.name != "nt":
+        cfg["tmux_session"] = f"mc-{c._slugify_profile(prof_slug_pj)}"
+    if cfg.get("server_dir"):
+        c.sync_local_server_port_files(cfg["server_dir"], int(cfg.get("mc_port") or 25565), int(cfg.get("voicechat_port") or 0))
 
     cfg["peers"] = dict(cfg.get("peers") or {})
     if peer.get("node_id") and peer["node_id"] != my_id:
