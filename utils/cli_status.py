@@ -26,7 +26,7 @@ def _get_playit_live_status(cfg: dict[str, Any]) -> tuple[bool, str]:
     if c._agent_alive(cfg):
         code, st = c._local_get(cfg, "/v1/local/status", timeout=2.0)
         if code == 200 and isinstance(st, dict):
-            ps = st.get("providers_status") or {}
+            ps = st.get("providers") or {}
             return bool(ps.get("playit_running")), str(ps.get("playit_address") or saved).strip()
     return False, saved
 

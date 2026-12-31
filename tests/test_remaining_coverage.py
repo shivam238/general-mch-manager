@@ -683,6 +683,22 @@ class RemainingCoverageTests(unittest.TestCase):
             self.assertFalse(ok_bad_rp)
             self.assertIn("remote_port", msg_bad_rp)
 
+    def test_cli_status_reads_providers_key_for_live_playit(self):
+        import mc_cli
+        from utils import cli_status
+
+        cfg = {"providers": {"playit_address": "old.tun.ply.gg"}}
+        with mock.patch.object(mc_cli, "has_systemd_playit", return_value=False), \
+             mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
+             mock.patch.object(
+                 mc_cli,
+                 "_local_get",
+                 return_value=(200, {"ok": True, "providers": {"playit_running": True, "playit_address": "live.tun.ply.gg"}}),
+             ):
+            running, addr = cli_status._get_playit_live_status(cfg)
+        self.assertTrue(running)
+        self.assertEqual(addr, "live.tun.ply.gg")
+
     def test_playit_ui_status_and_systemd_tty_fallback(self):
         import mc_cli
         from utils import tui
