@@ -541,6 +541,7 @@ class SyncRollbackAndPeerMergeTests(unittest.TestCase):
 
 
 class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Linux shell uninstaller tested on ubuntu-latest")
     def test_linux_uninstaller_never_deletes_smp_root_or_unsafe_dir_and_blocks_running_port(self):
         repo_root = Path(__file__).resolve().parent.parent
         un_sh = repo_root / "linux" / "uninstall-mch-manager.sh"
@@ -636,6 +637,7 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
             self.assertTrue(docs.is_dir(), "Parent smp_root (Documents) MUST NOT be deleted!")
             self.assertTrue(keep_note.is_file(), "Unrelated user file in Documents MUST be preserved!")
 
+    @unittest.skipIf(os.name == "nt", "Linux bash updater tested on ubuntu-latest")
     def test_update_sh_git_pull_rolls_back_broken_commit(self):
         repo_root = Path(__file__).resolve().parent.parent
         up_sh = repo_root / "update.sh"
@@ -699,6 +701,36 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
             self.assertIn("rolling back", (r_fail.stdout + r_fail.stderr).lower())
             self.assertEqual((installed_repo / "mc_agent.py").read_text(encoding="utf-8"), "GOOD_MARKER = 'v1'\n")
             self.assertFalse(Path(str(installed_repo) + ".bak").exists())
+
+    @unittest.skipIf(os.name != "nt", "Windows uninstaller PowerShell guard tested on windows-latest")
+    def test_windows_uninstaller_safe_delete_guard_in_powershell(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        bat_text = (repo_root / "windows" / "uninstall-mch-manager.bat").read_text(encoding="utf-8")
+        ps_body = bat_text.split("#PS_START", 1)[1]
+        # Extract Test-SafeDeleteDir function definition cleanly
+        func_end = ps_body.index("$cfgFiles = @()")
+        func_def = ps_body[:func_end]
+        ps_script = (
+            "$installBase = Join-Path $env:LOCALAPPDATA 'mc-host-manager'\n"
+            + func_def
+            + "\n$u = $env:USERPROFILE\n"
+            + "$bad1 = Test-SafeDeleteDir -CandidatePath $u\n"
+            + "$bad2 = Test-SafeDeleteDir -CandidatePath (Join-Path $u 'Documents')\n"
+            + "$bad3 = Test-SafeDeleteDir -CandidatePath 'C:\\'\n"
+            + "$good1 = Test-SafeDeleteDir -CandidatePath (Join-Path $u 'Documents\\myserver')\n"
+            + "$good2 = Test-SafeDeleteDir -CandidatePath (Join-Path $u 'Games\\minecraft\\my_mc_server\\server')\n"
+            + "if ($null -ne $bad1 -or $null -ne $bad2 -or $null -ne $bad3) { exit 2 }\n"
+            + "if ($null -eq $good1 -or $null -eq $good2) { exit 3 }\n"
+            + "Write-Output 'WIN_GUARD_OK'\n"
+        )
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + "\n" + r.stderr)
+        self.assertIn("WIN_GUARD_OK", r.stdout)
 
 
 if __name__ == "__main__":
