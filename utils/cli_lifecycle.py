@@ -148,6 +148,86 @@ def _rollback_failed_cloud_start(cfg: dict[str, Any]) -> None:
         pass
 
 
+def _ensure_systemd_playit_started(providers: list[str]) -> None:
+    c = _cli()
+    if "playit" in providers and c.has_systemd_playit() and not c._systemd_playit_active():
+        r_ns = c.subprocess.run(["sudo", "-n", "systemctl", "start", "playit.service"], capture_output=True, timeout=10, check=False)
+        if r_ns.returncode != 0 and c.sys.stdin.isatty():
+            print("[INFO] playit.service requires sudo authentication to start...")
+            r_int = c.subprocess.run(["sudo", "systemctl", "start", "playit.service"], check=False)
+            if r_int.returncode == 0:
+                for _ in range(10):
+                    if c._systemd_playit_active():
+                        break
+                    c.time.sleep(0.3)
+
+
+def _execute_local_start(
+    cfg: dict[str, Any],
+    mode: str,
+    providers: list[str],
+    *,
+    box_title: str,
+    preserve_paused_on_fail: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Invoke /v1/local/start with optional live TUI progress and print startup summary."""
+    c = _cli()
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "providers": providers,
+        "preserve_paused_on_fail": preserve_paused_on_fail,
+    }
+    if c.ui_is_live():
+        def _start_call() -> tuple[int, dict[str, Any]]:
+            return c._local_post(cfg, "/v1/local/start", payload, timeout=200.0)
+
+        def _start_rows(el: float, tick: int) -> list[str]:
+            rows = [
+                c.format_status_row("spin", "Minecraft Server", c.detect_mc_log_stage(cfg["server_dir"], el), tick=tick),
+            ]
+            for pname, label in (("playit", "Playit.gg"), ("tailscale", "Tailscale"), ("azure", "Azure Relay")):
+                if pname in providers:
+                    rows.append(c.format_status_row("spin", label, "Connecting...", tick=tick))
+                else:
+                    rows.append(c.format_status_row("skip", label, "Not selected"))
+            return rows
+
+        (code, resp), elapsed_s = c.run_with_live_box(box_title, _start_call, _start_rows)
+        if code != 200 or not resp.get("ok"):
+            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+            return False, resp
+        prov_res = resp.get("providers") or {}
+        c.print_startup_summary(
+            cfg,
+            mode,
+            providers,
+            prov_res,
+            resp.get("pid"),
+            elapsed_s,
+            c.get_lan_ipv4(),
+            c.collect_tailscale_info() if "tailscale" in providers else {},
+        )
+        return True, resp
+
+    verb = "RESUMING" if preserve_paused_on_fail else "STARTUP"
+    print(f"\n========== MCSERVER {verb} ({cfg['node_name']}) ==========")
+    print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
+    print("Starting Minecraft server...")
+    code, resp = c._local_post(cfg, "/v1/local/start", payload, timeout=200.0)
+    if code != 200 or not resp.get("ok"):
+        print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+        return False, resp
+
+    prov_res = resp.get("providers") or {}
+    for pname, pres in (prov_res.get("results") or {}).items():
+        tag = "[ OK ]" if pres.get("ok") else "[WARN]"
+        print(f"  {tag} {pname}: {pres.get('msg')}")
+
+    print(f"[ OK ] Minecraft running (PID {resp.get('pid')})")
+    _print_addresses(cfg, providers, prov_res)
+    return True, resp
+
+
 def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     c = _cli()
     skip_backup = False
@@ -202,16 +282,7 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
             print(f"Unknown mode '{args[0]}'. Use local, crossplay, or public.", file=sys.stderr)
             return 2
 
-    if "playit" in providers and c.has_systemd_playit() and not c._systemd_playit_active():
-        r_ns = c.subprocess.run(["sudo", "-n", "systemctl", "start", "playit.service"], capture_output=True, timeout=10, check=False)
-        if r_ns.returncode != 0 and c.sys.stdin.isatty():
-            print("[INFO] playit.service requires sudo authentication to start...")
-            r_int = c.subprocess.run(["sudo", "systemctl", "start", "playit.service"], check=False)
-            if r_int.returncode == 0:
-                for _ in range(10):
-                    if c._systemd_playit_active():
-                        break
-                    c.time.sleep(0.3)
+    _ensure_systemd_playit_started(providers)
 
     ok_ag, msg_ag = c.ensure_local_agent(cfg)
     if not ok_ag:
@@ -242,65 +313,224 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
             return rc_pre
 
         c._set_local_operation(cfg, "booting", "Starting Minecraft server...")
-        if c.ui_is_live():
-            def _start_call() -> tuple[int, dict[str, Any]]:
-                return c._local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
-
-            def _start_rows(el: float, tick: int) -> list[str]:
-                rows = [
-                    c.format_status_row("spin", "Minecraft Server", c.detect_mc_log_stage(cfg["server_dir"], el), tick=tick),
-                ]
-                for pname, label in (("playit", "Playit.gg"), ("tailscale", "Tailscale"), ("azure", "Azure Relay")):
-                    if pname in providers:
-                        rows.append(c.format_status_row("spin", label, "Connecting...", tick=tick))
-                    else:
-                        rows.append(c.format_status_row("skip", label, "Not selected"))
-                return rows
-
-            (code, resp), elapsed_s = c.run_with_live_box(
-                f"MC SERVER • STARTING ({cfg['node_name']})",
-                _start_call,
-                _start_rows,
-            )
-            if code != 200 or not resp.get("ok"):
-                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-                _rollback_failed_cloud_start(cfg)
-                return 1
-            started_ok = True
-            prov_res = resp.get("providers") or {}
-            c.print_startup_summary(
-                cfg,
-                mode,
-                providers,
-                prov_res,
-                resp.get("pid"),
-                elapsed_s,
-                c.get_lan_ipv4(),
-                c.collect_tailscale_info() if "tailscale" in providers else {},
-            )
-            return 0
-
-        print(f"\n========== MCSERVER STARTUP ({cfg['node_name']}) ==========")
-        print(f"Cluster: {cfg.get('cluster_id', 'my-smp')} | Mode: {mode} | Providers: {', '.join(providers) if providers else 'None'}")
-        print("Starting Minecraft server...")
-        code, resp = c._local_post(cfg, "/v1/local/start", {"mode": mode, "providers": providers}, timeout=200.0)
-        if code != 200 or not resp.get("ok"):
-            print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+        ok_start, _resp = _execute_local_start(
+            cfg,
+            mode,
+            providers,
+            box_title=f"MC SERVER • STARTING ({cfg['node_name']})",
+            preserve_paused_on_fail=False,
+        )
+        if not ok_start:
             _rollback_failed_cloud_start(cfg)
             return 1
         started_ok = True
-
-        prov_res = resp.get("providers") or {}
-        for pname, pres in (prov_res.get("results") or {}).items():
-            tag = "[ OK ]" if pres.get("ok") else "[WARN]"
-            print(f"  {tag} {pname}: {pres.get('msg')}")
-
-        print(f"[ OK ] Minecraft running (PID {resp.get('pid')})")
-        _print_addresses(cfg, providers, prov_res)
         return 0
     finally:
         c._set_local_operation(cfg, "idle")
         if not started_ok:
+            c.release_cloud_reservation(cfg)
+
+
+def _format_duration_short(seconds: int | None) -> str:
+    if seconds is None:
+        return "no timeout"
+    sec = max(0, int(seconds))
+    mins, rem = divmod(sec, 60)
+    if mins and rem:
+        return f"{mins}m {rem}s"
+    if mins:
+        return f"{mins}m"
+    return f"{rem}s"
+
+
+def cmd_win_pause(cfg: dict[str, Any], args: list[str] | None = None) -> int:
+    """Stop only the Minecraft process while keeping active network services/providers running."""
+    c = _cli()
+    force_pause = False
+    for a in list(args or []):
+        tok = a.strip().lower()
+        if tok in ("--force", "-f", "--no-timeout", "--indefinite"):
+            force_pause = True
+        else:
+            print("Usage: mcserver pause [--force]", file=sys.stderr)
+            return 2
+
+    if not c._agent_alive(cfg):
+        rt_offline = c.inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        own_offline = c.load_ownership(cfg)
+        if str(own_offline.get("mc_state") or "") == "paused" and not rt_offline["running"]:
+            if force_pause and not own_offline.get("paused_force"):
+                own_offline["paused_force"] = True
+                own_offline["paused_until_epoch"] = None
+                c.save_ownership(own_offline)
+                print("[ OK ] Paused session updated to --force (providers kept active without timeout).")
+                return 0
+            print("[INFO] Minecraft is already paused. Run 'mcserver resume' to start it again, or 'mcserver off' for full shutdown.")
+            return 0
+        if rt_offline["running"]:
+            print("[FAIL] Local MC Host Agent is not running, so running Java cannot be paused safely. Use 'mcserver off' instead.", file=sys.stderr)
+            return 1
+        print("[FAIL] Minecraft server is not running. Start it with 'mcserver on'.", file=sys.stderr)
+        return 1
+
+    code_st, st = c._local_get(cfg, "/v1/local/status")
+    if code_st != 200 or not st.get("ok"):
+        print(f"[FAIL] Could not query local agent status ({st.get('msg') or f'HTTP {code_st}'}).", file=sys.stderr)
+        return 1
+    rt_pre = st.get("runtime") or {}
+    own_pre = st.get("ownership") or {}
+    is_paused_now = str(own_pre.get("mc_state") or "") == "paused"
+    if rt_pre.get("running") and not st.get("managed_running"):
+        mc_port = int(cfg.get("mc_port") or 25565)
+        print(f"[FAIL] Port {mc_port} or Minecraft process is running outside agent control.", file=sys.stderr)
+        return 1
+    if not rt_pre.get("running") and not st.get("managed_running") and not is_paused_now:
+        print("[FAIL] Minecraft server is not running. Start it with 'mcserver on'.", file=sys.stderr)
+        return 1
+
+    c._set_local_operation(cfg, "pausing", "Pausing Minecraft (keeping providers active)...")
+    try:
+        if c.ui_is_live() and not is_paused_now:
+            def _pause_call() -> tuple[int, dict[str, Any]]:
+                return c._local_post(cfg, "/v1/local/pause", {"force": force_pause}, timeout=200.0)
+
+            def _pause_rows(_el: float, tick: int) -> list[str]:
+                return [
+                    c.format_status_row("spin", "Minecraft Server", "Saving world & stopping Java...", tick=tick),
+                    c.format_status_row("ok", "Providers", "Keeping active services running"),
+                ]
+
+            (code, resp), elapsed_s = c.run_with_live_box("MC SERVER • PAUSE", _pause_call, _pause_rows)
+        else:
+            if not c.ui_is_live() and not is_paused_now:
+                print("\n========== PAUSE SERVER ==========")
+                print("Saving & stopping Minecraft while keeping active services running...")
+            elapsed_s = 0.0
+            code, resp = c._local_post(cfg, "/v1/local/pause", {"force": force_pause}, timeout=200.0)
+
+        if code != 200 or not resp.get("ok"):
+            print(f"[FAIL] {resp.get('msg') or f'HTTP {code}'}", file=sys.stderr)
+            return 1
+
+        own_after = resp.get("ownership") or {}
+        kept = list(own_after.get("active_providers") or [])
+        prov_text = ", ".join(kept) if kept else "Local mode (no external providers)"
+        rem_text = _format_duration_short(resp.get("remaining_seconds"))
+
+        if resp.get("already_paused"):
+            if resp.get("upgraded_to_force"):
+                msg_line = "Upgraded pause to --force (auto-stop timer disabled)"
+            elif own_after.get("paused_force"):
+                msg_line = "Already paused (--force, no timeout)"
+            else:
+                msg_line = f"Already paused (services auto-stop in {rem_text})"
+            if c.ui_is_live():
+                print(c.format_status_row("ok", "Minecraft Server", msg_line, msg_width=0))
+                print(c.format_status_row("ok", "Active Services", prov_text, msg_width=0))
+            else:
+                print(f"[INFO] {msg_line}. Kept active: {prov_text}.")
+            return 0
+
+        if c.ui_is_live():
+            print()
+            print(c.format_status_row("ok", "Minecraft Server", "Saved & paused (Java stopped cleanly)", f"{elapsed_s:.2f}s", msg_width=0))
+            print(c.format_status_row("ok", "Active Services", f"Kept running: {prov_text}", msg_width=0))
+            timer_desc = (
+                "Disabled (--force): services stay active until 'mcserver resume' or 'mcserver off'"
+                if force_pause
+                else f"Services auto-stop after {rem_text} if idle ('mcserver pause --force' to keep longer)"
+            )
+            print(c.format_status_row("ok" if force_pause else "skip", "Pause Timer", timer_desc, msg_width=0))
+        else:
+            print(f"[ OK ] Minecraft paused safely (providers kept running: {prov_text}).")
+            if force_pause:
+                print("[INFO] Force-pause enabled: services will stay running until 'mcserver resume' or 'mcserver off'.")
+            else:
+                print(f"[INFO] Auto-cleanup timer: remaining services will auto-stop after {rem_text} to save RAM/credits.")
+                print("       Need longer? Run: mcserver pause --force")
+        print("       Commands like 'mcserver backup' / 'mcserver restore' now work safely.")
+        if not force_pause:
+            print("       Run 'mcserver status --watch' for a live countdown, or 'mcserver resume' / 'mcserver off'.")
+        else:
+            print("       Run 'mcserver resume' to restart Minecraft, or 'mcserver off' for full shutdown.")
+        return 0
+    finally:
+        c._set_local_operation(cfg, "idle")
+
+
+def cmd_win_resume(cfg: dict[str, Any], args: list[str] | None = None) -> int:
+    """Resume a paused Minecraft server reusing its kept active services/providers."""
+    c = _cli()
+    if args:
+        print("Usage: mcserver resume", file=sys.stderr)
+        return 2
+
+    ok_ag, msg_ag = c.ensure_local_agent(cfg)
+    if not ok_ag:
+        print(f"[FAIL] {msg_ag}", file=sys.stderr)
+        return 1
+
+    code_st, st = c._local_get(cfg, "/v1/local/status")
+    if code_st != 200 or not st.get("ok"):
+        print(f"[FAIL] Could not query local agent status ({st.get('msg') or f'HTTP {code_st}'}).", file=sys.stderr)
+        return 1
+
+    rt_pre = st.get("runtime") or {}
+    own = st.get("ownership") or c.load_ownership(cfg)
+    if rt_pre.get("running") or st.get("managed_running"):
+        print("[FAIL] Minecraft server is already running.", file=sys.stderr)
+        return 1
+    if str(own.get("mc_state") or "") != "paused":
+        if own.get("last_pause_expired_at"):
+            print(
+                "[FAIL] Paused session auto-stopped after the 15-minute timeout to save resources. Run 'mcserver on' to start again.",
+                file=sys.stderr,
+            )
+        else:
+            print("[FAIL] Minecraft server is not paused. Run 'mcserver on' to start.", file=sys.stderr)
+        return 1
+
+    providers = list(
+        own.get("paused_providers")
+        if own.get("paused_providers") is not None
+        else (
+            own.get("requested_providers")
+            if own.get("requested_providers") is not None
+            else (own.get("active_providers") or [])
+        )
+    )
+    mode = str(own.get("paused_mode") or ("crossplay" if providers else "local"))
+    _ensure_systemd_playit_started(providers)
+
+    acquired_cloud = False
+    c._set_local_operation(cfg, "resuming", "Checking cluster lock & resuming Minecraft...")
+    try:
+        rc_pre, pre_info = c.cmd_pre_resume(cfg)
+        if rc_pre != 0:
+            return rc_pre
+        acquired_cloud = bool((pre_info or {}).get("acquired_cloud"))
+
+        c._set_local_operation(cfg, "booting", "Resuming Minecraft server...")
+        ok_start, _resp = _execute_local_start(
+            cfg,
+            mode,
+            providers,
+            box_title=f"MC SERVER • RESUMING ({cfg['node_name']})",
+            preserve_paused_on_fail=True,
+        )
+        if not ok_start:
+            if acquired_cloud:
+                _rollback_failed_cloud_start(cfg)
+            return 1
+        return 0
+    finally:
+        c._set_local_operation(cfg, "idle")
+        if acquired_cloud and c.load_ownership(cfg).get("mc_state") != "running":
             c.release_cloud_reservation(cfg)
 
 
@@ -330,6 +560,7 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
 
     code_st, st = c._local_get(cfg, "/v1/local/status")
     was_running = bool(code_st == 200 and (st.get("managed_running") or (st.get("runtime") or {}).get("running")))
+    was_paused = bool(code_st == 200 and str((st.get("ownership") or {}).get("mc_state") or "") == "paused")
 
     c._set_local_operation(cfg, "stopping", "Stopping Minecraft server...")
     try:
@@ -365,41 +596,60 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                 playit_clean = c._stop_systemd_playit_if_needed()
                 if c.ui_is_live():
                     print()
-                    print(c.format_status_row("skip", "Minecraft Server", "Already stopped", msg_width=0))
+                    print(
+                        c.format_status_row(
+                            "ok" if was_paused else "skip",
+                            "Minecraft Server",
+                            "Paused session closed cleanly" if was_paused else "Already stopped",
+                            msg_width=0,
+                        )
+                    )
                     if playit_clean:
-                        print(c.format_status_row("ok", "Providers", "Verified clean (Tailscale preserved)", msg_width=0))
+                        print(
+                            c.format_status_row(
+                                "ok",
+                                "Providers",
+                                "Stopped remaining providers (Tailscale preserved)" if was_paused else "Verified clean (Tailscale preserved)",
+                                msg_width=0,
+                            )
+                        )
                     else:
                         print(c.format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
                     print()
                 else:
                     if playit_clean:
-                        print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
+                        if was_paused:
+                            print("\n[ OK ] Paused session ended & remaining providers stopped cleanly (personal Tailscale preserved).")
+                        else:
+                            print("\n[INFO] Minecraft is already stopped (providers verified clean; personal Tailscale preserved).")
                     else:
-                        print("\n[WARN] Minecraft is already stopped, but playit.service is still running.")
-                if cfg.get("enabled") and c.cloud_configured(cfg):
-                    ok_cs, _msg_cs, cs = c.fetch_cloud_state(cfg)
-                    if (
-                        ok_cs
-                        and str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
-                        and (str(cs.get("mc_state") or "") == "running" or str(cs.get("sync_state") or "") != "synced")
-                    ):
-                        print("[INFO] Cloud still marks your session as running/dirty — syncing & releasing Cloud lock...")
-                        return c.cmd_post_stop(cfg)
-                return 0
+                        print("\n[WARN] Minecraft is stopped, but playit.service is still running.")
+                if not was_paused:
+                    if cfg.get("enabled") and c.cloud_configured(cfg):
+                        ok_cs, _msg_cs, cs = c.fetch_cloud_state(cfg)
+                        if (
+                            ok_cs
+                            and str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
+                            and (str(cs.get("mc_state") or "") == "running" or str(cs.get("sync_state") or "") != "synced")
+                        ):
+                            print("[INFO] Cloud still marks your session as running/dirty — syncing & releasing Cloud lock...")
+                            return c.cmd_post_stop(cfg)
+                    return 0
 
-            print("\n========== SHUTDOWN ==========")
-            print("Sending graceful save-all + stop to Minecraft...")
-            code, resp = c._local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
-            if code != 200 or not resp.get("ok"):
-                print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
-                return 1
-            playit_clean = c._stop_systemd_playit_if_needed()
-            if playit_clean:
-                print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
-            else:
-                print("[WARN] Minecraft stopped safely, but playit.service is still running (personal Tailscale preserved).")
+            if was_running:
+                print("\n========== SHUTDOWN ==========")
+                print("Sending graceful save-all + stop to Minecraft...")
+                code, resp = c._local_post(cfg, "/v1/local/stop", {}, timeout=200.0)
+                if code != 200 or not resp.get("ok"):
+                    print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
+                    return 1
+                playit_clean = c._stop_systemd_playit_if_needed()
+                if playit_clean:
+                    print("[ OK ] Minecraft stopped safely & providers cleaned up (personal Tailscale preserved).")
+                else:
+                    print("[WARN] Minecraft stopped safely, but playit.service is still running (personal Tailscale preserved).")
 
-        if was_running and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and c.sys.stdin.isatty():
+        if (was_running or was_paused) and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and c.sys.stdin.isatty():
             ans = input("Create verified local backup (changes-only)? [y/N] (default N): ").strip().upper() or "N"
             if ans == "Y":
                 print("Creating verified backup...")
@@ -413,7 +663,7 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                 else:
                     print(f"[WARN] Backup failed: {b_resp.get('msg')}")
 
-        if was_running:
+        if was_running or was_paused:
             rc_post = c.cmd_post_stop(cfg)
             if rc_post != 0:
                 return rc_post
@@ -461,22 +711,29 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
     if not c.ui_is_live():
         lbl_hdr = "FULL BACKUP" if mode == "full" else "INCREMENTAL BACKUP"
         print(f"\n========== {lbl_hdr} ==========")
+    marked_op = bool(c._agent_alive(cfg))
+    if marked_op:
+        c._set_local_operation(cfg, "backup", "Creating verified backup")
     try:
-        res, bkp_s = c.run_with_progress_box(
-            "MC SERVER • FULL BACKUP" if mode == "full" else "MC SERVER • BACKUP",
-            lambda cb: c.backup_manager.create_smart_backup(
-                cfg["server_dir"],
-                cfg["backups_dir"],
-                mode=mode,
-                keep=int(cfg.get("backup_retention", 10)),
-                progress_cb=cb,
-                cluster_id=str(cfg.get("cluster_id") or ""),
-            ),
-            label="Full Archive" if mode == "full" else "Diff Archive",
-        )
-    except Exception as exc:
-        print(f"[FAIL] Backup failed: {exc}", file=sys.stderr)
-        return 1
+        try:
+            res, bkp_s = c.run_with_progress_box(
+                "MC SERVER • FULL BACKUP" if mode == "full" else "MC SERVER • BACKUP",
+                lambda cb: c.backup_manager.create_smart_backup(
+                    cfg["server_dir"],
+                    cfg["backups_dir"],
+                    mode=mode,
+                    keep=int(cfg.get("backup_retention", 10)),
+                    progress_cb=cb,
+                    cluster_id=str(cfg.get("cluster_id") or ""),
+                ),
+                label="Full Archive" if mode == "full" else "Diff Archive",
+            )
+        except Exception as exc:
+            print(f"[FAIL] Backup failed: {exc}", file=sys.stderr)
+            return 1
+    finally:
+        if marked_op:
+            c._set_local_operation(cfg, "idle")
     kind = str(res.get("kind") or "")
     arc = res.get("archive")
     if kind == "unchanged":
@@ -575,21 +832,28 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
 
     if not c.ui_is_live():
         print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
+    marked_op = bool(c._agent_alive(cfg))
+    if marked_op:
+        c._set_local_operation(cfg, "restore", f"Restoring {target.name}")
     try:
-        (ok_res, res_msg), rst_s = c.run_with_progress_box(
-            "MC SERVER • RESTORE",
-            lambda cb: c.backup_manager.restore_tar_backup(
-                target,
-                cfg["server_dir"],
-                progress_cb=cb,
-                cluster_id=str(cfg.get("cluster_id") or ""),
-                force=force_restore,
-            ),
-            label="Verify & Restore",
-        )
-    except Exception as e:
-        print(f"[FAIL] Restore aborted safely (previous files preserved): {e}", file=sys.stderr)
-        return 1
+        try:
+            (ok_res, res_msg), rst_s = c.run_with_progress_box(
+                "MC SERVER • RESTORE",
+                lambda cb: c.backup_manager.restore_tar_backup(
+                    target,
+                    cfg["server_dir"],
+                    progress_cb=cb,
+                    cluster_id=str(cfg.get("cluster_id") or ""),
+                    force=force_restore,
+                ),
+                label="Verify & Restore",
+            )
+        except Exception as e:
+            print(f"[FAIL] Restore aborted safely (previous files preserved): {e}", file=sys.stderr)
+            return 1
+    finally:
+        if marked_op:
+            c._set_local_operation(cfg, "idle")
     if not ok_res:
         print(f"[FAIL] Restore aborted safely: {res_msg}", file=sys.stderr)
         return 1
@@ -880,6 +1144,11 @@ def _fetch_remote_branch_sha(repo: str, branch: str, timeout: float = 2.5) -> st
 def _any_local_mc_running(cfg: dict[str, Any]) -> bool:
     c = _cli()
     try:
+        if str(c.load_ownership(cfg).get("mc_state") or "") == "paused":
+            return True
+    except Exception:
+        pass
+    try:
         if c.inspect_minecraft_runtime(
             cfg["server_dir"],
             server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
@@ -895,6 +1164,14 @@ def _any_local_mc_running(cfg: dict[str, Any]) -> bool:
             sdir = str(pcfg.get("server_dir") or "").strip()
             if not sdir:
                 continue
+            pstate = str(prof.get("state_dir") or "").strip()
+            if pstate:
+                try:
+                    own_raw = json.loads((Path(pstate) / "cluster_ownership.json").read_text(encoding="utf-8"))
+                    if isinstance(own_raw, dict) and str(own_raw.get("mc_state") or "") == "paused":
+                        return True
+                except Exception:
+                    pass
             if c.inspect_minecraft_runtime(
                 sdir,
                 server_jar=str(pcfg.get("server_jar") or "fabric-server-launch.jar"),

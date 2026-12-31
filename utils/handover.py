@@ -255,6 +255,13 @@ def handle_handover_prepare(
         own["mc_pid"] = None
         own["active_providers"] = []
         own["joining_addresses"] = {}
+        own.pop("paused_providers", None)
+        own.pop("paused_mode", None)
+        own.pop("requested_providers", None)
+        own.pop("paused_force", None)
+        own.pop("paused_until_epoch", None)
+        own.pop("paused_at_utc", None)
+        own.pop("last_pause_expired_at", None)
         save_ownership(own)
 
         # Create fast incremental/differential safety backup before transferring hosting

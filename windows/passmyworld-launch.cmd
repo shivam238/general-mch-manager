@@ -1,4 +1,5 @@
 @echo off
+title PassMyWorld
 setlocal
 set "PMW_BIN=%~dp0"
 set "PMW_BASE=%PMW_BIN%.."

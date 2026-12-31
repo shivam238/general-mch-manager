@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import platform
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +30,23 @@ def _get_playit_live_status(cfg: dict[str, Any]) -> tuple[bool, str]:
     return False, saved
 
 
-def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
+def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False) -> int:
     c = _cli()
+    if watch and not brief and c.ui_is_live():
+        try:
+            while True:
+                sys.stdout.write("\x1b[2J\x1b[H")
+                rc_w = cmd_status(cfg, brief=False, watch=False)
+                print("  [Live status — press Ctrl+C to return]")
+                sys.stdout.flush()
+                own_w = c.load_ownership(cfg)
+                if str(own_w.get("mc_state") or "") != "paused":
+                    return rc_w
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            print()
+            return 0
+
     own = c.load_ownership(cfg)
     rt = c.inspect_minecraft_runtime(
         cfg["server_dir"],
@@ -80,7 +96,13 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
     print("========== MCSERVER STATUS ==========")
     print(f"Host:                  {cfg['node_name']} ({cfg['node_id']}, {cfg['os']})")
     print(f"Server Directory:      {cfg['server_dir']}")
-    print(f"Minecraft Server:      {'Running' if rt['running'] else 'Stopped'}")
+    if rt["running"]:
+        mc_status_str = "Running"
+    elif str(own.get("mc_state") or "") == "paused":
+        mc_status_str = c.format_pause_summary(own)
+    else:
+        mc_status_str = "Stopped"
+    print(f"Minecraft Server:      {mc_status_str}")
     print(f"Cluster Mode:          {'Enabled' if cfg.get('enabled') else 'Standalone'}")
     print(f"Active Owner:          {own.get('owner_name')} ({own.get('owner_id')}, epoch {own.get('epoch')})")
     print(f"Transfer State:        {own.get('transfer_state')}")
@@ -164,7 +186,8 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False) -> int:
                     op_lbl = f"SYNCING/STARTING ({op.get('detail') or op_s}, {c._format_op_elapsed(op.get('elapsed_s'))})"
                     print(f"  {pid}: {op_lbl} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
                 else:
-                    print(f"  {pid}: ONLINE | MC={'running' if pr.get('running') else 'stopped'} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
+                    mc_lbl = "running" if pr.get("running") else ("paused" if po.get("mc_state") == "paused" else "stopped")
+                    print(f"  {pid}: ONLINE | MC={mc_lbl} | owner={po.get('owner_id')} @ epoch {po.get('epoch')}")
                 addrs = po.get("joining_addresses") or {}
                 if addrs:
                     print(f"    Active addresses: {addrs}")

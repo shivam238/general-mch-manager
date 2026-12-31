@@ -536,6 +536,9 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
 
     my_id = cfg["node_id"]
     own = c.load_ownership(cfg)
+    if str(own.get("mc_state") or "") == "paused" and not force_abandon:
+        print("[FAIL] Server is currently paused with providers active. Run 'mcserver off' first before leaving.", file=sys.stderr)
+        return 1
     peers = dict(cfg.get("peers") or {})
     still_sole_unsynced_owner = bool(cfg.get("enabled") and own.get("owner_id") == my_id and peers)
     if still_sole_unsynced_owner and c.cloud_configured(cfg):

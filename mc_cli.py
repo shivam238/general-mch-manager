@@ -27,6 +27,7 @@ from utils.cli_cluster import (
     _set_local_operation,
     cmd_post_start,
     cmd_post_stop,
+    cmd_pre_resume,
     cmd_pre_start,
     cmd_sync_push,
 )
@@ -45,7 +46,9 @@ from utils.cli_lifecycle import (
     cmd_win_console,
     cmd_win_off,
     cmd_win_on,
+    cmd_win_pause,
     cmd_win_restore,
+    cmd_win_resume,
 )
 from utils.cli_pairing import (
     _detect_local_endpoints,
@@ -139,6 +142,7 @@ from utils.tui import (
     box_lines,
     detect_mc_log_stage,
     enable_terminal_vt,
+    format_pause_summary,
     format_status_row,
     print_help_box,
     print_startup_summary,
@@ -148,6 +152,7 @@ from utils.tui import (
     resolve_active_host_info,
     run_with_live_box,
     run_with_progress_box,
+    set_terminal_title,
     ui_is_live,
 )
 
@@ -401,6 +406,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     cfg = load_cluster_config()
     cmd = args[0].lower()
     rest = args[1:]
+    if cmd not in ("launch-check", "status-brief"):
+        set_terminal_title("PassMyWorld")
 
     if cmd == "set-path":
         p = argparse.ArgumentParser()
@@ -450,7 +457,7 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
                 pass
         return 0
 
-    if cmd in ("on", "start", "status", "backup", "restore", "sync-push", "cloud-seed"):
+    if cmd in ("on", "start", "resume", "status", "backup", "restore", "sync-push", "cloud-seed"):
         cfg = _maybe_resolve_moved_server_dir(cfg)
 
     if cmd in ("servers", "profiles"):
@@ -675,12 +682,17 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     # Full native server lifecycle commands (used on Windows, or directly via mc_cli.py)
     if cmd in ("on", "start"):
         return cmd_win_on(cfg, rest)
+    if cmd == "pause":
+        return cmd_win_pause(cfg, rest)
+    if cmd == "resume":
+        return cmd_win_resume(cfg, rest)
     if cmd in ("off", "shutdown", "stop"):
         return cmd_win_off(cfg)
     if cmd == "restart" or (cmd == "full" and rest and rest[0].lower() == "restart"):
         return cmd_restart(cfg)
     if cmd == "status":
-        return cmd_status(cfg, brief=False)
+        watch_flag = any(a in ("--watch", "-w") for a in rest)
+        return cmd_status(cfg, brief=False, watch=watch_flag)
     if cmd == "backup":
         return cmd_win_backup(cfg, rest)
     if cmd == "restore":

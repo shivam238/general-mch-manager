@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+printf '\033]0;PassMyWorld\007' 2>/dev/null || true
 LOCAL_BIN="${MCH_LOCAL_BIN:-$HOME/.local/bin}"
 SHARE_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/mc-host-manager"
 REPO_INSTALL="$SHARE_BASE/repo"
@@ -35,4 +36,19 @@ else
     echo "[FAIL] mcserver not found at $MC"
 fi
 echo
+tmp_rc="$(mktemp "${TMPDIR:-/tmp}/pmw-bashrc-XXXXXX" 2>/dev/null || true)"
+if [[ -n "$tmp_rc" ]]; then
+    cat > "$tmp_rc" <<'PMWEOF'
+rm -f "${PMW_TMP_RC:-}" 2>/dev/null || true
+[[ -f /etc/bashrc ]] && source /etc/bashrc
+[[ -f "$HOME/.bashrc" ]] && source "$HOME/.bashrc"
+_pmw_title() { printf '\033]0;PassMyWorld\007'; }
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND+=(_pmw_title)
+else
+    PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_pmw_title"
+fi
+PMWEOF
+    exec env PMW_TMP_RC="$tmp_rc" bash --rcfile "$tmp_rc" -i
+fi
 exec bash

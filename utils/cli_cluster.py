@@ -313,6 +313,95 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
     return 1
 
 
+def cmd_pre_resume(cfg: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Verify local/peer/Cloud ownership before resuming a paused Minecraft server."""
+    from utils.sync_manifest import recover_incomplete_sync_rollbacks
+
+    if cfg.get("server_dir"):
+        ok_rec, msg_rec = recover_incomplete_sync_rollbacks(cfg["server_dir"])
+        if not ok_rec:
+            print(f"[FAIL] {msg_rec}", file=sys.stderr)
+            return 1, {}
+        if msg_rec:
+            print(f"[WARN] {msg_rec}")
+    if not cfg.get("enabled"):
+        return 0, {"acquired_cloud": False}
+
+    c = _cli()
+    ok_busy, msg_busy = _check_peer_active_operations(cfg)
+    if not ok_busy:
+        print(f"[FAIL] {msg_busy}", file=sys.stderr)
+        return 1, {}
+
+    own = c.load_ownership(cfg)
+    my_id = str(cfg["node_id"])
+    rt = c.inspect_minecraft_runtime(
+        cfg["server_dir"],
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+
+    acquired_cloud = False
+    if c.cloud_configured(cfg):
+        from utils.handover import finalize_pending_cloud_commit
+
+        ok_pc, msg_pc, _ = finalize_pending_cloud_commit(cfg)
+        if not ok_pc:
+            print(f"[FAIL] Fail-closed: pending Cloud ownership update failed ({msg_pc})", file=sys.stderr)
+            return 1, {}
+        ok_cs, msg_cs, cstate = c.fetch_cloud_state(cfg)
+        if not ok_cs:
+            print(f"[FAIL] Fail-closed: cannot verify Cloudflare Durable Object lock ({msg_cs})", file=sys.stderr)
+            return 1, {}
+        c_epoch = int(cstate.get("epoch") or 0)
+        c_owner = str(cstate.get("owner_id") or "")
+        c_mc_state = str(cstate.get("mc_state") or "stopped")
+        c_pending = cstate.get("pending_start")
+        if isinstance(c_pending, dict) and c_pending.get("node_id") and c_pending.get("node_id") != my_id:
+            p_who = str(c_pending.get("node_name") or c_pending.get("node_id"))
+            p_what = str(c_pending.get("detail") or c_pending.get("phase") or "starting")
+            print(f"[FAIL] Fail-closed: {p_who} is already syncing/starting in Cloud ({p_what}). Wait until they finish.", file=sys.stderr)
+            return 1, {}
+        if c_owner and c_owner != my_id:
+            c_owner_name = str(cstate.get("owner_name") or c_owner)
+            print(
+                f"[FAIL] Cloud ownership moved to {c_owner_name} ({c_owner}) while paused. "
+                "Run 'mcserver off' to clean up local providers and 'mcserver on' to sync.",
+                file=sys.stderr,
+            )
+            return 1, {}
+        for pid in (cfg.get("peers") or {}).keys():
+            if pid == my_id:
+                continue
+            ok_p, _, pdata = c.query_peer_status(cfg, pid, timeout=2.5)
+            if ok_p and (pdata.get("runtime") or {}).get("running"):
+                print(f"[FAIL] Fail-closed: peer '{pid}' reports Minecraft is running!", file=sys.stderr)
+                return 1, {}
+        if c_mc_state != "running" or c_owner != my_id:
+            ok_acq, msg_acq, new_cstate = c.acquire_cloud_lock(cfg, expected_epoch=c_epoch)
+            if not ok_acq:
+                print(f"[FAIL] Cloud lock rejected resume: {msg_acq}", file=sys.stderr)
+                return 1, {}
+            acquired_cloud = True
+            with c.cluster_mutex(timeout_seconds=10.0):
+                own2 = c.load_ownership(cfg)
+                own2["epoch"] = int(new_cstate.get("epoch") or own2.get("epoch") or 1)
+                own2["owner_id"] = my_id
+                own2["owner_name"] = cfg["node_name"]
+                c.save_ownership(own2)
+    else:
+        safety = c.evaluate_local_start_safety(cfg, own, rt)
+        if not safety["can_start"]:
+            print(f"[FAIL] {safety['reason']}", file=sys.stderr)
+            return 1, {}
+
+    sess_lock = _primary_world_dir(cfg["server_dir"]) / "session.lock"
+    if sess_lock.exists() and not rt["java_pids"] and not rt["tcp_port_open"]:
+        sess_lock.unlink(missing_ok=True)
+    return 0, {"acquired_cloud": acquired_cloud}
+
+
 def cmd_post_start(cfg: dict[str, Any], providers_csv: str = "", addresses_json: str = "") -> int:
     if not cfg.get("enabled"):
         return 0
@@ -421,6 +510,12 @@ def cmd_sync_push(cfg: dict[str, Any], rest: list[str]) -> int:
     )
     if rt["running"]:
         print("[FAIL] Stop Minecraft first before pushing to Cloud.", file=sys.stderr)
+        return 1
+    if str(c.load_ownership(cfg).get("mc_state") or "") == "paused":
+        print(
+            "[FAIL] Server is currently paused with providers still active. Run 'mcserver off' first to stop providers and push to Cloud cleanly.",
+            file=sys.stderr,
+        )
         return 1
     if not c.cloud_configured(cfg):
         print("[FAIL] Cloud coordinator/storage is not configured.", file=sys.stderr)

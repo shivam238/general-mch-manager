@@ -208,6 +208,19 @@ def peer_has_unsynced_local_changes(
     )
 
 
+DEFAULT_PAUSE_TIMEOUT_SECONDS = 900
+
+
+def get_pause_timeout_seconds() -> int:
+    raw = str(os.environ.get("MC_PAUSE_TIMEOUT_SECONDS") or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_PAUSE_TIMEOUT_SECONDS
+
+
 class OfflineAutoSyncWatcher:
     """Background watcher that auto-pushes offline mod/config edits to Cloud once settled."""
 
@@ -234,8 +247,100 @@ class OfflineAutoSyncWatcher:
             self._mem_cache_data = data
         return data
 
+    def _expire_paused_session_if_due(self) -> str:
+        from utils.cloud_sync import cloud_configured, mark_cloud_stopped, push_server_to_cloud
+
+        try:
+            cfg = load_cluster_config()
+            own = load_ownership(cfg)
+        except Exception:
+            return ""
+        if str(own.get("mc_state") or "") != "paused" or own.get("paused_force"):
+            return ""
+        until_raw = own.get("paused_until_epoch")
+        if until_raw is None:
+            return ""
+        try:
+            until_ts = float(until_raw)
+        except (TypeError, ValueError):
+            return ""
+        if time.time() < until_ts or self.mc_server.is_running():
+            return ""
+
+        state_dir = get_cluster_state_dir()
+        if str(get_active_operation(state_dir).get("state") or "idle") != "idle":
+            return "busy"
+        if not _local_op_lock.acquire(blocking=False):
+            return "busy"
+        expired_cloud_push = False
+        try:
+            with cluster_mutex(timeout_seconds=2.0):
+                cfg = load_cluster_config()
+                own = load_ownership(cfg)
+                if str(own.get("mc_state") or "") != "paused" or own.get("paused_force"):
+                    return ""
+                until_cur = own.get("paused_until_epoch")
+                if until_cur is None or time.time() < float(until_cur):
+                    return ""
+                if self.mc_server.is_running():
+                    return ""
+                rt = inspect_minecraft_runtime(
+                    cfg["server_dir"],
+                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                    mc_port=int(cfg.get("mc_port", 25565)),
+                    vc_port=int(cfg.get("voicechat_port", 24454)),
+                )
+                if rt["running"]:
+                    return ""
+                win_providers.stop_all()
+                own["mc_state"] = "stopped"
+                own["mc_pid"] = None
+                own["active_providers"] = []
+                own["joining_addresses"] = {}
+                own["last_pause_expired_at"] = time.time()
+                own.pop("paused_providers", None)
+                own.pop("paused_mode", None)
+                own.pop("requested_providers", None)
+                own.pop("paused_force", None)
+                own.pop("paused_until_epoch", None)
+                own.pop("paused_at_utc", None)
+                append_history(own, "pause_expired_shutdown", "auto-stopped providers after pause timeout")
+                save_ownership(own)
+                expired_cloud_push = bool(cfg.get("enabled") and cloud_configured(cfg))
+
+            if expired_cloud_push:
+                set_active_operation(state_dir, state="pushing_cloud", detail="Syncing expired pause session to Cloud")
+                try:
+                    ok_ms, _msg_ms, cs_stopped = mark_cloud_stopped(cfg)
+                    if ok_ms:
+                        push_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
+                        if isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None:
+                            push_kw["expected_epoch"] = int(cs_stopped["epoch"])
+                        ok_p, _msg_p, cstate2 = push_server_to_cloud(cfg, **push_kw)
+                        if ok_p:
+                            with cluster_mutex(timeout_seconds=10.0):
+                                own2 = load_ownership(cfg)
+                                own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
+                                own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or "")
+                                save_ownership(own2)
+                finally:
+                    set_active_operation(state_dir, state="idle")
+            print("[mc-agent] Pause timeout expired; active providers stopped.", flush=True)
+            return "pause_expired"
+        except TimeoutError:
+            return "busy"
+        except Exception as e:
+            return f"error:{e}"
+        finally:
+            _local_op_lock.release()
+
     def step(self) -> str:
         from utils.cloud_sync import cloud_configured, fetch_cloud_state, push_server_to_cloud
+
+        pause_res = self._expire_paused_session_if_due()
+        if pause_res:
+            return pause_res
 
         cfg = load_cluster_config()
         if not cfg.get("enabled") or not cfg.get("auto_sync_offline_changes", True):
@@ -609,6 +714,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         if path == "/v1/local/start":
             with _local_op_lock:
                 providers = list(body.get("providers") or [])
+                req_mode = str(body.get("mode") or ("crossplay" if providers else "local")).strip().lower()
+                preserve_paused_on_fail = bool(body.get("preserve_paused_on_fail"))
                 with cluster_mutex(timeout_seconds=15.0):
                     try:
                         own = load_ownership(cfg)
@@ -683,10 +790,11 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                         mc_server.stop(timeout_seconds=20.0, force_kill_on_timeout=True)
                     except Exception:
                         pass
-                    try:
-                        win_providers.stop_all()
-                    except Exception:
-                        pass
+                    if not preserve_paused_on_fail:
+                        try:
+                            win_providers.stop_all()
+                        except Exception:
+                            pass
                     try:
                         wait_for_minecraft_stopped(
                             server_dir,
@@ -713,6 +821,13 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     own["mc_state"] = "running"
                     own["mc_pid"] = mc_server.get_pid()
                     own["active_providers"] = prov_res.get("active_providers", providers)
+                    own["requested_providers"] = list(providers)
+                    own["paused_mode"] = req_mode
+                    own.pop("paused_providers", None)
+                    own.pop("paused_force", None)
+                    own.pop("paused_until_epoch", None)
+                    own.pop("paused_at_utc", None)
+                    own.pop("last_pause_expired_at", None)
                     own["joining_addresses"] = prov_res.get("addresses", {})
                     append_history(own, "server_started", f"providers={','.join(providers) or 'local'}")
                     save_ownership(own)
@@ -739,6 +854,103 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             _send_json(handler, {"ok": True, "active_operation": res_op})
             return True
 
+        if path == "/v1/local/pause":
+            force_pause = bool((body or {}).get("force"))
+            timeout_s = None if force_pause else get_pause_timeout_seconds()
+            with _local_op_lock, cluster_mutex(timeout_seconds=15.0):
+                try:
+                    own = load_ownership(cfg)
+                except CorruptStateError as exc:
+                    _send_json(handler, {"ok": False, "msg": str(exc)}, code=500)
+                    return True
+                rt = inspect_minecraft_runtime(
+                    cfg["server_dir"],
+                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                    mc_port=int(cfg.get("mc_port", 25565)),
+                )
+                if own.get("mc_state") == "paused" and not rt["running"] and not mc_server.is_running():
+                    upgraded = False
+                    if force_pause and not own.get("paused_force"):
+                        own["paused_force"] = True
+                        own["paused_until_epoch"] = None
+                        append_history(own, "server_pause_forced", "disabled auto-cleanup timer")
+                        save_ownership(own)
+                        upgraded = True
+                    set_active_operation(get_cluster_state_dir(), state="idle")
+                    rem_s = (
+                        None
+                        if (own.get("paused_force") or own.get("paused_until_epoch") is None)
+                        else max(0, int(float(own["paused_until_epoch"]) - time.time()))
+                    )
+                    _send_json(handler, {
+                        "ok": True,
+                        "already_paused": True,
+                        "upgraded_to_force": upgraded,
+                        "force": bool(own.get("paused_force")),
+                        "timeout_seconds": None if own.get("paused_force") else timeout_s,
+                        "remaining_seconds": rem_s,
+                        "providers": win_providers.status_snapshot(cfg),
+                        "ownership": own,
+                    })
+                    return True
+                if not rt["running"] and not mc_server.is_running():
+                    _send_json(handler, {"ok": False, "msg": "Minecraft server is not running."}, code=409)
+                    return True
+                if rt["running"] and not mc_server.is_running():
+                    _send_json(
+                        handler,
+                        {"ok": False, "msg": f"Port {cfg['mc_port']} or Java is running outside agent control."},
+                        code=409,
+                    )
+                    return True
+                if not mc_server.stop(timeout_seconds=180.0, force_kill_on_timeout=False):
+                    _send_json(handler, {"ok": False, "msg": "Minecraft did not exit within timeout"}, code=500)
+                    return True
+                stopped_ok, rt_after = wait_for_minecraft_stopped(
+                    cfg["server_dir"],
+                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                    mc_port=int(cfg.get("mc_port", 25565)),
+                    timeout_seconds=180.0,
+                )
+                if not stopped_ok:
+                    _send_json(handler, {"ok": False, "msg": f"Java/port still active: {rt_after}"}, code=500)
+                    return True
+
+                kept_providers = list(
+                    own.get("requested_providers")
+                    if own.get("requested_providers") is not None
+                    else (own.get("active_providers") or win_providers.active_providers)
+                )
+                now_ts = time.time()
+                own["mc_state"] = "paused"
+                own["mc_pid"] = None
+                own["paused_providers"] = kept_providers
+                own["paused_mode"] = str(own.get("paused_mode") or ("crossplay" if kept_providers else "local"))
+                own["paused_force"] = force_pause
+                own["paused_until_epoch"] = None if force_pause else (now_ts + float(timeout_s))
+                own["paused_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
+                own.pop("last_pause_expired_at", None)
+                append_history(
+                    own,
+                    "server_paused",
+                    f"providers={','.join(kept_providers) or 'local'} force={force_pause}",
+                )
+                save_ownership(own)
+                set_active_operation(get_cluster_state_dir(), state="idle")
+                _send_json(handler, {
+                    "ok": True,
+                    "already_paused": False,
+                    "upgraded_to_force": False,
+                    "force": force_pause,
+                    "timeout_seconds": timeout_s,
+                    "remaining_seconds": timeout_s,
+                    "providers": win_providers.status_snapshot(cfg),
+                    "ownership": own,
+                })
+                return True
+
         if path == "/v1/local/stop":
             with _local_op_lock, cluster_mutex(timeout_seconds=15.0):
                 if mc_server.is_running():
@@ -762,6 +974,13 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 own["mc_pid"] = None
                 own["active_providers"] = []
                 own["joining_addresses"] = {}
+                own.pop("paused_providers", None)
+                own.pop("paused_mode", None)
+                own.pop("requested_providers", None)
+                own.pop("paused_force", None)
+                own.pop("paused_until_epoch", None)
+                own.pop("paused_at_utc", None)
+                own.pop("last_pause_expired_at", None)
                 append_history(own, "server_stopped", "graceful")
                 save_ownership(own)
                 set_active_operation(get_cluster_state_dir(), state="idle")

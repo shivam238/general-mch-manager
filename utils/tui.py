@@ -52,6 +52,18 @@ def enable_terminal_vt() -> None:
     _WINDOWS_VT_READY = True
 
 
+def set_terminal_title(title: str = "PassMyWorld") -> None:
+    """Set terminal window/tab title when stdout is an interactive TTY."""
+    if os.environ.get("MCSERVER_PLAIN_UI", "0") == "1":
+        return
+    try:
+        if sys.stdout.isatty():
+            sys.stdout.write(f"\x1b]0;{title}\x07")
+            sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def _supports_unicode() -> bool:
     enc = (getattr(sys.stdout, "encoding", None) or "utf-8").lower()
     return "utf" in enc
@@ -739,6 +751,19 @@ def resolve_active_host_info(
             "reachable": True,
         }
 
+    if not rt.get("running") and str(own.get("mc_state") or "") == "paused":
+        addrs = dict(own.get("joining_addresses") or {})
+        addrs.setdefault("local", f"localhost:{mc_port}")
+        return {
+            "is_self": True,
+            "paused": True,
+            "node_id": str(cfg.get("node_id") or ""),
+            "label": f"{cfg.get('node_name') or cfg.get('node_id')} (THIS PC — PAUSED)",
+            "addresses": addrs,
+            "active_providers": list(own.get("active_providers") or []),
+            "reachable": True,
+        }
+
     if cstate is not None and cstate[0]:
         cs = cstate[2] or {}
         if str(cs.get("mc_state") or "") == "running":
@@ -767,6 +792,29 @@ def resolve_active_host_info(
     return None
 
 
+def format_pause_summary(own: dict[str, Any]) -> str:
+    """Human-readable status description for a paused Minecraft server."""
+    if own.get("paused_force"):
+        return "Paused (--force, no timeout)"
+    until_raw = own.get("paused_until_epoch")
+    if until_raw is None:
+        return "Paused (providers active)"
+    try:
+        until_ts = float(until_raw)
+        rem = max(0, int(until_ts - time.time()))
+    except (TypeError, ValueError):
+        return "Paused (providers active)"
+    mins, secs = divmod(rem, 60)
+    if mins and secs:
+        rem_txt = f"{mins}m {secs:02d}s"
+    elif mins:
+        rem_txt = f"{mins}m 00s"
+    else:
+        rem_txt = f"{secs}s"
+    exp_clock = time.strftime("%H:%M:%S", time.localtime(until_ts))
+    return f"Paused (services auto-off in {rem_txt} · at {exp_clock})"
+
+
 def print_status_box(
     cfg: dict[str, Any],
     own: dict[str, Any],
@@ -784,7 +832,13 @@ def print_status_box(
     inner = w - 2
     lbl_w = 18
     running = bool(rt.get("running"))
-    mc_badge = f"{GREEN}{ch['dot']} Running{RESET}" if running else f"{DIM}{ch['skip']} Stopped{RESET}"
+    is_paused = (not running) and str(own.get("mc_state") or "") == "paused"
+    if running:
+        mc_badge = f"{GREEN}{ch['dot']} Running{RESET}"
+    elif is_paused:
+        mc_badge = f"{YELLOW}{ch['dot']} {format_pause_summary(own)}{RESET}"
+    else:
+        mc_badge = f"{DIM}{ch['skip']} Stopped{RESET}"
 
     top_rows: list[str] = []
     top_rows.extend(_kv_wrapped_rows("Host:", f"{cfg['node_name']} ({cfg['node_id']}, {cfg['os']})", inner_width=inner, label_col=lbl_w, value_prefix=BOLD, value_suffix=RESET))
@@ -930,12 +984,14 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
         ("mcserver on local [--no-backup]", "Start server locally on LAN / localhost only"),
         ("mcserver on crossplay [providers...]", "Start crossplay (tailscale, playit, azure, full)"),
         ("mcserver on public [--no-backup]", "Start with Playit.gg + Tailscale together"),
+        ("mcserver pause [--force]", "Stop Minecraft only (15m auto-off; --force keeps services up)"),
+        ("mcserver resume", "Resume paused Minecraft server with kept services"),
         ("mcserver off | shutdown | stop", "Gracefully stop Minecraft, backup prompt & cloud sync"),
         ("mcserver restart", "Restart Minecraft preserving active providers"),
         ("mcserver full restart", "Full stop + restart of Minecraft and providers"),
     ]
     monitor = [
-        ("mcserver status", "Show local server, ports, cloud lock & peer agent state"),
+        ("mcserver status [--watch]", "Show status (use --watch for live pause countdown)"),
     ]
     if allow_console:
         monitor.append(("mcserver console", "Open live Minecraft console in a new window"))

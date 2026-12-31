@@ -665,13 +665,17 @@ class WindowsProviderManager:
         if not key_path.is_file():
             return False, f"Relay SSH key not found: {key_path}"
 
+        mc_port = int(cfg.get("mc_port") or 25565)
+        remote_target = f"{relay.get('user', 'azureuser')}@{relay['host']}"
+        remote_port = int(relay.get("remote_port") or mc_port)
+        with self._lock:
+            if self.relay_proc is not None and self.relay_proc.poll() is None:
+                return True, f"{relay['host']}:{remote_port}"
+
         ssh_bin = shutil.which("ssh") or str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe")
         if not Path(ssh_bin).is_file() and not shutil.which(ssh_bin):
             return False, "Windows OpenSSH client (ssh.exe) not found."
 
-        mc_port = int(cfg.get("mc_port") or 25565)
-        remote_target = f"{relay.get('user', 'azureuser')}@{relay['host']}"
-        remote_port = int(relay.get("remote_port") or mc_port)
         cmd = [
             ssh_bin,
             "-i", str(key_path),

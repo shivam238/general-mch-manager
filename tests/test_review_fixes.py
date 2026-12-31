@@ -2926,5 +2926,298 @@ console.log('WORKER_LIVE_HANDOVER_RESERVE_OK');
                 self.assertEqual(released, [True])
 
 
+class PauseAndResumeTests(unittest.TestCase):
+    def test_pause_keeps_providers_allows_backup_blocks_sync_push_and_upgrades_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp, "MC_PAUSE_TIMEOUT_SECONDS": "900"}):
+                srv = Path(tmp) / "srv"
+                (srv / "world").mkdir(parents=True)
+                (srv / "world" / "level.dat").write_bytes(b"pause-world-bytes")
+                (srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+                bkp = Path(tmp) / "backups"
+                bkp.mkdir()
+
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": "s" * 64,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                    "mc_port": 25565,
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=2023&sig=abc",
+                    "peers": {"host-b": {"name": "HostB", "endpoints": ["127.0.0.1:7842"]}},
+                })
+                save_ownership({
+                    "cluster_id": "test-smp",
+                    "epoch": 2,
+                    "owner_id": "host-a",
+                    "owner_name": "HostA",
+                    "mc_state": "running",
+                    "mc_pid": 4321,
+                    "active_providers": ["playit", "tailscale"],
+                    "requested_providers": ["playit", "tailscale"],
+                    "paused_mode": "crossplay",
+                    "joining_addresses": {"playit": "join.playit.gg", "tailscale": "100.64.0.1:25565"},
+                    "transfer_state": "idle",
+                })
+
+                stopped_flag = {"val": False}
+                fake_mc = mock.MagicMock()
+                fake_mc.is_ready.return_value = True
+                fake_mc.stop.side_effect = lambda **_kw: (stopped_flag.__setitem__("val", True) or True)
+                fake_mc.is_running.side_effect = lambda: not stopped_flag["val"]
+
+                token = get_or_create_local_token()
+                sent_payloads: list[tuple[int, dict]] = []
+
+                class DummyHandler:
+                    client_address = ("127.0.0.1", 55555)
+                    headers = {
+                        "Host": "127.0.0.1:7842",
+                        "X-MC-Local-Token": token,
+                        "Content-Length": "2",
+                    }
+                    rfile = io.BytesIO(b"{}")
+
+                def capture_send(_h, data, code=200):
+                    sent_payloads.append((code, data))
+
+                with (
+                    mock.patch("utils.cluster_api._send_json", side_effect=capture_send),
+                    mock.patch("utils.cluster_api.inspect_minecraft_runtime", return_value={"running": True, "java_pids": [4321], "tcp_port_open": True, "udp_voicechat_open": False}),
+                    mock.patch("utils.cluster_api.wait_for_minecraft_stopped", return_value=(True, {"running": False, "java_pids": [], "tcp_port_open": False})),
+                    mock.patch.object(cluster_api.win_providers, "stop_all") as mock_stop_all,
+                    mock.patch.object(cluster_api.win_providers, "status_snapshot", return_value={"playit_running": True}),
+                ):
+                    handled = cluster_api.handle_cluster_post(DummyHandler(), "/v1/local/pause", fake_mc)
+
+                self.assertTrue(handled)
+                mock_stop_all.assert_not_called()
+                code1, resp1 = sent_payloads[-1]
+                self.assertEqual(code1, 200)
+                self.assertTrue(resp1["ok"])
+                self.assertFalse(resp1["force"])
+                own_paused = resp1["ownership"]
+                self.assertEqual(own_paused["mc_state"], "paused")
+                self.assertIsNone(own_paused["mc_pid"])
+                self.assertEqual(own_paused["active_providers"], ["playit", "tailscale"])
+                self.assertFalse(own_paused["paused_force"])
+                self.assertIsNotNone(own_paused["paused_until_epoch"])
+
+                # Upgrade existing timed pause to --force
+                DummyHandler.headers = {"Host": "127.0.0.1:7842", "X-MC-Local-Token": token, "Content-Length": "14"}
+                DummyHandler.rfile = io.BytesIO(b'{"force":true}')
+                with (
+                    mock.patch("utils.cluster_api._send_json", side_effect=capture_send),
+                    mock.patch("utils.cluster_api.inspect_minecraft_runtime", return_value={"running": False, "java_pids": [], "tcp_port_open": False, "udp_voicechat_open": False}),
+                    mock.patch.object(cluster_api.win_providers, "status_snapshot", return_value={"playit_running": True}),
+                ):
+                    cluster_api.handle_cluster_post(DummyHandler(), "/v1/local/pause", fake_mc)
+
+                code2, resp2 = sent_payloads[-1]
+                self.assertEqual(code2, 200)
+                self.assertTrue(resp2["already_paused"])
+                self.assertTrue(resp2["upgraded_to_force"])
+                self.assertTrue(resp2["ownership"]["paused_force"])
+                self.assertIsNone(resp2["ownership"]["paused_until_epoch"])
+
+                # Backup MUST work while paused (since MC Java stopped)
+                with (
+                    mock.patch("mc_cli._agent_alive", return_value=False),
+                    mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False, "java_pids": [], "tcp_port_open": False}),
+                ):
+                    rc_bkp = cli_lifecycle.cmd_win_backup(cfg, [])
+                self.assertEqual(rc_bkp, 0)
+                self.assertTrue(any(p.name.endswith(".tar.gz") for p in bkp.iterdir()))
+
+                # sync-push and leave MUST refuse while paused so providers aren't orphaned / Cloud unlocked early
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}):
+                    rc_sp = cli_cluster.cmd_sync_push(cfg, [])
+                    rc_lv = cli_pairing.cmd_leave(cfg)
+                self.assertEqual(rc_sp, 1)
+                self.assertEqual(rc_lv, 1)
+
+    def test_pause_timeout_watcher_expires_after_deadline_and_respects_force_and_busy_ops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                srv = Path(tmp) / "srv"
+                (srv / "world").mkdir(parents=True)
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": "s" * 64,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "backups"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=2023&sig=abc",
+                    "peers": {},
+                })
+                fake_mc = mock.MagicMock()
+                fake_mc.is_running.return_value = False
+                watcher = cluster_api.OfflineAutoSyncWatcher(fake_mc)
+
+                # 1. Force-paused session NEVER expires even with past timestamp
+                save_ownership({
+                    "cluster_id": "test-smp",
+                    "epoch": 2,
+                    "owner_id": "host-a",
+                    "mc_state": "paused",
+                    "paused_force": True,
+                    "paused_until_epoch": time.time() - 3600,
+                    "active_providers": ["playit"],
+                })
+                with mock.patch.object(cluster_api.win_providers, "stop_all") as mock_stop:
+                    res = watcher.step()
+                mock_stop.assert_not_called()
+                self.assertNotEqual(res, "pause_expired")
+
+                # 2. Expired timer defers while active_operation is busy (e.g. backup/restore in progress)
+                save_ownership({
+                    "cluster_id": "test-smp",
+                    "epoch": 2,
+                    "owner_id": "host-a",
+                    "mc_state": "paused",
+                    "paused_force": False,
+                    "paused_until_epoch": time.time() - 5,
+                    "active_providers": ["playit"],
+                })
+                cluster_api.set_active_operation(Path(tmp), state="backup", detail="Backing up")
+                with mock.patch.object(cluster_api.win_providers, "stop_all") as mock_stop:
+                    res_busy = watcher.step()
+                self.assertEqual(res_busy, "busy")
+                mock_stop.assert_not_called()
+                cluster_api.set_active_operation(Path(tmp), state="idle")
+
+                # 3. Idle + expired -> stops providers, sets stopped, and syncs Cloud!
+                with (
+                    mock.patch("utils.cluster_api.inspect_minecraft_runtime", return_value={"running": False, "java_pids": [], "tcp_port_open": False}),
+                    mock.patch.object(cluster_api.win_providers, "stop_all", return_value={"playit": {"ok": True}}) as mock_stop,
+                    mock.patch("utils.cloud_sync.mark_cloud_stopped", return_value=(True, "OK", {"epoch": 2})) as mock_ms,
+                    mock.patch("utils.cloud_sync.push_server_to_cloud", return_value=(True, "OK", {"epoch": 3, "manifest_sha256": "abc123"})) as mock_push,
+                ):
+                    res_exp = watcher.step()
+
+                self.assertEqual(res_exp, "pause_expired")
+                mock_stop.assert_called_once()
+                mock_ms.assert_called_once()
+                mock_push.assert_called_once()
+                final_own = cluster_api.load_ownership(cfg)
+                self.assertEqual(final_own["mc_state"], "stopped")
+                self.assertEqual(final_own["active_providers"], [])
+                self.assertEqual(final_own["last_manifest_sha256"], "abc123")
+                self.assertIsNotNone(final_own.get("last_pause_expired_at"))
+
+    def test_resume_and_off_from_paused_and_relay_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                srv = Path(tmp) / "srv"
+                (srv / "world").mkdir(parents=True)
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": "s" * 64,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "backups"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "peers": {"host-b": {"name": "HostB", "endpoints": ["127.0.0.1:7842"]}},
+                })
+                paused_own = {
+                    "cluster_id": "test-smp",
+                    "epoch": 2,
+                    "owner_id": "host-a",
+                    "owner_name": "HostA",
+                    "mc_state": "paused",
+                    "paused_force": False,
+                    "paused_until_epoch": time.time() + 600,
+                    "paused_mode": "crossplay",
+                    "paused_providers": ["playit", "tailscale"],
+                    "active_providers": ["playit", "tailscale"],
+                    "transfer_state": "idle",
+                }
+                save_ownership(paused_own)
+
+                # Fail-closed resume if Cloud moved to another owner while paused
+                with (
+                    mock.patch("mc_cli.ensure_local_agent", return_value=(True, "OK")),
+                    mock.patch("mc_cli._local_get", return_value=(200, {"ok": True, "runtime": {"running": False}, "managed_running": False, "ownership": paused_own})),
+                    mock.patch("mc_cli.has_systemd_playit", return_value=False),
+                    mock.patch("mc_cli.cloud_configured", return_value=True),
+                    mock.patch("mc_cli.fetch_cloud_state", return_value=(True, "OK", {"owner_id": "host-b", "owner_name": "HostB", "epoch": 3, "mc_state": "stopped"})),
+                ):
+                    rc_stolen = cli_lifecycle.cmd_win_resume(cfg, [])
+                self.assertEqual(rc_stolen, 1)
+
+                # Resume succeeds preserving kept providers
+                start_calls = []
+
+                def fake_local_post(_cfg, path, body=None, **_kw):
+                    start_calls.append((path, body))
+                    return 200, {"ok": True, "pid": 9999, "providers": {"results": {"playit": {"ok": True, "msg": "OK"}}, "addresses": {}}}
+
+                with (
+                    mock.patch("mc_cli.ensure_local_agent", return_value=(True, "OK")),
+                    mock.patch("mc_cli._local_get", return_value=(200, {"ok": True, "runtime": {"running": False}, "managed_running": False, "ownership": paused_own})),
+                    mock.patch("mc_cli.has_systemd_playit", return_value=False),
+                    mock.patch("mc_cli.cloud_configured", return_value=True),
+                    mock.patch("mc_cli.fetch_cloud_state", return_value=(True, "OK", {"owner_id": "host-a", "epoch": 2, "mc_state": "running"})),
+                    mock.patch("mc_cli.query_peers_parallel", return_value=[]),
+                    mock.patch("mc_cli.query_peer_status", return_value=(False, "offline", {})),
+                    mock.patch("mc_cli._local_post", side_effect=fake_local_post),
+                ):
+                    rc_res = cli_lifecycle.cmd_win_resume(cfg, [])
+                self.assertEqual(rc_res, 0)
+                start_reqs = [b for p, b in start_calls if p == "/v1/local/start"]
+                self.assertEqual(len(start_reqs), 1)
+                self.assertEqual(start_reqs[0]["providers"], ["playit", "tailscale"])
+                self.assertTrue(start_reqs[0]["preserve_paused_on_fail"])
+
+                # `mcserver off` from paused stops remaining providers and runs post-stop
+                off_posts = []
+                with (
+                    mock.patch("mc_cli.ensure_local_agent", return_value=(True, "OK")),
+                    mock.patch("mc_cli._local_get", return_value=(200, {"ok": True, "runtime": {"running": False}, "managed_running": False, "ownership": paused_own})),
+                    mock.patch("mc_cli._local_post", side_effect=lambda _c, p, b=None, **_kw: (off_posts.append(p) or (200, {"ok": True}))),
+                    mock.patch("mc_cli._stop_systemd_playit_if_needed", return_value=True),
+                    mock.patch("mc_cli.cmd_post_stop", return_value=0) as mock_post_stop,
+                ):
+                    rc_off = cli_lifecycle.cmd_win_off(cfg, skip_backup_prompt=True)
+                self.assertEqual(rc_off, 0)
+                self.assertIn("/v1/local/stop", off_posts)
+                mock_post_stop.assert_called_once()
+
+                # start_relay is idempotent when existing tunnel is still alive
+                from utils.providers_win import WindowsProviderManager
+                key_f = srv / "world" / "relay.key"
+                key_f.write_text("dummy-ssh-key", encoding="utf-8")
+                mgr = WindowsProviderManager()
+                alive_proc = mock.MagicMock()
+                alive_proc.poll.return_value = None
+                mgr.relay_proc = alive_proc
+                with mock.patch("subprocess.Popen") as mock_popen:
+                    ok_r, msg_r = mgr.start_relay({"mc_port": 25565, "providers": {"relay_ssh": {"host": "1.2.3.4", "key_path": str(key_f)}}})
+                self.assertTrue(ok_r, msg_r)
+                self.assertEqual(msg_r, "1.2.3.4:25565")
+                mock_popen.assert_not_called()
+
+                # Verify dynamic pause timer formatting & PassMyWorld launcher title hooks
+                from utils import tui
+                txt_timer = tui.format_pause_summary({"paused_force": False, "paused_until_epoch": time.time() + 125})
+                self.assertIn("Paused (services auto-off in", txt_timer)
+                self.assertIn("at ", txt_timer)
+                txt_force = tui.format_pause_summary({"paused_force": True, "paused_until_epoch": None})
+                self.assertEqual(txt_force, "Paused (--force, no timeout)")
+                self.assertIn(
+                    "PassMyWorld",
+                    (Path(__file__).resolve().parent.parent / "linux" / "passmyworld-launch.sh").read_text(encoding="utf-8"),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
