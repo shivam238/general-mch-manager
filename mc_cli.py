@@ -437,6 +437,9 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         if rt_cur["running"]:
             print("[FAIL] Minecraft is currently RUNNING. Stop it first ('mcserver off') before changing server path.", file=sys.stderr)
             return 1
+        if str(load_ownership(cfg).get("mc_state") or "") == "paused":
+            print("[FAIL] Server is currently PAUSED with providers active. Run 'mcserver off' first before changing server path.", file=sys.stderr)
+            return 1
         ok_v, msg_v, valid_dir = validate_target_server_dir(cfg, ns.path)
         if not ok_v or valid_dir is None:
             print(f"[FAIL] {msg_v}", file=sys.stderr)

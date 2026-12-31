@@ -304,7 +304,7 @@ try {
 import py_compile, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-targets = [root / 'mc_cli.py', root / 'mc_agent.py']
+targets = [root / 'mc_cli.py', root / 'mc_agent.py', root / 'setup_wizard.py']
 u = root / 'utils'
 if u.is_dir():
     targets.extend(sorted(u.glob('*.py')))

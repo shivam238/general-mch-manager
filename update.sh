@@ -161,6 +161,9 @@ if active_f.is_file():
     if slug:
         cfg_paths.append(base / "profiles" / slug / "cluster_config.json")
 cfg_paths.append(base / "cluster_config.json")
+prof_dir = base / "profiles"
+if prof_dir.is_dir():
+    cfg_paths.extend(sorted(prof_dir.glob("*/cluster_config.json")))
 for p in cfg_paths:
     if p.is_file():
         try:
@@ -403,7 +406,7 @@ verify_staged_python() {
 import py_compile, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-targets = [root / "mc_cli.py", root / "mc_agent.py"]
+targets = [root / "mc_cli.py", root / "mc_agent.py", root / "setup_wizard.py"]
 for sub in ("utils",):
     d = root / sub
     if d.is_dir():

@@ -87,8 +87,17 @@ if ($CliArgs -and $CliArgs.Count -ge 1) {
             $tmpBat = Join-Path $env:TEMP ("pmw-cli-$subCmd-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".bat")
             Copy-Item -LiteralPath $srcBat -Destination $tmpBat -Force
             $tail = if ($CliArgs.Count -gt 1) { $CliArgs[1..($CliArgs.Count - 1)] } else { @() }
+            $quotedTail = ($tail | ForEach-Object {
+                $argStr = [string]$_
+                if ($argStr -match '[\s"&|<>^()]') {
+                    '"' + ($argStr -replace '"', '\"') + '"'
+                } else {
+                    $argStr
+                }
+            }) -join ' '
             try {
-                & cmd.exe /c "`"$tmpBat`" --no-pause $($tail -join ' ')"
+                $cmdLine = if ($quotedTail) { "`"$tmpBat`" --no-pause $quotedTail" } else { "`"$tmpBat`" --no-pause" }
+                & cmd.exe /c $cmdLine
                 exit $LASTEXITCODE
             } finally {
                 Remove-Item -LiteralPath $tmpBat -Force -ErrorAction SilentlyContinue

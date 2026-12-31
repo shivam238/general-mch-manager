@@ -270,18 +270,20 @@ def cmd_servers() -> int:
         print("No server profiles configured yet. Run 'mcserver setup' (or 'mcserver pair-join \"<token>\"').")
         return 0
 
-    rows: list[tuple[bool, str, str, bool, bool, int, int, str]] = []
+    rows: list[tuple[bool, str, str, str, bool, int, int, str]] = []
     for item in profs:
         pcfg = item.get("config") or {}
+        pown = item.get("ownership") or {}
         ag_port = int(pcfg.get("agent_port") or 7842)
         mc_port = int(pcfg.get("mc_port") or 25565)
         running = _profile_running(pcfg) if pcfg.get("server_dir") else False
+        mc_state = "Running" if running else ("Paused" if str(pown.get("mc_state") or "") == "paused" else "Stopped")
         up, _ = c._ping_agent(ag_port)
         rows.append((
             bool(item.get("active")),
             str(item["profile"]),
             str(pcfg.get("cluster_id") or "-"),
-            running,
+            mc_state,
             up,
             mc_port,
             ag_port,
@@ -290,17 +292,21 @@ def cmd_servers() -> int:
 
     if not c.ui_is_live():
         print("========== SERVER PROFILES ==========")
-        for active, slug, cid, running, ag_up, mc_p, ag_p, sdir in rows:
+        for active, slug, cid, mc_s, ag_up, mc_p, ag_p, sdir in rows:
             mark = "*" if active else " "
-            mc_s = "Running" if running else "Stopped"
             ag_s = f"up:{ag_p}" if ag_up else f"off:{ag_p}"
             print(f"  {mark} {slug:<20} cluster={cid:<18} mc={mc_s:<8} agent={ag_s:<10} port={mc_p} dir={sdir}")
         return 0
 
     box_rows: list[str] = []
-    for active, slug, cid, running, ag_up, mc_p, ag_p, sdir in rows:
+    for active, slug, cid, mc_s, ag_up, mc_p, ag_p, sdir in rows:
         mark = f"{c.GREEN}*{c.RESET}" if active else f"{c.DIM} {c.RESET}"
-        mc_col = f"{c.GREEN}Running{c.RESET}" if running else f"{c.DIM}Stopped{c.RESET}"
+        if mc_s == "Running":
+            mc_col = f"{c.GREEN}Running{c.RESET}"
+        elif mc_s == "Paused":
+            mc_col = f"{c.YELLOW}Paused{c.RESET}"
+        else:
+            mc_col = f"{c.DIM}Stopped{c.RESET}"
         ag_col = f"{c.GREEN}:{ag_p}{c.RESET}" if ag_up else f"{c.DIM}off:{ag_p}{c.RESET}"
         box_rows.append(
             f"  {mark} {c.CYAN if active else c.BOLD}{slug:<18}{c.RESET}  cluster={cid:<16}  MC={mc_col}  Agent={ag_col}  TCP:{mc_p}"

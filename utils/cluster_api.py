@@ -325,9 +325,11 @@ class OfflineAutoSyncWatcher:
                 own.pop("paused_force", None)
                 own.pop("paused_until_epoch", None)
                 own.pop("paused_at_utc", None)
+                expired_cloud_push = bool(cfg.get("enabled") and cloud_configured(cfg))
+                if expired_cloud_push:
+                    own["pending_cloud_sync"] = True
                 append_history(own, "pause_expired_shutdown", "auto-stopped providers after pause timeout")
                 save_ownership(own)
-                expired_cloud_push = bool(cfg.get("enabled") and cloud_configured(cfg))
 
             cloud_sync_ok = True
             cloud_sync_err = ""
@@ -357,6 +359,7 @@ class OfflineAutoSyncWatcher:
                                 own2 = load_ownership(cfg)
                                 own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
                                 own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or "")
+                                own2.pop("pending_cloud_sync", None)
                                 own2.pop("last_cloud_sync_error", None)
                                 own2.pop("last_cloud_sync_error_at", None)
                                 save_ownership(own2)
@@ -375,6 +378,7 @@ class OfflineAutoSyncWatcher:
                     try:
                         with cluster_mutex(timeout_seconds=2.0):
                             own_err = load_ownership(cfg)
+                            own_err["pending_cloud_sync"] = True
                             own_err["last_cloud_sync_error"] = cloud_sync_err[:200]
                             own_err["last_cloud_sync_error_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                             append_history(own_err, "pause_expired_cloud_sync_failed", cloud_sync_err[:200])
@@ -392,7 +396,7 @@ class OfflineAutoSyncWatcher:
             _local_op_lock.release()
 
     def step(self) -> str:
-        from utils.cloud_sync import cloud_configured, fetch_cloud_state, push_server_to_cloud
+        from utils.cloud_sync import cloud_configured, fetch_cloud_state, mark_cloud_stopped, push_server_to_cloud
 
         pause_res = self._expire_paused_session_if_due()
         if pause_res:
@@ -416,11 +420,12 @@ class OfflineAutoSyncWatcher:
             return "skipped"
 
         synced_sha = str(own.get("last_manifest_sha256") or "")
+        force_cloud_sync = bool(own.get("pending_cloud_sync") or str(own.get("last_cloud_sync_error") or "").strip())
         cache_path = manifest_stat_cache_path(cfg)
         cache_data = self._get_cached_manifest(cache_path)
 
         if cache_data is None:
-            if not synced_sha:
+            if not synced_sha and not force_cloud_sync:
                 return "skipped"
             if not _local_op_lock.acquire(blocking=False):
                 return "busy"
@@ -428,26 +433,28 @@ class OfflineAutoSyncWatcher:
                 manifest = build_manifest(srv_dir)
                 save_manifest_cache(cache_path, manifest)
                 cache_data = manifest
-                if manifest["manifest_sha256"] == synced_sha:
+                if manifest["manifest_sha256"] == synced_sha and not force_cloud_sync:
                     self._last_dirty_fp = ""
                     self._settled_ticks = 0
                     return "cache_initialized"
             finally:
                 _local_op_lock.release()
 
-        if not has_local_stat_changes(srv_dir, cache_data, expected_manifest_sha=synced_sha):
+        has_changes = has_local_stat_changes(srv_dir, cache_data, expected_manifest_sha=synced_sha)
+        if not has_changes and not force_cloud_sync:
             self._last_dirty_fp = ""
             self._settled_ticks = 0
             return "clean"
 
-        fp = compute_local_stat_fingerprint(srv_dir)
-        if not fp:
-            return "skipped"
-        if fp != self._last_dirty_fp:
-            self._last_dirty_fp = fp
-            self._settled_ticks = 0
-            return "settling"
-        self._settled_ticks += 1
+        if has_changes:
+            fp = compute_local_stat_fingerprint(srv_dir)
+            if not fp:
+                return "skipped"
+            if fp != self._last_dirty_fp:
+                self._last_dirty_fp = fp
+                self._settled_ticks = 0
+                return "settling"
+            self._settled_ticks += 1
 
         if not _local_op_lock.acquire(blocking=False):
             return "busy"
@@ -473,17 +480,34 @@ class OfflineAutoSyncWatcher:
             ok_cs, _, cstate = fetch_cloud_state(cfg)
             if not ok_cs:
                 return "error:cloud_unreachable"
-            if str(cstate.get("owner_id") or "") != cfg["node_id"] or str(cstate.get("mc_state") or "stopped") != "stopped":
+            c_owner = str(cstate.get("owner_id") or "")
+            if c_owner != cfg["node_id"]:
+                if c_owner and force_cloud_sync:
+                    with cluster_mutex(timeout_seconds=5.0):
+                        own_clr = load_ownership(cfg)
+                        own_clr.pop("pending_cloud_sync", None)
+                        own_clr.pop("last_cloud_sync_error", None)
+                        own_clr.pop("last_cloud_sync_error_at", None)
+                        save_ownership(own_clr)
                 return "skipped"
+            if str(cstate.get("mc_state") or "stopped") != "stopped":
+                ok_ms, msg_ms, cs_stopped = mark_cloud_stopped(cfg)
+                if not ok_ms:
+                    return f"error:{msg_ms}"
+                if isinstance(cs_stopped, dict) and cs_stopped:
+                    cstate = cs_stopped
 
-            # Double-check if current content hash actually differs from DO manifest
+            # Double-check if current content hash actually differs from DO manifest (and Cloud is synced)
             cached_now = load_manifest_cache(cache_path)
             manifest_check = build_manifest(srv_dir, cached_manifest=cached_now)
             save_manifest_cache(cache_path, manifest_check)
-            if manifest_check["manifest_sha256"] == str(cstate.get("manifest_sha256") or ""):
+            if str(cstate.get("sync_state") or "") == "synced" and manifest_check["manifest_sha256"] == str(cstate.get("manifest_sha256") or ""):
                 with cluster_mutex(timeout_seconds=5.0):
                     own_c = load_ownership(cfg)
                     own_c["last_manifest_sha256"] = manifest_check["manifest_sha256"]
+                    own_c.pop("pending_cloud_sync", None)
+                    own_c.pop("last_cloud_sync_error", None)
+                    own_c.pop("last_cloud_sync_error_at", None)
                     save_ownership(own_c)
                 self._last_dirty_fp = ""
                 self._settled_ticks = 0
@@ -516,6 +540,7 @@ class OfflineAutoSyncWatcher:
                 own2 = load_ownership(cfg)
                 own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
                 own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or manifest_check["manifest_sha256"])
+                own2.pop("pending_cloud_sync", None)
                 own2.pop("last_cloud_sync_error", None)
                 own2.pop("last_cloud_sync_error_at", None)
                 save_ownership(own2)

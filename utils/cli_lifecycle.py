@@ -124,7 +124,7 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
     print()
 
 
-def _rollback_failed_cloud_start(cfg: dict[str, Any]) -> None:
+def _rollback_failed_cloud_start(cfg: dict[str, Any], *, target_mc_state: str = "stopped") -> None:
     """Restore pre-start Cloud & local lock state if local Minecraft failed immediately to boot."""
     c = _cli()
     if not (cfg.get("enabled") and c.cloud_configured(cfg)):
@@ -146,7 +146,7 @@ def _rollback_failed_cloud_start(cfg: dict[str, Any]) -> None:
                     own["owner_id"] = str(cfg.get("node_id") or "")
                     own["owner_name"] = str(cfg.get("node_name") or own["owner_id"])
                 own["last_manifest_sha256"] = str(st.get("manifest_sha256") or "")
-            own["mc_state"] = "stopped"
+            own["mc_state"] = target_mc_state
             own["transfer_state"] = "idle"
             c.save_ownership(own)
     except Exception:
@@ -533,7 +533,7 @@ def cmd_win_resume(cfg: dict[str, Any], args: list[str] | None = None) -> int:
         )
         if not ok_start:
             if acquired_cloud:
-                _rollback_failed_cloud_start(cfg)
+                _rollback_failed_cloud_start(cfg, target_mc_state="paused")
             return 1
         return 0
     finally:
@@ -1501,11 +1501,11 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
                     pid = _menu_prompt_line("\nFriend Node ID (e.g. alex-win11, Enter to cancel): ")
                     if pid:
                         pname = _menu_prompt_line(f"Friend Display Name [{pid}]: ") or pid
-                        pip = _menu_prompt_line("Friend Tailscale/LAN IP (optional): ") or ""
-                        cmd_args = ["peer-add", "--id", pid, "--name", pname]
-                        if pip:
-                            cmd_args.extend(["--ip", pip])
-                        c.main(cmd_args)
+                        pip = _menu_prompt_line("Friend Tailscale/LAN IP (e.g. 100.x.y.z, Enter to cancel): ") or ""
+                        if not pip:
+                            print("Cancelled (peer IP/endpoint is required).")
+                        else:
+                            c.main(["peer-add", "--id", pid, "--name", pname, "--ip", pip])
                 _pause_before_menu()
             continue
 

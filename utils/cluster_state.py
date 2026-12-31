@@ -54,6 +54,11 @@ def _slugify_profile(name: str, fallback: str = "default") -> str:
 
 def get_base_state_dir() -> Path:
     """Root state directory containing legacy config or `profiles/<slug>/` multi-server stores."""
+    base_override = os.environ.get("MC_BASE_STATE_DIR", "").strip()
+    if base_override:
+        p = Path(base_override).expanduser()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
     override = os.environ.get("MC_CLUSTER_STATE_DIR", "").strip()
     if override:
         p = Path(override).expanduser()

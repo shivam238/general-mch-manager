@@ -75,12 +75,18 @@ class AgentHandler(BaseHTTPRequestHandler):
 
 
 def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
-    pinned_dir = str(get_cluster_state_dir().resolve())
-    os.environ["MC_CLUSTER_STATE_DIR"] = pinned_dir
+    pinned_path = get_cluster_state_dir().resolve()
+    pinned_dir = str(pinned_path)
     os.environ.pop("MC_SERVER_PROFILE", None)
+    if pinned_path.parent.name == "profiles":
+        os.environ["MC_BASE_STATE_DIR"] = str(pinned_path.parent.parent)
+        os.environ["MC_AGENT_PINNED_PROFILE"] = pinned_path.name
+        os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+    else:
+        os.environ["MC_CLUSTER_STATE_DIR"] = pinned_dir
     get_or_create_local_token()
     cfg = load_cluster_config()
-    if Path(pinned_dir).parent.name != "profiles":
+    if pinned_path.parent.name != "profiles":
         os.environ["MC_AGENT_PINNED_PROFILE"] = _slugify_profile(
             str(cfg.get("profile_name") or cfg.get("cluster_id") or DEFAULT_CLUSTER_ID)
         )

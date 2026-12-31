@@ -530,7 +530,10 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                             own["owner_name"] = str(cs_stopped.get("owner_name") or own["owner_id"])
                             if cs_stopped.get("epoch") is not None:
                                 own["epoch"] = int(cs_stopped["epoch"])
-                            c.save_ownership(own)
+                        if not own.get("owner_id") or own.get("owner_id") == cfg["node_id"]:
+                            own["pending_cloud_sync"] = True
+                            own["last_cloud_sync_error"] = f"mark-stopped failed: {msg_ms}"[:200]
+                        c.save_ownership(own)
                         print(f"[FAIL] Refusing Cloud push: could not mark host stopped in Cloud ({msg_ms}).", file=sys.stderr)
                         return 1
                     exp_ep = (
@@ -550,6 +553,7 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                     )
                     if not ok_push:
                         own_pf = c.load_ownership(cfg)
+                        own_pf["pending_cloud_sync"] = True
                         own_pf["last_cloud_sync_error"] = str(msg_push or "Cloud push failed")[:200]
                         c.save_ownership(own_pf)
                         print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
@@ -558,6 +562,7 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                     own2 = c.load_ownership(cfg)
                     own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
                     own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
+                    own2.pop("pending_cloud_sync", None)
                     own2.pop("last_cloud_sync_error", None)
                     own2.pop("last_cloud_sync_error_at", None)
                     c.save_ownership(own2)
@@ -636,6 +641,7 @@ def cmd_sync_push(cfg: dict[str, Any], rest: list[str]) -> int:
         own["owner_name"] = cfg["node_name"]
         own["mc_state"] = "stopped"
         own["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or "")
+        own.pop("pending_cloud_sync", None)
         own.pop("last_cloud_sync_error", None)
         own.pop("last_cloud_sync_error_at", None)
         c.save_ownership(own)
