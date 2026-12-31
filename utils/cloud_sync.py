@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -212,21 +213,25 @@ def reserve_cloud_start(
     phase: str = "starting",
     detail: str = "",
     ttl_s: int = 1200,
+    lease_id: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
     """Reserve a short-lived pending_start lease in Cloud DO; degrades gracefully on legacy workers (404)."""
     if not cloud_configured(cfg):
         return True, "Cloud not configured", {}
+    payload: dict[str, Any] = {
+        "requester_id": cfg["node_id"],
+        "requester_name": cfg["node_name"],
+        "phase": phase,
+        "detail": detail,
+        "ttl_s": int(ttl_s),
+    }
+    if lease_id:
+        payload["lease_id"] = lease_id
     ok, code, data = _do_request(
         cfg,
         "POST",
         "reserve",
-        payload={
-            "requester_id": cfg["node_id"],
-            "requester_name": cfg["node_name"],
-            "phase": phase,
-            "detail": detail,
-            "ttl_s": int(ttl_s),
-        },
+        payload=payload,
         timeout=8.0,
     )
     st = dict(data.get("state") or {})
@@ -237,19 +242,109 @@ def reserve_cloud_start(
     return True, "Reserved start lease", st
 
 
-def release_cloud_reservation(cfg: dict[str, Any]) -> None:
+def release_cloud_reservation(cfg: dict[str, Any], *, lease_id: str = "") -> None:
     if not cloud_configured(cfg):
         return
+    payload: dict[str, Any] = {"node_id": cfg["node_id"]}
+    if lease_id:
+        payload["lease_id"] = lease_id
     try:
         _do_request(
             cfg,
             "POST",
             "release-reserve",
-            payload={"node_id": cfg["node_id"]},
+            payload=payload,
             timeout=5.0,
         )
     except Exception:
         pass
+
+
+class _CloudLeaseHeartbeat:
+    """Acquire a unique Cloud DO reservation and keep renewing it on a background timer thread."""
+
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        *,
+        phase: str,
+        detail: str,
+        ttl_s: int = 900,
+        renew_interval_s: float = 120.0,
+        enabled: bool = True,
+    ) -> None:
+        self.cfg = cfg
+        self.phase = phase
+        self.detail = detail
+        self.ttl_s = ttl_s
+        self.renew_interval_s = max(0.05, float(renew_interval_s))
+        self.enabled = enabled
+        self.lease_id = secrets.token_hex(12)
+        self.acquired = False
+        self.acquire_msg = ""
+        self.acquire_state: dict[str, Any] = {}
+        self.lost_error = ""
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _call_reserve(self) -> tuple[bool, str, dict[str, Any]]:
+        try:
+            return reserve_cloud_start(
+                self.cfg,
+                phase=self.phase,
+                detail=self.detail,
+                ttl_s=self.ttl_s,
+                lease_id=self.lease_id,
+            )
+        except TypeError:
+            return reserve_cloud_start(
+                self.cfg,
+                phase=self.phase,
+                detail=self.detail,
+                ttl_s=self.ttl_s,
+            )
+
+    def _call_release(self) -> None:
+        try:
+            release_cloud_reservation(self.cfg, lease_id=self.lease_id)
+        except TypeError:
+            release_cloud_reservation(self.cfg)
+
+    def _beat(self) -> None:
+        consecutive_failures = 0
+        while not self._stop.wait(self.renew_interval_s):
+            ok_r, msg_r, _ = self._call_reserve()
+            if ok_r:
+                consecutive_failures = 0
+                continue
+            consecutive_failures += 1
+            if "HTTP 0" not in msg_r and "timed out" not in msg_r.lower():
+                self.lost_error = msg_r or "Cloud reservation rejected during renewal"
+                return
+            if consecutive_failures >= 3:
+                self.lost_error = msg_r or "Cloud reservation renewal failed repeatedly"
+                return
+
+    def acquire(self) -> tuple[bool, str, dict[str, Any]]:
+        if not self.enabled:
+            return True, "", {}
+        ok, msg, st = self._call_reserve()
+        self.acquire_msg = msg
+        self.acquire_state = st
+        if not ok:
+            return False, msg, st
+        self.acquired = True
+        self._thread = threading.Thread(target=self._beat, name=f"pmw-lease-{self.phase}", daemon=True)
+        self._thread.start()
+        return True, msg, st
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        if self.acquired:
+            self._call_release()
+            self.acquired = False
 
 
 def mark_cloud_stopped(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -622,31 +717,32 @@ def cleanup_cloud_storage(
             progress_cb(pct, msg)
 
     keep_n = max(1, int(keep_manifests))
-    progress(5, "Checking Cloudflare Durable Object cluster lock...")
-    ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
-    if not ok_cs:
-        return False, f"Cloud coordinator unreachable (fail-closed): {msg_cs}", {}
-    if str(cstate.get("mc_state") or "") != "stopped":
-        return False, f"Refused cleanup: Minecraft is currently '{cstate.get('mc_state')}' on {cstate.get('owner_id')}.", {}
-    if str(cstate.get("sync_state") or "") != "synced":
-        return False, f"Refused cleanup: Cloud sync_state is '{cstate.get('sync_state')}' (expected 'synced').", {}
-    active_sha = str(cstate.get("manifest_sha256") or "").lower().strip()
-    if not _HEX64_RE.match(active_sha):
-        return False, "Refused cleanup: Active cloud manifest SHA-256 is missing/invalid.", {}
-
-    reserved_cleanup = False
+    lease = _CloudLeaseHeartbeat(
+        cfg,
+        phase="cloud_cleanup",
+        detail="Pruning unreferenced cloud blobs",
+        ttl_s=900,
+        enabled=(not dry_run),
+    )
     if not dry_run:
-        ok_rsv, msg_rsv, _ = reserve_cloud_start(
-            cfg,
-            phase="cloud_cleanup",
-            detail="Pruning unreferenced cloud blobs",
-            ttl_s=900,
-        )
+        progress(5, "Acquiring Cloudflare Durable Object cleanup lock...")
+        ok_rsv, msg_rsv, _ = lease.acquire()
         if not ok_rsv:
             return False, f"Refused cleanup: {msg_rsv}", {}
-        reserved_cleanup = True
 
     try:
+        progress(10, "Checking Cloudflare Durable Object cluster lock...")
+        ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+        if not ok_cs:
+            return False, f"Cloud coordinator unreachable (fail-closed): {msg_cs}", {}
+        if str(cstate.get("mc_state") or "") != "stopped":
+            return False, f"Refused cleanup: Minecraft is currently '{cstate.get('mc_state')}' on {cstate.get('owner_id')}.", {}
+        if str(cstate.get("sync_state") or "") != "synced":
+            return False, f"Refused cleanup: Cloud sync_state is '{cstate.get('sync_state')}' (expected 'synced').", {}
+        active_sha = str(cstate.get("manifest_sha256") or "").lower().strip()
+        if not _HEX64_RE.match(active_sha):
+            return False, "Refused cleanup: Active cloud manifest SHA-256 is missing/invalid.", {}
+
         storage_kind = _cloud_storage_kind(cfg)
         read_sas = str(cfg.get("cloud_blob_sas_url") or "").strip()
         manifest_prefix = _scoped_blob(cfg, "manifests/")
@@ -780,34 +876,30 @@ def cleanup_cloud_storage(
                 _delete_blob(delete_sas, bname)
 
         # Delete stale manifests first so no client can resolve a partially deleted manifest
+        if lease.lost_error:
+            return False, f"Cleanup aborted: lost Cloud lease ({lease.lost_error}).", summary
         progress(65, f"Deleting {len(stale_manifests)} stale manifest(s)...")
         for bname in stale_manifests:
+            if lease.lost_error:
+                return False, f"Cleanup aborted: lost Cloud lease ({lease.lost_error}).", summary
             _do_delete(bname)
 
         progress(75, f"Deleting {len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB)...")
         if orphaned_objects:
             done_del = 0
             last_pct = -1
-            last_renew = time.monotonic()
             lock = threading.Lock()
             total_del = len(orphaned_objects)
 
             def _del_one(item: tuple[str, int]) -> None:
-                nonlocal done_del, last_pct, last_renew
+                nonlocal done_del, last_pct
                 _do_delete(item[0])
-                should_renew = False
                 with lock:
                     done_del += 1
-                    now_m = time.monotonic()
-                    if now_m - last_renew >= 120.0:
-                        last_renew = now_m
-                        should_renew = True
                     pct = 75 + int((done_del / total_del) * 23)
                     if pct != last_pct or done_del == total_del:
                         last_pct = pct
                         progress(pct, f"Deleted {done_del}/{total_del} orphaned object(s)...")
-                if should_renew:
-                    reserve_cloud_start(cfg, phase="cloud_cleanup", detail="Pruning unreferenced cloud blobs", ttl_s=900)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
                 futs = [pool.submit(_del_one, it) for it in orphaned_objects]
@@ -820,8 +912,7 @@ def cleanup_cloud_storage(
             f"{len(orphaned_objects)} orphaned object(s) ({summary['freed_mb']} MB freed; {len(kept_blobs)} snapshot(s) kept)."
         ), summary
     finally:
-        if reserved_cleanup:
-            release_cloud_reservation(cfg)
+        lease.close()
 
 
 def push_server_to_cloud(
@@ -893,12 +984,13 @@ def push_server_to_cloud(
         if sha not in unique_blobs:
             unique_blobs[sha] = (server_dir / validate_rel_posix(rel_posix), sz)
 
-    ok_rsv, msg_rsv, st_rsv = reserve_cloud_start(
+    lease = _CloudLeaseHeartbeat(
         cfg,
         phase="pushing",
         detail="Uploading server snapshot to Cloud",
         ttl_s=900,
     )
+    ok_rsv, msg_rsv, st_rsv = lease.acquire()
     if not ok_rsv:
         return False, f"Refused cloud push: {msg_rsv}", st_rsv
 
@@ -928,7 +1020,6 @@ def push_server_to_cloud(
         done_bytes = 0
         done_count = 0
         last_reported_pct = -1
-        last_renew = time.monotonic()
         lock = threading.Lock()
         progress(
             35,
@@ -937,21 +1028,16 @@ def push_server_to_cloud(
         )
 
         def _upload_one(item: tuple[str, Path, int]) -> None:
-            nonlocal done_bytes, done_count, last_reported_pct, last_renew
+            nonlocal done_bytes, done_count, last_reported_pct
             sha, fp, sz = item
             bname = f"{obj_prefix}{sha}"
             if storage_kind == "s3":
                 s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
             else:
                 _upload_blob_file(sas_url, bname, fp, sz)
-            should_renew = False
             with lock:
                 done_bytes += sz
                 done_count += 1
-                now_m = time.monotonic()
-                if now_m - last_renew >= 120.0:
-                    last_renew = now_m
-                    should_renew = True
                 pct = 35 + int((done_bytes / total_up) * 52)
                 if pct != last_reported_pct or done_count == len(to_upload):
                     last_reported_pct = pct
@@ -960,8 +1046,6 @@ def push_server_to_cloud(
                         f"Uploaded {done_count}/{len(to_upload)} files "
                         f"({round(done_bytes / (1024 * 1024), 1)}/{round(upload_bytes / (1024 * 1024), 1)} MB)...",
                     )
-            if should_renew:
-                reserve_cloud_start(cfg, phase="pushing", detail="Uploading server snapshot to Cloud", ttl_s=900)
 
         if to_upload:
             with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
@@ -969,8 +1053,8 @@ def push_server_to_cloud(
                 for fut in concurrent.futures.as_completed(futs):
                     fut.result()
 
-        if time.monotonic() - last_renew >= 120.0:
-            reserve_cloud_start(cfg, phase="pushing", detail="Uploading server snapshot to Cloud", ttl_s=900)
+        if lease.lost_error:
+            return False, f"Cloud push aborted: lost upload lease ({lease.lost_error}).", {}
 
         progress(90, "Uploading verified manifest to cloud...")
         manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
@@ -993,7 +1077,7 @@ def push_server_to_cloud(
         progress(100, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} skipped)")
         return True, f"Cloud sync complete ({len(to_upload)} uploaded, {len(unique_blobs) - len(to_upload)} cached)", state
     finally:
-        release_cloud_reservation(cfg)
+        lease.close()
 
 
 def pull_server_from_cloud(

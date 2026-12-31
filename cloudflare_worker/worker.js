@@ -489,6 +489,7 @@ export class ClusterLockDO extends DurableObject {
       const reqName = String(body.requester_name || reqId).trim();
       const phase = String(body.phase || "starting").trim();
       const detail = String(body.detail || "").trim().slice(0, 140);
+      const reqLease = String(body.lease_id || "").trim().slice(0, 64);
       const ttlMs = Math.max(15000, Math.min(1800000, Number(body.ttl_s || 1200) * 1000));
       if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
 
@@ -496,12 +497,16 @@ export class ClusterLockDO extends DurableObject {
         return jsonResp({ ok: false, msg: `Minecraft is currently running on ${state.owner_name || state.owner_id}`, state }, 409);
       }
       const pending = this._activePendingStart(state);
-      if (pending && pending.node_id !== reqId) {
-        return jsonResp({
-          ok: false,
-          msg: `${pending.node_name || pending.node_id} is already ${pending.phase || "starting"} (${pending.detail || "sync in progress"}).`,
-          state,
-        }, 409);
+      if (pending) {
+        const sameOwner = pending.node_id === reqId;
+        const leaseConflict = Boolean(pending.lease_id && reqLease && pending.lease_id !== reqLease);
+        if (!sameOwner || leaseConflict) {
+          return jsonResp({
+            ok: false,
+            msg: `${pending.node_name || pending.node_id} is already ${pending.phase || "starting"} (${pending.detail || "sync in progress"}).`,
+            state,
+          }, 409);
+        }
       }
       const nowMs = Date.now();
       state.pending_start = {
@@ -509,6 +514,7 @@ export class ClusterLockDO extends DurableObject {
         node_name: reqName,
         phase,
         detail,
+        lease_id: reqLease || (pending && pending.node_id === reqId ? String(pending.lease_id || "") : ""),
         started_at_utc: (pending && pending.node_id === reqId && pending.started_at_utc) ? pending.started_at_utc : new Date(nowMs).toISOString(),
         expires_at_ms: nowMs + ttlMs,
       };
@@ -518,9 +524,10 @@ export class ClusterLockDO extends DurableObject {
 
     if (action === "release-reserve") {
       const nodeId = String(body.node_id || "").trim();
+      const relLease = String(body.lease_id || "").trim().slice(0, 64);
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
       const pending = this._activePendingStart(state);
-      if (pending && pending.node_id === nodeId) {
+      if (pending && pending.node_id === nodeId && (!pending.lease_id || !relLease || pending.lease_id === relLease)) {
         state.pending_start = null;
         const saved = this._saveState(state, "", "");
         return jsonResp({ ok: true, state: saved });

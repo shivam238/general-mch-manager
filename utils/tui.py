@@ -1016,7 +1016,13 @@ def print_status_box(
                 c_rows.extend(_kv_wrapped_rows("Cloud Lease:", f"{p_lbl} ({p_det})", inner_width=inner, label_col=lbl_w, value_prefix=YELLOW, value_suffix=RESET))
         else:
             c_rows = _kv_wrapped_rows("Cloud Status:", f"UNREACHABLE ({msg_cs})", inner_width=inner, label_col=lbl_w, value_prefix=RED, value_suffix=RESET)
+        cloud_err = str(own.get("last_cloud_sync_error") or "").strip()
+        if cloud_err:
+            c_rows.extend(_kv_wrapped_rows("Cloud Warning:", f"LAST SYNC FAILED ({cloud_err}) — run 'mcserver sync-push'", inner_width=inner, label_col=lbl_w, value_prefix=RED, value_suffix=RESET))
         sections.append(c_rows)
+    elif str(own.get("last_cloud_sync_error") or "").strip():
+        cloud_err = str(own.get("last_cloud_sync_error") or "").strip()
+        sections.append(_kv_wrapped_rows("Cloud Warning:", f"LAST SYNC FAILED ({cloud_err}) — run 'mcserver sync-push'", inner_width=inner, label_col=lbl_w, value_prefix=RED, value_suffix=RESET))
 
     if peer_rows:
         p_rows: list[str] = []

@@ -6,6 +6,7 @@ import os
 import platform
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -329,6 +330,8 @@ class OfflineAutoSyncWatcher:
                                 own2 = load_ownership(cfg)
                                 own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
                                 own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or "")
+                                own2.pop("last_cloud_sync_error", None)
+                                own2.pop("last_cloud_sync_error_at", None)
                                 save_ownership(own2)
                         else:
                             cloud_sync_err = str(msg_p or "Cloud push failed")
@@ -345,6 +348,8 @@ class OfflineAutoSyncWatcher:
                     try:
                         with cluster_mutex(timeout_seconds=2.0):
                             own_err = load_ownership(cfg)
+                            own_err["last_cloud_sync_error"] = cloud_sync_err[:200]
+                            own_err["last_cloud_sync_error_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                             append_history(own_err, "pause_expired_cloud_sync_failed", cloud_sync_err[:200])
                             save_ownership(own_err)
                     except Exception:
@@ -475,6 +480,8 @@ class OfflineAutoSyncWatcher:
                 own2 = load_ownership(cfg)
                 own2["epoch"] = int(cstate2.get("epoch") or own2.get("epoch") or 1)
                 own2["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or manifest_check["manifest_sha256"])
+                own2.pop("last_cloud_sync_error", None)
+                own2.pop("last_cloud_sync_error_at", None)
                 save_ownership(own2)
             self._last_dirty_fp = ""
             self._settled_ticks = 0

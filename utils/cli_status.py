@@ -226,6 +226,11 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False,
                     print(f"  Cloud Lease:         {pstart.get('node_name') or pstart.get('node_id')} ({pstart.get('detail') or pstart.get('phase')})")
             else:
                 print(f"  Cloud Status:        UNREACHABLE ({msg_cs})")
+            if str(own.get("last_cloud_sync_error") or "").strip():
+                print(f"  Cloud Warning:       LAST SYNC FAILED ({own.get('last_cloud_sync_error')}) — run 'mcserver sync-push'")
+        elif str(own.get("last_cloud_sync_error") or "").strip():
+            print()
+            print(f"CLOUD WARNING:         LAST SYNC FAILED ({own.get('last_cloud_sync_error')}) — run 'mcserver sync-push'")
         print()
         print("PEERS")
         for pid, ok_p, msg_p, pdata in peer_rows:

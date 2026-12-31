@@ -28,6 +28,44 @@ TAR_EXCLUDE_PREFIXES = (".mc-sync-staging", ".mc-sync-rollback", ".mc-backup-", 
 BACKUP_METADATA_FILES = {BACKUP_MANIFEST_NAME, DIFF_MANIFEST_NAME, DELTA_MANIFEST_NAME}
 
 
+def _world_dir_names_for_server(root: Path) -> set[str]:
+    level_name = "world"
+    prop_path = root / "server.properties"
+    if prop_path.is_file():
+        try:
+            for line in prop_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "=" in line and not line.strip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    if k.strip() == "level-name" and v.strip():
+                        level_name = v.strip()
+                        break
+        except OSError:
+            pass
+    return {level_name, f"{level_name}_nether", f"{level_name}_the_end", "world", "world_nether", "world_the_end"}
+
+
+def _resolve_delta_target(server_path: Path, rel_p: Path, *, world_names: set[str]) -> Path:
+    """Resolve rel_p under server_path, allowing top-level world directory symlinks cleanly."""
+    cur = server_path
+    allowed_root = server_path
+    parts = rel_p.parts
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        if idx < len(parts) - 1:
+            if cur.is_symlink():
+                if idx == 0 and part in world_names and cur.is_dir():
+                    allowed_root = cur.resolve()
+                else:
+                    raise ValueError(f"Unsafe symlink traversal in path: {rel_p.as_posix()}")
+        else:
+            if cur.is_symlink():
+                raise ValueError(f"Unsafe symlink target in path: {rel_p.as_posix()}")
+    resolved = cur.resolve()
+    if resolved != allowed_root and allowed_root not in resolved.parents:
+        raise ValueError(f"Unsafe target path outside server_dir: {rel_p.as_posix()}")
+    return cur
+
+
 def _strip_dot_slash(rel_posix: str) -> str:
     norm = str(rel_posix).replace("\\", "/").strip()
     while norm.startswith("./"):
@@ -438,6 +476,7 @@ def create_delta_pre_sync_backup(
     if not server_path.is_dir():
         raise RuntimeError(f"Server directory not found: {server_path}")
     backup_path.mkdir(parents=True, exist_ok=True)
+    world_names = _world_dir_names_for_server(server_path)
 
     backed_up_rel: list[str] = []
     seen_rel: set[str] = set()
@@ -447,9 +486,7 @@ def create_delta_pre_sync_backup(
     for item in (plan.get("to_download") or []):
         rel_posix = _strip_dot_slash(str(item.get("path") or ""))
         rel_p = _validate_rel_posix(rel_posix)
-        fp = (server_path / rel_p).resolve()
-        if fp != server_path and server_path not in fp.parents:
-            raise ValueError(f"Unsafe target path outside server_dir: {rel_posix}")
+        fp = _resolve_delta_target(server_path, rel_p, world_names=world_names)
         if fp.is_file() and not fp.is_symlink():
             if rel_posix not in seen_rel:
                 seen_rel.add(rel_posix)
@@ -462,9 +499,7 @@ def create_delta_pre_sync_backup(
     for raw_del in (plan.get("to_delete") or []):
         rel_posix = _strip_dot_slash(str(raw_del))
         rel_p = _validate_rel_posix(rel_posix)
-        fp = (server_path / rel_p).resolve()
-        if fp != server_path and server_path not in fp.parents:
-            raise ValueError(f"Unsafe delete path outside server_dir: {rel_posix}")
+        fp = _resolve_delta_target(server_path, rel_p, world_names=world_names)
         if fp.is_file() and not fp.is_symlink():
             if rel_posix not in seen_rel:
                 seen_rel.add(rel_posix)
@@ -1212,12 +1247,14 @@ def restore_delta_backup(
             backed_up_files = [str(x) for x in (meta.get("backed_up_files") or [])]
             newly_added = [str(x) for x in (meta.get("newly_added") or [])]
             file_hashes = meta.get("file_hashes") if isinstance(meta.get("file_hashes"), dict) else {}
+            world_names = _world_dir_names_for_server(server_path)
 
             for rel_str in backed_up_files + newly_added:
                 rel_p = _validate_rel_posix(rel_str)
-                dest = (server_path / rel_p).resolve()
-                if dest != server_path and server_path not in dest.parents:
-                    raise ValueError(f"Unsafe restore path in delta manifest: {rel_str}")
+                try:
+                    _resolve_delta_target(server_path, rel_p, world_names=world_names)
+                except ValueError as exc:
+                    raise ValueError(f"Unsafe restore path in delta manifest: {rel_str} ({exc})") from exc
 
             if progress_cb is not None:
                 progress_cb(35, f"Extracting {len(safe_members)} delta file(s)...")
@@ -1248,7 +1285,7 @@ def restore_delta_backup(
                 shutil.move(str(dest), str(rb_dest))
                 moved_for_rollback.append(rel_p)
                 parent = dest.parent
-                while parent != server_path and parent.is_dir():
+                while parent != server_path and not parent.is_symlink() and parent.is_dir():
                     try:
                         if any(parent.iterdir()):
                             break

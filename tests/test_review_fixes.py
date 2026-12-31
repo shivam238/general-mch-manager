@@ -1249,6 +1249,7 @@ class SharmaAuditAndDuckDNSTests(unittest.TestCase):
                 "enabled": True,
                 "node_id": "host-a",
                 "node_name": "HostA",
+                "os": "linux",
                 "server_dir": str(srv),
                 "backups_dir": str(Path(tmp) / "bkp"),
                 "cloud_coordinator_url": "https://worker.example",
@@ -3664,6 +3665,7 @@ class PauseAndResumeTests(unittest.TestCase):
                 "cluster_id": "c1",
                 "node_id": "host-a",
                 "node_name": "HostA",
+                "os": "linux",
                 "cluster_secret": "s" * 64,
                 "cloud_coordinator_url": "https://w.example",
                 "cloud_blob_sas_url": "https://b.example/c?sig=1",
@@ -3700,6 +3702,8 @@ class PauseAndResumeTests(unittest.TestCase):
                 "cluster_id": "c-exp",
                 "node_id": "host-a",
                 "node_name": "HostA",
+                "os": "linux",
+                "voicechat_port": 24454,
                 "cluster_secret": "s" * 64,
                 "cloud_coordinator_url": "https://w.example",
                 "cloud_blob_sas_url": "https://b.example/c?sig=1",
@@ -3729,8 +3733,156 @@ class PauseAndResumeTests(unittest.TestCase):
                 worker = cluster_api.OfflineAutoSyncWatcher(mock.MagicMock(is_running=lambda: False))
                 self.assertEqual(worker._expire_paused_session_if_due(), "pause_expired")
             self.assertIn("Cloud sync FAILED", out_exp.getvalue())
-            saved_events = [e["event"] for e in mock_save_own.call_args_list[-1].args[0].get("history", [])]
+            last_saved = mock_save_own.call_args_list[-1].args[0]
+            saved_events = [e["event"] for e in last_saved.get("history", [])]
             self.assertIn("pause_expired_cloud_sync_failed", saved_events)
+            self.assertEqual(last_saved.get("last_cloud_sync_error"), "mark-stopped failed: coordinator offline")
+
+            # Bug 4 status visibility: cmd_status surfaces LAST SYNC FAILED cleanly
+            with (
+                mock.patch("mc_cli.ui_is_live", return_value=False),
+                mock.patch("mc_cli.load_ownership", return_value=last_saved),
+                mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False, "tcp_port_open": False, "udp_voicechat_open": False}),
+                mock.patch("utils.cli_status._collect_status_probes", return_value=(None, (False, ""), (False, "offline", {}), [])),
+                mock.patch("sys.stdout", new=io.StringIO()) as out_st_warn,
+            ):
+                cli_status_mod = __import__("utils.cli_status", fromlist=["cmd_status"])
+                cli_status_mod.cmd_status(cfg_e, brief=False, watch=False)
+            self.assertIn("LAST SYNC FAILED", out_st_warn.getvalue())
+
+        # Delta backup & restore MUST support top-level symlinked world directory (e.g. world on another drive)
+        with tempfile.TemporaryDirectory() as tmp_sym:
+            ext_world = Path(tmp_sym) / "fast_ssd_world"
+            ext_world.mkdir()
+            (ext_world / "level.dat").write_bytes(b"ORIG_WORLD")
+            (ext_world / "old.dat").write_bytes(b"OLD_DEL")
+            ext_mods = Path(tmp_sym) / "outside_mods"
+            ext_mods.mkdir()
+            srv_sym = Path(tmp_sym) / "server"
+            bkp_sym = Path(tmp_sym) / "backups"
+            (srv_sym / "mods").mkdir(parents=True)
+            can_symlink = True
+            try:
+                (srv_sym / "world").symlink_to(ext_world, target_is_directory=True)
+                (srv_sym / "mods" / "evil_link").symlink_to(ext_mods, target_is_directory=True)
+            except OSError:
+                can_symlink = False
+            if can_symlink:
+                delta_arc = backup_manager.create_delta_pre_sync_backup(
+                    srv_sym,
+                    bkp_sym,
+                    {
+                        "to_download": [{"path": "world/level.dat"}, {"path": "world/added.dat"}],
+                        "to_delete": ["world/old.dat"],
+                    },
+                    transfer_id="sym-1",
+                    cluster_id="c-sym",
+                )
+                self.assertIsNotNone(delta_arc)
+                (ext_world / "level.dat").write_bytes(b"NEW_WORLD")
+                (ext_world / "old.dat").unlink()
+                (ext_world / "added.dat").write_bytes(b"ADDED")
+                ok_dr, msg_dr = backup_manager.restore_delta_backup(delta_arc, srv_sym, cluster_id="c-sym")
+                self.assertTrue(ok_dr, msg_dr)
+                self.assertTrue((srv_sym / "world").is_symlink())
+                self.assertEqual((ext_world / "level.dat").read_bytes(), b"ORIG_WORLD")
+                self.assertEqual((ext_world / "old.dat").read_bytes(), b"OLD_DEL")
+                self.assertFalse((ext_world / "added.dat").exists())
+                with self.assertRaisesRegex(ValueError, "Unsafe"):
+                    backup_manager.create_delta_pre_sync_backup(
+                        srv_sym,
+                        bkp_sym,
+                        {"to_download": [{"path": "mods/evil_link/x.jar"}], "to_delete": []},
+                        cluster_id="c-sym",
+                    )
+
+        # Cleanup MUST acquire reservation BEFORE fetching active_sha, and Heartbeat renews/stops cleanly
+        order_calls: list[str] = []
+
+        def fake_rsv_order(_cfg, **_kw):
+            order_calls.append("reserve")
+            return True, "ok", {}
+
+        def fake_fetch_order(_cfg):
+            order_calls.append("fetch")
+            return False, "stop", {}
+
+        with (
+            mock.patch.object(cloud_sync, "reserve_cloud_start", side_effect=fake_rsv_order),
+            mock.patch.object(cloud_sync, "release_cloud_reservation", side_effect=lambda *_a, **_kw: order_calls.append("release")),
+            mock.patch.object(cloud_sync, "fetch_cloud_state", side_effect=fake_fetch_order),
+        ):
+            ok_ord, _, _ = cloud_sync.cleanup_cloud_storage(cfg_c, dry_run=False)
+        self.assertFalse(ok_ord)
+        self.assertEqual(order_calls, ["reserve", "fetch", "release"])
+
+        hb_calls = 0
+
+        def fake_hb_reserve(_cfg, **_kw):
+            nonlocal hb_calls
+            hb_calls += 1
+            return (True, "ok", {}) if hb_calls == 1 else (False, "stolen lease", {})
+
+        with mock.patch.object(cloud_sync, "reserve_cloud_start", side_effect=fake_hb_reserve), \
+             mock.patch.object(cloud_sync, "release_cloud_reservation"):
+            hb = cloud_sync._CloudLeaseHeartbeat(cfg_c, phase="pushing", detail="test", renew_interval_s=0.05)
+            self.assertTrue(hb.acquire()[0])
+            time.sleep(0.18)
+            hb.close()
+        self.assertIn("stolen lease", hb.lost_error)
+
+        # Worker same-node lease_id isolation (Node.js runtime check against ClusterLockDO)
+        node_bin = shutil.which("node")
+        if node_bin:
+            worker_js = root / "cloudflare_worker" / "worker.js"
+            with tempfile.TemporaryDirectory() as jtmp2:
+                raw_w = worker_js.read_text(encoding="utf-8").replace(
+                    'import { DurableObject } from "cloudflare:workers";',
+                    'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }',
+                )
+                (Path(jtmp2) / "worker_test.mjs").write_text(raw_w, encoding="utf-8")
+                sec_l = "b" * 64
+                def _hdr(path_u, body_d, nonce_tag):
+                    raw_b = json.dumps(body_d, separators=(",", ":")).encode("utf-8")
+                    ts_u = str(int(time.time()))
+                    bh = hashlib.sha256(raw_b).hexdigest()
+                    nc = hashlib.sha256(f"POST:{path_u}:{ts_u}:{nonce_tag}:{bh}".encode()).hexdigest()[:16]
+                    sg = hmac.new(sec_l.encode("utf-8"), f"POST\n{path_u}\n{ts_u}\n{nc}\n{bh}".encode("utf-8"), hashlib.sha256).hexdigest()
+                    return {"Content-Type": "application/json", "X-MC-Cluster-TS": ts_u, "X-MC-Cluster-Nonce": nc, "X-MC-Cluster-Sig": sg}, raw_b.decode("utf-8")
+                h1, b1 = _hdr("/v1/cluster/test-smp/reserve", {"requester_id": "host-a", "phase": "pushing", "lease_id": "lease-1"}, "n1")
+                h2a, b2a = _hdr("/v1/cluster/test-smp/reserve", {"requester_id": "host-a", "phase": "cloud_cleanup", "lease_id": "lease-2"}, "n2a")
+                h3, b3 = _hdr("/v1/cluster/test-smp/release-reserve", {"node_id": "host-a", "lease_id": "lease-2"}, "n3")
+                h2b, b2b = _hdr("/v1/cluster/test-smp/reserve", {"requester_id": "host-a", "phase": "cloud_cleanup", "lease_id": "lease-2"}, "n2b")
+                h4, b4 = _hdr("/v1/cluster/test-smp/release-reserve", {"node_id": "host-a", "lease_id": "lease-1"}, "n4")
+                h2c, b2c = _hdr("/v1/cluster/test-smp/reserve", {"requester_id": "host-a", "phase": "cloud_cleanup", "lease_id": "lease-2"}, "n2c")
+                drv = Path(jtmp2) / "drv.mjs"
+                drv.write_text(f"""
+import assert from 'node:assert/strict';
+import worker, {{ ClusterLockDO }} from './worker_test.mjs';
+let saved = null; const ns = new Map();
+const sql = {{ exec(q, ...a) {{
+  q = q.trim();
+  if (q.startsWith('CREATE') || q.startsWith('DELETE')) return {{ toArray: () => [] }};
+  if (q.startsWith('SELECT 1 FROM seen_nonces')) return {{ toArray: () => ns.has(a[0]) ? [{{1:1}}] : [] }};
+  if (q.startsWith('INSERT INTO seen_nonces')) {{ ns.set(a[0], a[1]); return {{ toArray: () => [] }}; }}
+  if (q.startsWith('SELECT payload')) return {{ toArray: () => saved === null ? [] : [{{ payload: saved }}] }};
+  if (q.startsWith('INSERT OR REPLACE')) {{ saved = a[0]; return {{ toArray: () => [] }}; }}
+  return {{ toArray: () => [] }};
+}} }};
+let env;
+const doInst = new ClusterLockDO({{ blockConcurrencyWhile: (fn) => fn(), storage: {{ sql }} }}, {{}});
+env = {{ CLUSTER_SECRET: {json.dumps(sec_l)}, CLUSTER_DO: {{ getByName: () => ({{ fetch: (r) => doInst.fetch(r) }}) }} }};
+doInst.env = env;
+const hit = (u, h, b) => worker.fetch(new Request('https://w.example' + u, {{ method: 'POST', headers: h, body: b }}), env);
+assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h1)}, {json.dumps(b1)})).status, 200);
+assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2a)}, {json.dumps(b2a)})).status, 409);
+assert.equal((await hit('/v1/cluster/test-smp/release-reserve', {json.dumps(h3)}, {json.dumps(b3)})).status, 200);
+assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2b)}, {json.dumps(b2b)})).status, 409);
+assert.equal((await hit('/v1/cluster/test-smp/release-reserve', {json.dumps(h4)}, {json.dumps(b4)})).status, 200);
+assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json.dumps(b2c)})).status, 200);
+""", encoding="utf-8")
+                res_n = subprocess.run([node_bin, str(drv)], capture_output=True, text=True, check=False)
+                self.assertEqual(res_n.returncode, 0, res_n.stderr)
 
 
 if __name__ == "__main__":

@@ -489,12 +489,17 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                         label="Cloud Upload",
                     )
                     if not ok_push:
+                        own_pf = c.load_ownership(cfg)
+                        own_pf["last_cloud_sync_error"] = str(msg_push or "Cloud push failed")[:200]
+                        c.save_ownership(own_pf)
                         print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
                         print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
                         return 1
                     own2 = c.load_ownership(cfg)
                     own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
                     own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
+                    own2.pop("last_cloud_sync_error", None)
+                    own2.pop("last_cloud_sync_error_at", None)
                     c.save_ownership(own2)
                     if c.ui_is_live():
                         print(c.format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
@@ -571,6 +576,8 @@ def cmd_sync_push(cfg: dict[str, Any], rest: list[str]) -> int:
         own["owner_name"] = cfg["node_name"]
         own["mc_state"] = "stopped"
         own["last_manifest_sha256"] = str(cstate2.get("manifest_sha256") or "")
+        own.pop("last_cloud_sync_error", None)
+        own.pop("last_cloud_sync_error_at", None)
         c.save_ownership(own)
     print(f"[ OK ] {msg_p}")
     return 0
