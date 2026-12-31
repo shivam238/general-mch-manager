@@ -952,11 +952,14 @@ def push_server_to_cloud(
     progress(5, "Building SHA-256 manifest of server files...")
     cache_path = manifest_stat_cache_path(cfg)
     prev_cached = load_manifest_cache(cache_path)
-    manifest = build_manifest(
-        server_dir,
-        progress_cb=lambda p, m: progress(5 + int(p * 0.2), m),
-        cached_manifest=prev_cached,
-    )
+    try:
+        manifest = build_manifest(
+            server_dir,
+            progress_cb=lambda p, m: progress(5 + int(p * 0.2), m),
+            cached_manifest=prev_cached,
+        )
+    except Exception as exc:
+        return False, f"Cannot build server manifest for Cloud push: {exc}", {}
     files_map = manifest.get("files") or {}
     if not allow_empty:
         if not files_map:
@@ -990,12 +993,16 @@ def push_server_to_cloud(
     manifest_sha = manifest["manifest_sha256"]
 
     # Deduplicate by sha256 so identical files upload only once
-    unique_blobs: dict[str, tuple[Path, int]] = {}
+    unique_blobs: dict[str, tuple[Path, int, str]] = {}
     for rel_posix, meta in manifest["files"].items():
         sha = str(meta["sha256"]).lower()
         sz = int(meta["size"])
+        try:
+            rel_p = validate_rel_posix(rel_posix)
+        except ValueError as exc:
+            return False, f"Invalid filename for Cloud push ('{rel_posix}'): {exc}", {}
         if sha not in unique_blobs:
-            unique_blobs[sha] = (server_dir / validate_rel_posix(rel_posix), sz)
+            unique_blobs[sha] = (server_dir / rel_p, sz, rel_posix)
 
     lease = _CloudLeaseHeartbeat(
         cfg,
@@ -1018,15 +1025,18 @@ def push_server_to_cloud(
                 return False, f"Failed to list existing S3 objects before push: {exc}", {}
             existing = {k: int(v.get("size", -1)) for k, v in raw_s3.items()}
         else:
-            existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
+            try:
+                existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
+            except Exception as exc:
+                return False, f"Failed to list existing Cloud objects before push: {exc}", {}
 
-        to_upload: list[tuple[str, Path, int]] = []
+        to_upload: list[tuple[str, Path, int, str]] = []
         upload_bytes = 0
-        for sha, (fp, sz) in unique_blobs.items():
+        for sha, (fp, sz, rel_posix) in unique_blobs.items():
             bname = f"{obj_prefix}{sha}"
             if existing.get(bname) == sz:
                 continue
-            to_upload.append((sha, fp, sz))
+            to_upload.append((sha, fp, sz, rel_posix))
             upload_bytes += sz
 
         total_up = max(1, upload_bytes)
@@ -1040,14 +1050,17 @@ def push_server_to_cloud(
             f"{len(unique_blobs) - len(to_upload)} already in cloud...",
         )
 
-        def _upload_one(item: tuple[str, Path, int]) -> None:
+        def _upload_one(item: tuple[str, Path, int, str]) -> None:
             nonlocal done_bytes, done_count, last_reported_pct
-            sha, fp, sz = item
+            sha, fp, sz, rel_posix = item
             bname = f"{obj_prefix}{sha}"
-            if storage_kind == "s3":
-                s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
-            else:
-                _upload_blob_file(sas_url, bname, fp, sz)
+            try:
+                if storage_kind == "s3":
+                    s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
+                else:
+                    _upload_blob_file(sas_url, bname, fp, sz)
+            except Exception as exc:
+                raise RuntimeError(f"Failed uploading '{rel_posix}': {exc}") from exc
             with lock:
                 done_bytes += sz
                 done_count += 1
@@ -1061,10 +1074,13 @@ def push_server_to_cloud(
                     )
 
         if to_upload:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                futs = [pool.submit(_upload_one, it) for it in to_upload]
-                for fut in concurrent.futures.as_completed(futs):
-                    fut.result()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    futs = [pool.submit(_upload_one, it) for it in to_upload]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+            except Exception as exc:
+                return False, f"Cloud upload failed ({exc}). Local files untouched; retry 'mcserver sync-push'.", {}
 
         if lease.lost_error:
             return False, f"Cloud push aborted: lost upload lease ({lease.lost_error}).", {}
@@ -1072,10 +1088,13 @@ def push_server_to_cloud(
         progress(90, "Uploading verified manifest to cloud...")
         manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
         manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha}.json")
-        if storage_kind == "s3":
-            s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json")
-        else:
-            _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
+        try:
+            if storage_kind == "s3":
+                s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json")
+            else:
+                _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
+        except Exception as exc:
+            return False, f"Cloud manifest upload failed ({exc}). Retry 'mcserver sync-push'.", {}
 
         progress(95, "Updating Cloudflare Durable Object lock state...")
         ok_m, msg_m, state = mark_cloud_synced(

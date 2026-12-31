@@ -3684,8 +3684,9 @@ class PauseAndResumeTests(unittest.TestCase):
                 mock.patch.object(cloud_sync, "release_cloud_reservation", side_effect=lambda *_a: rsv_events.append("release")),
                 mock.patch.object(cloud_sync, "_list_existing_object_blobs", side_effect=RuntimeError("boom")),
             ):
-                with self.assertRaisesRegex(RuntimeError, "boom"):
-                    cloud_sync.push_server_to_cloud(cfg_c)
+                ok_err, msg_err, _ = cloud_sync.push_server_to_cloud(cfg_c)
+            self.assertFalse(ok_err)
+            self.assertIn("boom", msg_err)
             self.assertEqual(rsv_events, ["reserve:pushing", "release"])
 
         # Bug 5 & CI suggestion: pause expiry warns on Cloud sync failure & CI enforces ruff F821
@@ -4827,6 +4828,89 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 if srv_http_a is not None:
                     srv_http_a.shutdown()
                     srv_http_a.server_close()
+                if old_sd is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_sd
+
+    def test_cloud_push_error_clean_and_handover_uses_synced_cloud_when_peer_offline(self):
+        from utils import handover
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = root / "state"
+            srv = root / "srv"
+            bkps = root / "bkps"
+            (srv / "world").mkdir(parents=True)
+            (srv / "mods").mkdir(parents=True)
+            (bkps).mkdir(parents=True)
+            st.mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"WORLD_CLOUD_OK")
+            (srv / "server.jar").write_bytes(b"JAR")
+            mod_name = "mods/new mod.jar " if os.name != "nt" else "mods/new mod.jar"
+            (srv / mod_name).write_bytes(b"MOD_BYTES")
+
+            old_sd = os.environ.get("MC_CLUSTER_STATE_DIR")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st)
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "cloud-ho",
+                    "node_id": "host-b",
+                    "node_name": "HostB",
+                    "cluster_secret": "c" * 64,
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkps),
+                    "server_jar": "server.jar",
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_storage_type": "s3",
+                    "cloud_s3_endpoint": "https://s3.example",
+                    "cloud_s3_bucket": "bkt",
+                    "cloud_s3_region": "us-east-1",
+                    "cloud_s3_access_key": "ak",
+                    "cloud_s3_secret_key": "sk",
+                    "peers": {"host-a": {"name": "HostA", "endpoints": ["127.0.0.1:59999"]}},
+                }
+                save_cluster_config(cfg)
+                save_ownership({
+                    "cluster_id": "cloud-ho",
+                    "owner_id": "host-a",
+                    "owner_name": "HostA",
+                    "epoch": 4,
+                    "mc_state": "stopped",
+                    "transfer_state": "idle",
+                })
+
+                # 1. Upload failure on specific file returns clean message naming the file (no traceback) & releases lease
+                released = []
+                with mock.patch.object(cloud_sync, "reserve_cloud_start", return_value=(True, "ok", {})), \
+                     mock.patch.object(cloud_sync, "release_cloud_reservation", side_effect=lambda *_a, **_kw: released.append(True)), \
+                     mock.patch.object(cloud_sync.s3_client, "list_objects", return_value={}), \
+                     mock.patch.object(cloud_sync.s3_client, "upload_file", side_effect=FileNotFoundError("vanished mid-push")):
+                    ok_p, msg_p, _ = cloud_sync.push_server_to_cloud(cfg)
+                self.assertFalse(ok_p)
+                self.assertIn("Cloud upload failed", msg_p)
+                self.assertIn("Failed uploading", msg_p)
+                self.assertTrue(released, "Lease must be released after upload failure")
+
+                # 2. perform_handover_to_me succeeds via Cloud when owner host-a is offline and Cloud is synced
+                msha = "f" * 64
+                with mock.patch.object(
+                        cloud_sync,
+                        "fetch_cloud_state",
+                        return_value=(True, "OK", {"owner_id": "host-a", "epoch": 4, "mc_state": "stopped", "sync_state": "synced", "manifest_sha256": msha}),
+                     ), \
+                     mock.patch("utils.handover.query_peers_parallel", return_value=[]), \
+                     mock.patch("utils.handover.query_peer_status", return_value=(False, "Connection refused", {})), \
+                     mock.patch.object(cloud_sync, "pull_server_from_cloud", return_value=(True, "Pulled cleanly")) as mock_pull, \
+                     mock.patch.object(cloud_sync, "acquire_cloud_lock", return_value=(True, "Locked", {"owner_id": "host-b", "epoch": 5})) as mock_acq:
+                    ok_h, msg_h, new_own = handover.perform_handover_to_me(cfg)
+                self.assertTrue(ok_h, msg_h)
+                self.assertEqual(new_own["owner_id"], "host-b")
+                self.assertEqual(new_own["epoch"], 5)
+                mock_pull.assert_called_once()
+                mock_acq.assert_called_once()
+            finally:
                 if old_sd is None:
                     os.environ.pop("MC_CLUSTER_STATE_DIR", None)
                 else:

@@ -678,12 +678,14 @@ def perform_handover_to_me(
 
         owner_id = str(expected_owner_id or own.get("owner_id") or "")
         cloud_epoch_at_start = expected_cloud_epoch
+        cloud_snapshot_state: dict[str, Any] | None = None
         if not expected_owner_id:
             from utils.cloud_sync import cloud_configured, fetch_cloud_state
             if cloud_configured(cfg):
                 ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
                 if not ok_cs:
                     return False, f"Fail-closed: cannot verify Cloudflare Durable Object lock ({msg_cs})", own
+                cloud_snapshot_state = cstate
                 c_owner = str(cstate.get("owner_id") or "").strip()
                 try:
                     c_epoch = int(cstate.get("epoch") or 0)
@@ -773,6 +775,45 @@ def perform_handover_to_me(
             progress(5, f"Checking current host '{owner_id}'...")
             ok_p, msg_p, pdata = query_peer_status(cfg, owner_id, timeout=8.0)
             if not ok_p:
+                if cloud_snapshot_state is not None:
+                    c_mc = str(cloud_snapshot_state.get("mc_state") or "stopped")
+                    c_sync = str(cloud_snapshot_state.get("sync_state") or "uninitialized")
+                    c_msha = str(cloud_snapshot_state.get("manifest_sha256") or "").strip()
+                    c_ep = int(cloud_snapshot_state.get("epoch") or 0)
+                    if c_mc == "stopped" and c_sync == "synced" and c_msha:
+                        from utils.cloud_sync import acquire_cloud_lock, pull_server_from_cloud
+                        if str(own.get("last_manifest_sha256") or "") != c_msha:
+                            progress(25, f"Owner '{owner_id}' offline; syncing snapshot from Cloud...")
+                            ok_pull, msg_pull = pull_server_from_cloud(
+                                cfg,
+                                manifest_sha256=c_msha,
+                                backup_mode=backup_mode,
+                                progress_cb=lambda p, m: progress(25 + int(p * 0.65), m),
+                            )
+                            if not ok_pull:
+                                return False, f"Cloud handover pull failed: {msg_pull}", own
+                        progress(92, "Acquiring Cloud cluster ownership...")
+                        ok_acq, msg_acq, st_acq = acquire_cloud_lock(cfg, expected_epoch=c_ep)
+                        if not ok_acq:
+                            return False, f"Cloud ownership acquire failed: {msg_acq}", own
+                        own["owner_id"] = my_id
+                        own["owner_name"] = cfg["node_name"]
+                        own["epoch"] = int((st_acq or {}).get("epoch") or (c_ep + 1))
+                        own["mc_state"] = "stopped"
+                        own["transfer_state"] = "idle"
+                        own["pending_new_owner"] = ""
+                        own["transfer_id"] = ""
+                        own["last_manifest_sha256"] = c_msha
+                        append_history(own, "handover_from_cloud_synced", f"from={owner_id} epoch={own['epoch']}")
+                        save_ownership(own)
+                        return True, f"Ownership transferred via synced Cloud snapshot from '{owner_id}' (epoch {own['epoch']}).", own
+                    return (
+                        False,
+                        f"FAIL-CLOSED: Current host '{owner_id}' is unreachable ({msg_p}) and Cloud state is '{c_mc} | {c_sync}'.\n"
+                        "Cannot confirm Minecraft is stopped or synchronize latest world data.\n"
+                        "Bring the other PC online (or run 'mcserver sync-push' on it), OR if it is confirmed powered OFF, run: mcserver recover --confirm-peer-offline",
+                        own,
+                    )
                 return (
                     False,
                     f"FAIL-CLOSED: Current host '{owner_id}' is unreachable ({msg_p}).\n"
