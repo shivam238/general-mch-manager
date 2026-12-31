@@ -423,6 +423,82 @@ def _signed_post(
     return r.status_code, data
 
 
+def _abort_peer_handover(cfg: dict[str, Any], endpoint: str, transfer_id: str) -> None:
+    """Best-effort reset of peer transferring state when handover aborts before commit."""
+    if not endpoint or not transfer_id:
+        return
+    try:
+        _signed_post(
+            cfg,
+            endpoint,
+            "/v1/cluster/handover/abort",
+            {"transfer_id": transfer_id},
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
+def _finalize_pending_handover_to_me_unlocked(
+    cfg: dict[str, Any],
+    own: dict[str, Any],
+    from_owner_id: str,
+    peer_own: dict[str, Any],
+    *,
+    cloud_epoch_at_start: int | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Reconcile local ownership and Cloud lock after peer already committed handover to this node."""
+    from utils.cloud_sync import cloud_configured
+
+    my_id = str(cfg["node_id"])
+    pending_ho = own.get("pending_handover_commit")
+    if not isinstance(pending_ho, dict):
+        pending_ho = {}
+
+    manifest_sha = str(
+        pending_ho.get("manifest_sha256")
+        or peer_own.get("last_manifest_sha256")
+        or own.get("last_manifest_sha256")
+        or ""
+    ).strip()
+
+    new_own = dict(own)
+    try:
+        p_epoch = int(peer_own.get("epoch") or own.get("epoch") or 1)
+    except (TypeError, ValueError):
+        p_epoch = int(own.get("epoch") or 1)
+    new_own["epoch"] = max(int(own.get("epoch") or 1), p_epoch)
+    new_own["owner_id"] = my_id
+    new_own["owner_name"] = str(peer_own.get("owner_name") or cfg["node_name"])
+    new_own["mc_state"] = "stopped"
+    new_own["mc_pid"] = None
+    new_own["transfer_state"] = "idle"
+    new_own["pending_new_owner"] = ""
+    new_own["transfer_id"] = ""
+    if manifest_sha:
+        new_own["last_manifest_sha256"] = manifest_sha
+    new_own.pop("pending_handover_commit", None)
+
+    if cloud_configured(cfg):
+        exp_cloud_ep = pending_ho.get("expected_cloud_epoch")
+        if exp_cloud_ep is None:
+            exp_cloud_ep = cloud_epoch_at_start
+        pending_info: dict[str, Any] = {
+            "from_owner_id": str(pending_ho.get("from_owner_id") or from_owner_id or my_id),
+            "manifest_sha256": manifest_sha,
+        }
+        if exp_cloud_ep is not None:
+            pending_info["expected_cloud_epoch"] = int(exp_cloud_ep)
+        new_own["pending_cloud_commit"] = pending_info
+    save_ownership(new_own)
+
+    if cloud_configured(cfg):
+        ok_c, msg_c, new_own = _finalize_pending_cloud_commit_unlocked(cfg)
+        if not ok_c:
+            return False, f"Local handover succeeded, but Cloud update failed: {msg_c}. Run 'mcserver on' to retry.", new_own
+    return True, "Recovered completed handover commit and synchronized ownership.", new_own
+
+
 _dl_thread_local = threading.local()
 
 
@@ -598,6 +674,20 @@ def perform_handover_to_me(
                     best_owner = s_owner
                     best_owner_name = str(s_own.get("owner_name") or s_owner)
             if best_owner and best_owner != owner_id and best_epoch > int(own.get("epoch") or 1):
+                if best_owner == my_id and (own.get("pending_handover_commit") or False):
+                    _, _, best_pdata = query_peer_status(cfg, owner_id, timeout=5.0)
+                    best_p_own = (best_pdata or {}).get("ownership") or {
+                        "epoch": best_epoch,
+                        "owner_id": my_id,
+                        "owner_name": best_owner_name,
+                    }
+                    return _finalize_pending_handover_to_me_unlocked(
+                        cfg,
+                        own,
+                        owner_id,
+                        best_p_own,
+                        cloud_epoch_at_start=cloud_epoch_at_start,
+                    )
                 own["epoch"] = best_epoch
                 own["owner_id"] = best_owner
                 own["owner_name"] = best_owner_name
@@ -605,6 +695,10 @@ def perform_handover_to_me(
                 owner_id = best_owner
 
         if owner_id == my_id:
+            if own.get("pending_cloud_commit"):
+                ok_c, msg_c, own = _finalize_pending_cloud_commit_unlocked(cfg)
+                if not ok_c:
+                    return False, f"Local handover succeeded, but Cloud update failed: {msg_c}. Run 'mcserver on' to retry.", own
             safety = evaluate_local_start_safety(cfg, own, local_rt)
             if safety["can_start"]:
                 return True, "This machine is already the verified exclusive host.", own
@@ -643,6 +737,14 @@ def perform_handover_to_me(
             p_owner = str(p_own.get("owner_id") or owner_id)
             if p_owner == owner_id:
                 break
+            if p_owner == my_id and p_epoch >= int(own.get("epoch") or 1):
+                return _finalize_pending_handover_to_me_unlocked(
+                    cfg,
+                    own,
+                    owner_id,
+                    p_own,
+                    cloud_epoch_at_start=cloud_epoch_at_start,
+                )
             if p_epoch >= int(own.get("epoch") or 1):
                 own["epoch"] = p_epoch
                 own["owner_id"] = p_owner
@@ -683,6 +785,7 @@ def perform_handover_to_me(
         transfer_id = str(prep["transfer_id"])
         manifest = prep["manifest"]
         if not verify_manifest_digest(manifest):
+            _abort_peer_handover(cfg, endpoint, transfer_id)
             return False, "Received corrupted sync manifest from owner; aborting handover.", own
 
         # Step 6: Compute incremental delta & download missing/changed files into staging
@@ -735,7 +838,7 @@ def perform_handover_to_me(
             elif to_dl:
                 _fetch_one(to_dl[0])
         except Exception as e:
-            # Do NOT discard staging so next retry can resume already-verified files!
+            # Do NOT abort peer or discard staging on download interruption so next retry can resume already-verified files!
             return (
                 False,
                 f"Synchronization interrupted ({e}). Local server files were NOT modified and '{owner_id}' still holds ownership. Retry 'mcserver on' to resume.",
@@ -753,6 +856,7 @@ def perform_handover_to_me(
                 progress_cb=lambda p, m: progress(80 + int(p * 0.06), m),
             )
         except Exception as e:
+            _abort_peer_handover(cfg, endpoint, transfer_id)
             return False, f"Local pre-sync safety backup failed (aborted before touching local files): {e}", own
 
         # Step 7: Atomically apply & verify destination integrity
@@ -765,33 +869,75 @@ def perform_handover_to_me(
             progress_cb=lambda p, m: progress(86 + int(p * 0.08), m),
         )
         if not ok_apply:
+            _abort_peer_handover(cfg, endpoint, transfer_id)
             return False, apply_msg, own
         record_applied_manifest_cache(cfg["server_dir"], manifest_stat_cache_path(cfg), manifest)
 
         # Step 8: Atomically commit exclusive ownership transfer E -> E + 1
         progress(94, "Transferring exclusive host ownership...")
-        commit_code, commit_resp = _signed_post(
-            cfg,
-            endpoint,
-            "/v1/cluster/handover/commit",
-            {
-                "new_owner_id": my_id,
-                "new_owner_name": cfg["node_name"],
-                "transfer_id": transfer_id,
-                "expected_epoch": p_epoch,
-                "manifest_sha256": manifest["manifest_sha256"],
-            },
-            timeout=30.0,
-        )
-        if commit_code != 200 or not commit_resp.get("ok"):
+        pending_ho: dict[str, Any] = {
+            "from_owner_id": owner_id,
+            "transfer_id": transfer_id,
+            "expected_epoch": p_epoch,
+            "manifest_sha256": manifest["manifest_sha256"],
+        }
+        if cloud_epoch_at_start is not None:
+            pending_ho["expected_cloud_epoch"] = int(cloud_epoch_at_start)
+        own["pending_handover_commit"] = pending_ho
+        save_ownership(own)
+
+        commit_code = 0
+        commit_resp: dict[str, Any] = {}
+        commit_exc: Exception | None = None
+        try:
+            commit_code, commit_resp = _signed_post(
+                cfg,
+                endpoint,
+                "/v1/cluster/handover/commit",
+                {
+                    "new_owner_id": my_id,
+                    "new_owner_name": cfg["node_name"],
+                    "transfer_id": transfer_id,
+                    "expected_epoch": p_epoch,
+                    "manifest_sha256": manifest["manifest_sha256"],
+                },
+                timeout=30.0,
+            )
+        except Exception as exc:
+            commit_exc = exc
+
+        if commit_exc is not None or commit_code != 200 or not commit_resp.get("ok"):
+            # Reply may have been lost after peer A already committed to us; verify peer state before failing.
+            ok_chk, _, pdata_chk = query_peer_status(cfg, owner_id, timeout=5.0)
+            if ok_chk:
+                p_own_chk = (pdata_chk or {}).get("ownership") or {}
+                try:
+                    chk_epoch = int(p_own_chk.get("epoch") or 0)
+                except (TypeError, ValueError):
+                    chk_epoch = 0
+                if str(p_own_chk.get("owner_id") or "") == my_id and chk_epoch > p_epoch:
+                    ok_rec, msg_rec, rec_own = _finalize_pending_handover_to_me_unlocked(
+                        cfg,
+                        own,
+                        owner_id,
+                        p_own_chk,
+                        cloud_epoch_at_start=cloud_epoch_at_start,
+                    )
+                    if not ok_rec:
+                        return False, msg_rec, rec_own
+                    progress(100, f"Handover complete: {apply_msg}")
+                    return True, apply_msg, rec_own
+
+            err_detail = str(commit_exc) if commit_exc is not None else str(commit_resp.get("msg") or f"HTTP {commit_code}")
             return (
                 False,
-                f"Ownership commit failed on '{owner_id}' ({commit_resp.get('msg')}). "
-                "Local files are synchronized; retry 'mcserver on' to complete ownership commit.",
+                f"Ownership commit failed on '{owner_id}' ({err_detail}). "
+                "Local files are synchronized; retry 'mcserver on' to verify or complete ownership commit.",
                 own,
             )
 
         new_own = dict(commit_resp["ownership"])
+        new_own.pop("pending_handover_commit", None)
         from utils.cloud_sync import cloud_configured
         if cloud_configured(cfg):
             # Saved together with ownership so a crash or network error can be retried safely.
@@ -838,6 +984,64 @@ def _refuse_if_peer_online_for_recovery(
     )
 
 
+def _sync_newer_cloud_snapshot_before_recover(
+    cfg: dict[str, Any],
+    own: dict[str, Any],
+) -> tuple[bool, str, dict[str, Any], int, str, bool]:
+    """Ensure break-glass recovery pulls any newer Cloud snapshot before updating the lock."""
+    from utils.cloud_sync import fetch_cloud_state, pull_server_from_cloud
+
+    ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+    if not ok_cs:
+        return (
+            False,
+            f"Fail-closed: cannot verify Cloud state during break-glass recovery ({msg_cs}).",
+            own,
+            0,
+            str(own.get("last_manifest_sha256") or "").strip(),
+            False,
+        )
+
+    c_sha = str(cstate.get("manifest_sha256") or "").strip()
+    c_sync_state = str(cstate.get("sync_state") or "").strip().lower()
+    try:
+        c_ep = int(cstate.get("epoch") or 0)
+    except (TypeError, ValueError):
+        c_ep = 0
+
+    local_sha = str(own.get("last_manifest_sha256") or "").strip()
+    pending_ho = own.get("pending_handover_commit")
+    pending_ho_sha = str(pending_ho.get("manifest_sha256") or "").strip() if isinstance(pending_ho, dict) else ""
+    recovery_sha = pending_ho_sha or local_sha
+
+    should_pull = False
+    if c_sha and c_sha != recovery_sha:
+        if pending_ho_sha:
+            should_pull = c_sync_state == "synced" and c_sha != local_sha
+        else:
+            should_pull = c_sync_state == "synced" or c_ep >= int(own.get("epoch") or 0) or not recovery_sha
+
+    pulled = False
+    if should_pull:
+        ok_pull, msg_pull = pull_server_from_cloud(cfg, manifest_sha256=c_sha)
+        if not ok_pull:
+            return (
+                False,
+                f"Cloud holds a newer world snapshot ({c_sha[:12]}), but download failed: {msg_pull}",
+                own,
+                c_ep,
+                recovery_sha,
+                False,
+            )
+        recovery_sha = c_sha
+        own["last_manifest_sha256"] = c_sha
+        own.pop("pending_handover_commit", None)
+        save_ownership(own)
+        pulled = True
+
+    return True, "OK", own, c_ep, recovery_sha, pulled
+
+
 def recover_ownership(
     cfg: dict[str, Any],
     *,
@@ -878,14 +1082,26 @@ def recover_ownership(
                         "only after verifying the previous host is powered OFF.",
                         own,
                     )
-                ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
+                recovery_sha = str(own.get("last_manifest_sha256") or "").strip()
+                if isinstance(pending_commit, dict) and pending_commit.get("manifest_sha256"):
+                    recovery_sha = str(pending_commit["manifest_sha256"]).strip()
+                elif isinstance(pending_recover, dict) and pending_recover.get("manifest_sha256"):
+                    recovery_sha = str(pending_recover["manifest_sha256"]).strip()
+                if not pending_commit:
+                    ok_sync, msg_sync, own, _, recovery_sha, _ = _sync_newer_cloud_snapshot_before_recover(cfg, own)
+                    if not ok_sync:
+                        return False, msg_sync, own
+                ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=recovery_sha)
                 if not ok_rc:
                     return False, f"Cloud lock recovery failed: {msg_rc}", own
                 own.pop("pending_cloud_commit", None)
                 own.pop("pending_cloud_recover", None)
+                own.pop("pending_handover_commit", None)
                 own["transfer_state"] = "idle"
                 own["pending_new_owner"] = ""
                 own["transfer_id"] = ""
+                if recovery_sha:
+                    own["last_manifest_sha256"] = recovery_sha
                 if isinstance(rc_state, dict) and rc_state.get("epoch") is not None:
                     own["epoch"] = int(rc_state["epoch"])
                 append_history(own, "break_glass_cloud_retry", f"finalized Cloud recovery at epoch {own.get('epoch')}")
@@ -895,6 +1111,7 @@ def recover_ownership(
             had_pending = (
                 own.pop("pending_cloud_commit", None) is not None
                 or own.pop("pending_cloud_recover", None) is not None
+                or own.pop("pending_handover_commit", None) is not None
             )
             if own.get("transfer_state") != "idle" or had_pending:
                 own["transfer_state"] = "idle"
@@ -916,7 +1133,22 @@ def recover_ownership(
                 own,
             )
 
-        new_epoch = int(own.get("epoch") or 1) + 1
+        from utils.cloud_sync import cloud_configured, recover_cloud_lock
+        use_cloud = cloud_configured(cfg)
+        c_ep_seen = 0
+        recovery_sha = str(own.get("last_manifest_sha256") or "").strip()
+        pending_ho = own.get("pending_handover_commit")
+        if isinstance(pending_ho, dict) and pending_ho.get("manifest_sha256"):
+            recovery_sha = str(pending_ho["manifest_sha256"]).strip()
+        pulled_from_cloud = False
+        if use_cloud:
+            ok_sync, msg_sync, own, c_ep_seen, recovery_sha, pulled_from_cloud = _sync_newer_cloud_snapshot_before_recover(
+                cfg, own
+            )
+            if not ok_sync:
+                return False, msg_sync, own
+
+        new_epoch = max(int(own.get("epoch") or 1), c_ep_seen) + 1
         own["epoch"] = new_epoch
         own["owner_id"] = my_id
         own["owner_name"] = cfg["node_name"]
@@ -925,14 +1157,15 @@ def recover_ownership(
         own["transfer_state"] = "idle"
         own["transfer_id"] = ""
         own["pending_new_owner"] = ""
-        from utils.cloud_sync import cloud_configured, recover_cloud_lock
-        use_cloud = cloud_configured(cfg)
+        if recovery_sha:
+            own["last_manifest_sha256"] = recovery_sha
+        own.pop("pending_handover_commit", None)
         if use_cloud:
             own["pending_cloud_recover"] = {"from_owner_id": owner_id}
         append_history(own, "break_glass_recovery", f"claimed from unreachable {owner_id} at epoch {new_epoch}")
         save_ownership(own)
         if use_cloud:
-            ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
+            ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=recovery_sha)
             if not ok_rc:
                 return (
                     False,
@@ -947,6 +1180,10 @@ def recover_ownership(
             save_ownership(own)
         return (
             True,
-            f"Recovered ownership to '{my_id}' at epoch {new_epoch}. Note: any unsynced progress on '{owner_id}' since last handover is NOT present locally.",
+            (
+                f"Recovered ownership to '{my_id}' at epoch {new_epoch} and synchronized latest Cloud world ({recovery_sha[:12]})."
+                if pulled_from_cloud
+                else f"Recovered ownership to '{my_id}' at epoch {new_epoch}. Note: any unsynced progress on '{owner_id}' since last handover is NOT present locally."
+            ),
             own,
         )

@@ -129,6 +129,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     label="Live Handover",
                 )
                 if not ok_h:
+                    c.release_cloud_reservation(cfg)
                     print(f"[FAIL] {msg_h}", file=sys.stderr)
                     return 1
                 if new_own.get("last_manifest_sha256"):
@@ -159,6 +160,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                         label="Direct Handover",
                     )
                     if not ok_h:
+                        c.release_cloud_reservation(cfg)
                         print(f"[FAIL] {msg_h}", file=sys.stderr)
                         return 1
                     if new_own.get("last_manifest_sha256"):
@@ -198,6 +200,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                                 label="Direct Handover",
                             )
                             if not ok_h:
+                                c.release_cloud_reservation(cfg)
                                 print(f"[FAIL] {msg_h}", file=sys.stderr)
                                 return 1
                             if new_own.get("last_manifest_sha256"):

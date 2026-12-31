@@ -492,7 +492,7 @@ export class ClusterLockDO extends DurableObject {
       const ttlMs = Math.max(15000, Math.min(1800000, Number(body.ttl_s || 1200) * 1000));
       if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
 
-      if (state.mc_state === "running" && state.owner_id && state.owner_id !== reqId) {
+      if (phase !== "handover" && state.mc_state === "running" && state.owner_id && state.owner_id !== reqId) {
         return jsonResp({ ok: false, msg: `Minecraft is currently running on ${state.owner_name || state.owner_id}`, state }, 409);
       }
       const pending = this._activePendingStart(state);

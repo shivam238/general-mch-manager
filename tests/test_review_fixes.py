@@ -17,7 +17,7 @@ from unittest import mock
 
 import mc_cli
 import setup_wizard
-from utils import backup_manager, cli_lifecycle, cli_pairing, cloud_sync, cluster_api, handover, process_guard, sync_manifest
+from utils import backup_manager, cli_cluster, cli_lifecycle, cli_pairing, cloud_sync, cluster_api, handover, process_guard, sync_manifest
 from utils.cluster_state import (
     cluster_mutex,
     get_or_create_local_token,
@@ -230,6 +230,10 @@ class PendingCloudCommitTests(unittest.TestCase):
                  mock.patch.object(handover, "load_ownership", side_effect=box_load), \
                  mock.patch.object(handover, "save_ownership", side_effect=box_save), \
                  mock.patch.object(handover, "query_peer_status", return_value=(False, "offline", {})), \
+                 mock.patch(
+                     "utils.cloud_sync.fetch_cloud_state",
+                     return_value=(True, "OK", {"owner_id": "old", "epoch": 4, "sync_state": "synced", "manifest_sha256": "m"}),
+                 ), \
                  mock.patch(
                      "utils.cloud_sync.recover_cloud_lock",
                      side_effect=[
@@ -2522,6 +2526,404 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
             )
             self.assertIsNotNone(arc)
             self.assertTrue(arc.is_file())
+
+
+class HandoverAndWorkerRegressionTests(unittest.TestCase):
+    def test_worker_reserve_allows_handover_while_running_but_blocks_normal_start(self):
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required to test cloudflare_worker/worker.js")
+        worker_js = Path(__file__).resolve().parent.parent / "cloudflare_worker" / "worker.js"
+        with tempfile.TemporaryDirectory() as jtmp:
+            raw_worker = worker_js.read_text(encoding="utf-8")
+            mjs_src = raw_worker.replace(
+                'import { DurableObject } from "cloudflare:workers";',
+                'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }',
+            )
+            (Path(jtmp) / "worker_test.mjs").write_text(mjs_src, encoding="utf-8")
+
+            sec = "a" * 64
+
+            def make_headers(method: str, path: str, payload: dict | None = None, sender: str = "host-a") -> tuple[bytes, dict[str, str]]:
+                raw = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                ts = str(int(time.time()))
+                body_hash = hashlib.sha256(raw).hexdigest()
+                nonce = hashlib.sha256(f"{method}:{path}:{ts}:{sender}:{body_hash}".encode()).hexdigest()[:16]
+                canonical = f"{method}\n{path}\n{ts}\n{nonce}\n{body_hash}".encode("utf-8")
+                sig = hmac.new(sec.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+                hdrs = {
+                    "X-MC-Cluster-TS": ts,
+                    "X-MC-Cluster-Nonce": nonce,
+                    "X-MC-Cluster-Sig": sig,
+                }
+                if payload is not None:
+                    hdrs["Content-Type"] = "application/json"
+                return raw, hdrs
+
+            start_body, start_hdrs = make_headers(
+                "POST",
+                "/v1/cluster/test-smp/acquire",
+                {"requester_id": "host-a", "requester_name": "HostA", "expected_epoch": 0},
+                sender="host-a",
+            )
+            norm_body, norm_hdrs = make_headers(
+                "POST",
+                "/v1/cluster/test-smp/reserve",
+                {"requester_id": "host-b", "requester_name": "HostB", "phase": "starting"},
+                sender="host-b",
+            )
+            ho_body, ho_hdrs = make_headers(
+                "POST",
+                "/v1/cluster/test-smp/reserve",
+                {"requester_id": "host-b", "requester_name": "HostB", "phase": "handover"},
+                sender="host-b",
+            )
+
+            driver = Path(jtmp) / "driver.mjs"
+            driver.write_text(
+                f"""
+import assert from 'node:assert/strict';
+import worker, {{ ClusterLockDO }} from './worker_test.mjs';
+
+let savedPayload = null;
+const nonces = new Map();
+const sql = {{
+  exec(query, ...args) {{
+    const q = query.trim();
+    if (q.startsWith('CREATE TABLE')) return {{ toArray: () => [] }};
+    if (q.startsWith('DELETE FROM seen_nonces')) {{
+      const now = Number(args[0] || 0);
+      for (const [k, exp] of nonces.entries()) if (exp < now) nonces.delete(k);
+      return {{ toArray: () => [] }};
+    }}
+    if (q.startsWith('SELECT 1 FROM seen_nonces')) {{
+      return {{ toArray: () => (nonces.has(args[0]) ? [{{ 1: 1 }}] : []) }};
+    }}
+    if (q.startsWith('INSERT INTO seen_nonces')) {{
+      nonces.set(args[0], Number(args[1] || 0));
+      return {{ toArray: () => [] }};
+    }}
+    if (q.startsWith('SELECT payload FROM cluster_state')) {{
+      return {{ toArray: () => (savedPayload === null ? [] : [{{ payload: savedPayload }}]) }};
+    }}
+    if (q.startsWith('INSERT OR REPLACE INTO cluster_state')) {{
+      savedPayload = String(args[0]);
+      return {{ toArray: () => [] }};
+    }}
+    throw new Error('Unexpected SQL: ' + q);
+  }}
+}};
+
+const doObj = new ClusterLockDO(
+  {{
+    storage: {{ sql }},
+    blockConcurrencyWhile: (fn) => fn(),
+  }},
+  {{}}
+);
+
+const env = {{
+  CLUSTER_SECRET: {json.dumps(sec)},
+  CLUSTER_DO: {{
+    getByName() {{
+      return {{
+        fetch(req) {{ return doObj.fetch(req); }}
+      }};
+    }}
+  }}
+}};
+
+async function hitPost(path, headers, bodyStr) {{
+  const req = new Request('https://worker.example' + path, {{ method: 'POST', headers, body: bodyStr }});
+  const resp = await worker.fetch(req, env);
+  return {{ status: resp.status, body: await resp.json() }};
+}}
+
+let r = await hitPost('/v1/cluster/test-smp/acquire', {json.dumps(start_hdrs)}, {json.dumps(start_body.decode('utf-8'))});
+assert.equal(r.status, 200);
+assert.equal(r.body.state.mc_state, 'running');
+assert.equal(r.body.state.owner_id, 'host-a');
+
+r = await hitPost('/v1/cluster/test-smp/reserve', {json.dumps(norm_hdrs)}, {json.dumps(norm_body.decode('utf-8'))});
+assert.equal(r.status, 409);
+
+r = await hitPost('/v1/cluster/test-smp/reserve', {json.dumps(ho_hdrs)}, {json.dumps(ho_body.decode('utf-8'))});
+assert.equal(r.status, 200);
+assert.equal(r.body.state.pending_start.phase, 'handover');
+assert.equal(r.body.state.pending_start.node_id, 'host-b');
+console.log('WORKER_LIVE_HANDOVER_RESERVE_OK');
+""",
+                encoding="utf-8",
+            )
+            res = subprocess.run([node_bin, str(driver)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+            self.assertIn("WORKER_LIVE_HANDOVER_RESERVE_OK", res.stdout)
+
+    def test_recover_pulls_newer_cloud_snapshot_instead_of_rewinding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                srv = Path(tmp) / "srv"
+                srv.mkdir()
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": "s" * 64,
+                    "node_id": "host-b",
+                    "node_name": "HostB",
+                    "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "backups"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=2023&sig=abc",
+                    "peers": {"host-a": {"name": "HostA", "endpoints": ["127.0.0.1:7842"]}},
+                }
+                save_ownership(
+                    {
+                        "cluster_id": "test-smp",
+                        "epoch": 1,
+                        "owner_id": "host-a",
+                        "owner_name": "HostA",
+                        "last_manifest_sha256": "old_sha_111",
+                        "transfer_state": "idle",
+                    }
+                )
+
+                pull_calls = []
+                recover_calls = []
+
+                def fake_pull(c, *, manifest_sha256, **_kw):
+                    pull_calls.append(manifest_sha256)
+                    return True, "pulled newer cloud snapshot"
+
+                def fake_recover(c, *, manifest_sha256=""):
+                    recover_calls.append(manifest_sha256)
+                    return True, "OK", {"epoch": 3, "manifest_sha256": manifest_sha256}
+
+                with (
+                    mock.patch("utils.handover.query_peer_status", return_value=(False, "offline", {})),
+                    mock.patch(
+                        "utils.cloud_sync.fetch_cloud_state",
+                        return_value=(
+                            True,
+                            "OK",
+                            {
+                                "owner_id": "host-a",
+                                "epoch": 2,
+                                "sync_state": "synced",
+                                "manifest_sha256": "new_sha_999",
+                            },
+                        ),
+                    ),
+                    mock.patch("utils.cloud_sync.pull_server_from_cloud", side_effect=fake_pull),
+                    mock.patch("utils.cloud_sync.recover_cloud_lock", side_effect=fake_recover),
+                ):
+                    ok, msg, out_own = handover.recover_ownership(cfg, confirm_peer_offline=True)
+
+                self.assertTrue(ok, msg)
+                self.assertEqual(pull_calls, ["new_sha_999"])
+                self.assertEqual(recover_calls, ["new_sha_999"])
+                self.assertEqual(out_own["last_manifest_sha256"], "new_sha_999")
+                self.assertEqual(out_own["owner_id"], "host-b")
+
+    def test_handover_commit_dropped_reply_saves_pending_and_reconciles_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                srv = Path(tmp) / "srv"
+                (srv / "world").mkdir(parents=True)
+                data = b"updated world data"
+                sha = hashlib.sha256(data).hexdigest()
+                files_map = {"world/level.dat": {"size": len(data), "sha256": sha}}
+                manifest = {
+                    "version": 1,
+                    "generated_at_utc": "2026-01-01T00:00:00Z",
+                    "total_files": 1,
+                    "total_bytes": len(data),
+                    "files": files_map,
+                    "empty_dirs": [],
+                    "manifest_sha256": hashlib.sha256(
+                        json.dumps({"files": files_map, "empty_dirs": []}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    ).hexdigest(),
+                }
+
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": "s" * 64,
+                    "node_id": "host-b",
+                    "node_name": "HostB",
+                    "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "backups"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=2023&sig=abc",
+                    "peers": {"host-a": {"name": "HostA", "endpoints": ["127.0.0.1:7842"]}},
+                }
+                save_ownership(
+                    {
+                        "cluster_id": "test-smp",
+                        "epoch": 1,
+                        "owner_id": "host-a",
+                        "owner_name": "HostA",
+                        "last_manifest_sha256": "old_sha",
+                        "transfer_state": "idle",
+                    }
+                )
+
+                def fake_download(_cfg, _ep, stage_root, rel_path, sz, expected_sha):
+                    sync_manifest.write_staged_file_from_stream(stage_root, rel_path, sz, expected_sha, [data])
+
+                def fake_post(_cfg, _ep, path, _payload, timeout=30.0):
+                    if path == "/v1/cluster/handover/prepare":
+                        return 200, {"ok": True, "transfer_id": "tid-1", "manifest": manifest}
+                    if path == "/v1/cluster/handover/commit":
+                        raise ConnectionError("reply packet dropped")
+                    return 200, {"ok": True}
+
+                peer_calls = {"n": 0}
+
+                def fake_peer_status(_cfg, _pid, timeout=8.0):
+                    peer_calls["n"] += 1
+                    if peer_calls["n"] == 1:
+                        return True, "OK", {
+                            "_endpoint": "127.0.0.1:7842",
+                            "ownership": {"owner_id": "host-a", "owner_name": "HostA", "epoch": 1, "transfer_state": "idle"},
+                        }
+                    if peer_calls["n"] == 2:
+                        # Immediately after dropped commit reply, simulate peer also temporarily unreachable
+                        return False, "timeout", {}
+                    # On user retry, peer reports host-b is already the epoch 2 owner!
+                    return True, "OK", {
+                        "_endpoint": "127.0.0.1:7842",
+                        "ownership": {
+                            "owner_id": "host-b",
+                            "owner_name": "HostB",
+                            "epoch": 2,
+                            "mc_state": "stopped",
+                            "transfer_state": "idle",
+                            "last_manifest_sha256": manifest["manifest_sha256"],
+                        },
+                    }
+
+                cloud_commits = []
+
+                def fake_cloud_commit(_cfg, **kwargs):
+                    cloud_commits.append(kwargs)
+                    return True, "OK", {"epoch": 2, "owner_id": "host-b"}
+
+                with (
+                    mock.patch("utils.handover.inspect_minecraft_runtime", return_value={"running": False}),
+                    mock.patch("utils.handover.query_peer_status", side_effect=fake_peer_status),
+                    mock.patch("utils.handover._signed_post", side_effect=fake_post),
+                    mock.patch("utils.handover._download_file_verified", side_effect=fake_download),
+                    mock.patch("utils.backup_manager.run_pre_sync_backup", return_value=None),
+                    mock.patch("utils.cloud_sync.fetch_cloud_state", return_value=(True, "OK", {"owner_id": "host-a", "epoch": 1, "mc_state": "stopped"})),
+                    mock.patch("utils.cloud_sync.commit_cloud_p2p_transfer", side_effect=fake_cloud_commit),
+                ):
+                    ok1, msg1, own1 = handover.perform_handover_to_me(
+                        cfg, expected_owner_id="host-a", expected_cloud_epoch=1
+                    )
+                    self.assertFalse(ok1)
+                    self.assertIn("retry 'mcserver on'", msg1.lower())
+                    self.assertIn("pending_handover_commit", own1)
+                    self.assertEqual((srv / "world" / "level.dat").read_bytes(), data)
+
+                    ok2, msg2, own2 = handover.perform_handover_to_me(
+                        cfg, expected_owner_id="host-a", expected_cloud_epoch=1
+                    )
+                    self.assertTrue(ok2, msg2)
+                    self.assertEqual(own2["owner_id"], "host-b")
+                    self.assertEqual(own2["epoch"], 2)
+                    self.assertNotIn("pending_handover_commit", own2)
+                    self.assertNotIn("pending_cloud_commit", own2)
+                    self.assertEqual(len(cloud_commits), 1)
+                    self.assertEqual(cloud_commits[0]["manifest_sha256"], manifest["manifest_sha256"])
+
+    def test_handover_aborts_peer_transfer_and_releases_cloud_reservation_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                srv = Path(tmp) / "srv"
+                srv.mkdir()
+                data = b"world file bytes"
+                sha = hashlib.sha256(data).hexdigest()
+                files_map = {"world/level.dat": {"size": len(data), "sha256": sha}}
+                manifest = {
+                    "version": 1,
+                    "generated_at_utc": "2026-01-01T00:00:00Z",
+                    "total_files": 1,
+                    "total_bytes": len(data),
+                    "files": files_map,
+                    "empty_dirs": [],
+                    "manifest_sha256": hashlib.sha256(
+                        json.dumps({"files": files_map, "empty_dirs": []}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    ).hexdigest(),
+                }
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": "s" * 64,
+                    "node_id": "host-b",
+                    "node_name": "HostB",
+                    "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "backups"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "peers": {"host-a": {"name": "HostA", "endpoints": ["127.0.0.1:7842"]}},
+                }
+                save_ownership({"cluster_id": "test-smp", "epoch": 1, "owner_id": "host-a", "owner_name": "HostA", "transfer_state": "idle"})
+
+                posted_paths = []
+
+                def fake_download(_cfg, _ep, stage_root, rel_path, sz, expected_sha):
+                    sync_manifest.write_staged_file_from_stream(stage_root, rel_path, sz, expected_sha, [data])
+
+                def fake_post(_cfg, _ep, path, payload, timeout=30.0):
+                    posted_paths.append((path, payload))
+                    if path == "/v1/cluster/handover/prepare":
+                        return 200, {"ok": True, "transfer_id": "tid-abort-1", "manifest": manifest}
+                    return 200, {"ok": True}
+
+                with (
+                    mock.patch("utils.handover.inspect_minecraft_runtime", return_value={"running": False}),
+                    mock.patch(
+                        "utils.handover.query_peer_status",
+                        return_value=(
+                            True,
+                            "OK",
+                            {"_endpoint": "127.0.0.1:7842", "ownership": {"owner_id": "host-a", "epoch": 1, "transfer_state": "idle"}},
+                        ),
+                    ),
+                    mock.patch("utils.handover._signed_post", side_effect=fake_post),
+                    mock.patch("utils.handover._download_file_verified", side_effect=fake_download),
+                    mock.patch("utils.backup_manager.run_pre_sync_backup", side_effect=RuntimeError("disk full")),
+                ):
+                    ok_h, msg_h, _ = handover.perform_handover_to_me(cfg, expected_owner_id="host-a")
+
+                self.assertFalse(ok_h)
+                self.assertIn("disk full", msg_h)
+                self.assertIn(("/v1/cluster/handover/abort", {"transfer_id": "tid-abort-1"}), posted_paths)
+
+                # Verify cmd_pre_start releases Cloud reservation when live handover fails
+                save_cluster_config(cfg)
+                released = []
+                with (
+                    mock.patch("mc_cli.ensure_local_agent", return_value=None),
+                    mock.patch("utils.cli_cluster._check_peer_active_operations", return_value=(True, "")),
+                    mock.patch("utils.cli_cluster._set_local_operation", return_value=None),
+                    mock.patch("utils.handover.finalize_pending_cloud_commit", return_value=(True, "OK", {})),
+                    mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}),
+                    mock.patch("mc_cli.cloud_configured", return_value=True),
+                    mock.patch(
+                        "mc_cli.fetch_cloud_state",
+                        return_value=(
+                            True,
+                            "OK",
+                            {"owner_id": "host-a", "owner_name": "HostA", "mc_state": "running", "epoch": 1, "sync_state": "unsynced", "manifest_sha256": ""},
+                        ),
+                    ),
+                    mock.patch("mc_cli.reserve_cloud_start", return_value=(True, "OK", {})),
+                    mock.patch("mc_cli.release_cloud_reservation", side_effect=lambda c: released.append(True)),
+                    mock.patch("mc_cli.run_with_progress_box", side_effect=lambda _t, fn, **_kw: (fn(lambda _p, _m: None), None)),
+                    mock.patch("mc_cli.perform_handover_to_me", return_value=(False, "handover failed", {})),
+                ):
+                    rc = cli_cluster.cmd_pre_start(cfg)
+                self.assertEqual(rc, 1)
+                self.assertEqual(released, [True])
 
 
 if __name__ == "__main__":
