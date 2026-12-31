@@ -13,45 +13,145 @@ $installBase = Join-Path $env:LOCALAPPDATA 'mc-host-manager'
 $binDir = Join-Path $installBase 'bin'
 $cfgPath = Join-Path $installBase 'cluster_config.json'
 $ownPath = Join-Path $installBase 'cluster_ownership.json'
-$smpRoot = Join-Path $env:USERPROFILE 'Games\minecraft\my_mc_server'
-$cfgJson = $null
 
-if (Test-Path -LiteralPath $cfgPath) {
+function Test-SafeDeleteDir {
+    param([string]$CandidatePath)
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $null }
     try {
-        $cfgJson = Get-Content -Raw -LiteralPath $cfgPath | ConvertFrom-Json
-        if ($cfgJson.smp_root) { $smpRoot = [string]$cfgJson.smp_root }
+        $expanded = [Environment]::ExpandEnvironmentVariables($CandidatePath.Trim())
+        $full = [System.IO.Path]::GetFullPath($expanded).TrimEnd('\', '/')
+    } catch {
+        return $null
+    }
+    if ([string]::IsNullOrWhiteSpace($full)) { return $null }
+    $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+    if ($full -ieq $root) { return $null }
+    $relParts = ($full.Substring($root.Length).TrimStart('\', '/')) -split '[\\/]' | Where-Object { $_ }
+    if ($relParts.Count -lt 2) { return $null }
+
+    $userHome = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/')
+    $localApp = [System.IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\', '/')
+    $roamApp = [System.IO.Path]::GetFullPath($env:APPDATA).TrimEnd('\', '/')
+    $baseFull = [System.IO.Path]::GetFullPath($installBase).TrimEnd('\', '/')
+    $protected = @(
+        $userHome,
+        (Split-Path -Parent $userHome),
+        $localApp,
+        $roamApp,
+        $baseFull,
+        (Join-Path $userHome 'Desktop'),
+        (Join-Path $userHome 'Documents'),
+        (Join-Path $userHome 'Downloads'),
+        (Join-Path $userHome 'Pictures'),
+        (Join-Path $userHome 'Videos'),
+        (Join-Path $userHome 'Music'),
+        (Join-Path $userHome 'Games')
+    )
+    if ($env:SystemRoot) { $protected += [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\', '/') }
+    if ($env:ProgramFiles) { $protected += [System.IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\', '/') }
+    if (${env:ProgramFiles(x86)}) { $protected += [System.IO.Path]::GetFullPath(${env:ProgramFiles(x86)}).TrimEnd('\', '/') }
+    foreach ($prot in $protected) {
+        if (-not [string]::IsNullOrWhiteSpace($prot) -and $full -ieq $prot.TrimEnd('\', '/')) {
+            return $null
+        }
+    }
+    return $full
+}
+
+$cfgFiles = @()
+if (Test-Path -LiteralPath $cfgPath) { $cfgFiles += $cfgPath }
+$profilesDir = Join-Path $installBase 'profiles'
+if (Test-Path -LiteralPath $profilesDir) {
+    Get-ChildItem -LiteralPath $profilesDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $pcf = Join-Path $_.FullName 'cluster_config.json'
+        if (Test-Path -LiteralPath $pcf) { $cfgFiles += $pcf }
+    }
+}
+
+$cfgJson = $null
+$mcPorts = New-Object System.Collections.Generic.HashSet[int]
+[void]$mcPorts.Add(25565)
+$extraJarPatterns = New-Object System.Collections.Generic.List[string]
+$rawDeleteCandidates = New-Object System.Collections.Generic.List[string]
+
+foreach ($cf in $cfgFiles) {
+    try {
+        $obj = Get-Content -Raw -LiteralPath $cf | ConvertFrom-Json
+        if ($cf -ieq $cfgPath -or $null -eq $cfgJson) { $cfgJson = $obj }
+        if ($obj.mc_port) {
+            try { [void]$mcPorts.Add([int]$obj.mc_port) } catch {}
+        }
+        if ($obj.server_jar) {
+            $ej = [string]$obj.server_jar
+            if (-not [string]::IsNullOrWhiteSpace($ej)) {
+                $esc = [regex]::Escape($ej.Trim())
+                if (-not $extraJarPatterns.Contains($esc)) { $extraJarPatterns.Add($esc) }
+            }
+        }
+        foreach ($prop in @('server_dir', 'backups_dir')) {
+            if ($obj.$prop) {
+                $rawDeleteCandidates.Add([string]$obj.$prop)
+            }
+        }
     } catch {}
+}
+
+if ($rawDeleteCandidates.Count -eq 0) {
+    $defaultSmpRoot = Join-Path $env:USERPROFILE 'Games\minecraft\my_mc_server'
+    $rawDeleteCandidates.Add((Join-Path $defaultSmpRoot 'server'))
+    $rawDeleteCandidates.Add((Join-Path $defaultSmpRoot 'backups'))
+}
+
+$safeDeleteDirs = New-Object System.Collections.Generic.List[string]
+$unsafeSkipped = New-Object System.Collections.Generic.List[string]
+$seenDelete = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($cand in $rawDeleteCandidates) {
+    $safe = Test-SafeDeleteDir -CandidatePath $cand
+    if ($null -eq $safe) {
+        if (-not [string]::IsNullOrWhiteSpace($cand)) { $unsafeSkipped.Add($cand) }
+        continue
+    }
+    if ((Test-Path -LiteralPath $safe) -and $seenDelete.Add($safe)) {
+        $safeDeleteDirs.Add($safe)
+    }
 }
 
 Write-Host ''
 Write-Host '================================================================' -ForegroundColor Yellow
 Write-Host '  passmyworld-cli - Complete Windows Uninstall & Cleanup         ' -ForegroundColor Yellow
 Write-Host '================================================================' -ForegroundColor Yellow
-Write-Host "Yeh remove karega:" -ForegroundColor White
-Write-Host "  - MC-Host-Agent background task & running agent process"
+Write-Host 'This will remove:' -ForegroundColor White
+Write-Host '  - MC-Host-Agent background task(s) & running agent process'
 Write-Host "  - $installBase (mcserver CLI, config, secret tokens, portable Python)"
-Write-Host "  - User PATH entry + Windows Firewall rules (if Admin)"
-Write-Host "  - Temp setup/sync leftover files"
+Write-Host '  - User PATH entry + Windows Firewall rules (if Admin)'
+Write-Host '  - Temp setup/sync leftover files'
 Write-Host ''
 if ((Read-Host 'Type YES to uninstall passmyworld-cli') -ne 'YES') {
     Write-Host 'Cancelled.'
     return
 }
 
-# 1. Safety guard: block if Minecraft is still running locally
-$mcPort = 25565
-if ($cfgJson -and $cfgJson.mc_port) {
-    try { $mcPort = [int]$cfgJson.mc_port } catch {}
-}
+# 1. Safety guard: block if ANY configured Minecraft port or server process is still running locally
 $mcPortOpen = $false
 try {
-    $mcPortOpen = [bool](Get-NetTCPConnection -LocalPort $mcPort -State Listen -ErrorAction SilentlyContinue)
+    foreach ($pt in $mcPorts) {
+        if (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue) {
+            $mcPortOpen = $true
+            break
+        }
+    }
 } catch {}
+
+$jarPat = 'fabric-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|forge.*\.jar|neoforge.*\.jar|minecraft_server.*\.jar|server\.jar'
+if ($extraJarPatterns.Count -gt 0) {
+    $jarPat = "$jarPat|$($extraJarPatterns -join '|')"
+}
+$jarRegex = "-jar\s+.*($jarPat)|win_args\.txt"
 
 $javaRunning = $false
 try {
     $javaRunning = [bool](Get-CimInstance Win32_Process -Filter "Name LIKE 'java%'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and ($_.CommandLine -match 'fabric-server-launch|cardboard-server|server\.jar') })
+        Where-Object { $_.CommandLine -and ($_.CommandLine -match $jarRegex) })
 } catch {}
 
 if ($mcPortOpen -or $javaRunning) {
@@ -76,13 +176,14 @@ if (Test-Path -LiteralPath $ownPath) {
     } catch {}
 }
 
-# 2. Stop & unregister Scheduled Task + kill mc_agent.py process
-Write-Host '[1/5] Stopping & removing MC-Host-Agent scheduled task...' -ForegroundColor Cyan
+# 2. Stop & unregister Scheduled Tasks + kill mc_agent.py process
+Write-Host '[1/5] Stopping & removing MC-Host-Agent scheduled task(s)...' -ForegroundColor Cyan
 try {
-    if (Get-ScheduledTask -TaskName 'MC-Host-Agent' -ErrorAction SilentlyContinue) {
-        Stop-ScheduledTask -TaskName 'MC-Host-Agent' -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName 'MC-Host-Agent' -Confirm:$false -ErrorAction SilentlyContinue
-        Write-Host '[ OK  ] Removed Scheduled Task MC-Host-Agent.' -ForegroundColor Green
+    $agentTasks = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq 'MC-Host-Agent' -or $_.TaskName -like 'MC-Host-Agent-*' }
+    foreach ($tk in $agentTasks) {
+        Stop-ScheduledTask -TaskName $tk.TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $tk.TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Host "[ OK  ] Removed Scheduled Task $($tk.TaskName)." -ForegroundColor Green
     }
 } catch {
     Write-Host "[WARN ] Could not remove Scheduled Task: $($_.Exception.Message)" -ForegroundColor Yellow
@@ -99,9 +200,9 @@ try {
 Write-Host '[2/5] Removing passmyworld-cli Windows Firewall rules...' -ForegroundColor Cyan
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin) {
-    foreach ($ruleName in @('MC-Host-Manager-Java-TCP', 'MC-Host-Manager-VoiceChat-UDP', 'MC-Host-Manager-Agent-TCP')) {
-        Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-    }
+    Get-NetFirewallRule -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like 'MC-Host-Manager-*' } |
+        Remove-NetFirewallRule -ErrorAction SilentlyContinue
     Write-Host '[ OK  ] Firewall rules removed.' -ForegroundColor Green
 } else {
     Write-Host '[WARN ] Not running as Administrator; skipped removing Windows Firewall rules (safe to ignore or re-run as Admin).' -ForegroundColor Yellow
@@ -141,30 +242,38 @@ foreach ($glob in @('mc-host-manager*', 'mch-*')) {
     }
 }
 
-# 6. Optional: delete SMP world & backups folder (~4+ GB)
+# 6. Optional: delete ONLY explicit server_dir & backups_dir paths (never parent smp_root)
 Write-Host ''
-Write-Host "[5/5] Local SMP world/backups folder check: $smpRoot" -ForegroundColor Cyan
-if (Test-Path -LiteralPath $smpRoot) {
-    Write-Host 'Agar sirf app hatani hai par world/backups rakhne hain toh sirf Enter dabao.' -ForegroundColor Gray
-    $delWorld = Read-Host 'Delete local Minecraft server & backups folder too? Type DELETE-WORLD (or Enter to keep)'
+foreach ($u in $unsafeSkipped) {
+    Write-Host "[WARN ] Refusing unsafe DELETE-WORLD target (parent/system dir protected): $u" -ForegroundColor Yellow
+}
+Write-Host '[5/5] Local Minecraft server & backup directories check:' -ForegroundColor Cyan
+if ($safeDeleteDirs.Count -gt 0) {
+    foreach ($d in $safeDeleteDirs) {
+        Write-Host "  - $d"
+    }
+    Write-Host 'Press Enter to keep your world/backups, or type DELETE-WORLD to permanently delete ONLY the listed folder(s).' -ForegroundColor Gray
+    $delWorld = Read-Host 'Delete ONLY the listed Minecraft server & backups folder(s)? Type DELETE-WORLD (or Enter to keep)'
     if ($delWorld -eq 'DELETE-WORLD') {
-        Remove-Item -LiteralPath $smpRoot -Recurse -Force -ErrorAction SilentlyContinue
-        if (-not (Test-Path -LiteralPath $smpRoot)) {
-            Write-Host "[ OK  ] Deleted local SMP folder: $smpRoot" -ForegroundColor Green
-        } else {
-            Write-Host "[WARN ] Could not delete all files in $smpRoot." -ForegroundColor Yellow
+        foreach ($d in $safeDeleteDirs) {
+            Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $d)) {
+                Write-Host "[ OK  ] Deleted folder: $d" -ForegroundColor Green
+            } else {
+                Write-Host "[WARN ] Could not delete all files in $d." -ForegroundColor Yellow
+            }
         }
     } else {
-        Write-Host "[ OK  ] Kept local SMP folder: $smpRoot" -ForegroundColor Green
+        Write-Host '[ OK  ] Kept all local Minecraft server & backups folders.' -ForegroundColor Green
     }
 } else {
-    Write-Host '[ OK  ] Local SMP folder already absent.' -ForegroundColor Green
+    Write-Host '[ OK  ] No removable local Minecraft server/backups folders found.' -ForegroundColor Green
 }
 
 Write-Host ''
 Write-Host '================================================================' -ForegroundColor Green
 Write-Host '  passmyworld-cli Uninstall Complete!                          ' -ForegroundColor Green
 Write-Host '================================================================' -ForegroundColor Green
-Write-Host '  Note: Shared tools (Java, Python, Tailscale, Playit.gg) ko touch'
-Write-Host '  nahi kiya gaya hai - unhe Settings -> Apps se hata sakte ho.'
-Write-Host '  Ab naya terminal kholne par `mcserver` band milega.'
+Write-Host '  Note: Shared tools (Java, Python, Tailscale, Playit.gg) were not modified'
+Write-Host '  - you can remove them anytime from Settings -> Apps.'
+Write-Host '  Open a new terminal to verify `mcserver` has been removed.'

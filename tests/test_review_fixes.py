@@ -1,7 +1,10 @@
 import hashlib
 import io
+import json
 import os
 import shutil
+import socket
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -535,6 +538,167 @@ class SyncRollbackAndPeerMergeTests(unittest.TestCase):
                 self.assertIn("good-peer", disk["peers"])
                 self.assertNotIn("kicked-peer", stale_cfg["peers"])
                 self.assertIn("good-peer", stale_cfg["peers"])
+
+
+class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
+    def test_linux_uninstaller_never_deletes_smp_root_or_unsafe_dir_and_blocks_running_port(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        un_sh = repo_root / "linux" / "uninstall-mch-manager.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home_user"
+            docs = fake_home / "Documents"
+            docs.mkdir(parents=True)
+            keep_note = docs / "important_notes.txt"
+            keep_note.write_text("DO NOT DELETE ME\n", encoding="utf-8")
+
+            # User picked an existing server at ~/Documents/myserver -> smp_root is ~/Documents!
+            srv_dir = docs / "myserver"
+            bkp_dir = docs / "backups"
+            srv_dir.mkdir()
+            bkp_dir.mkdir()
+            (srv_dir / "server.jar").write_bytes(b"jar")
+            (bkp_dir / "b1.tar.gz").write_bytes(b"bkp")
+
+            share = root / "share" / "mc-host-manager"
+            state = root / "state" / "mc-host-manager"
+            lbin = root / "bin"
+            (share / "repo").mkdir(parents=True)
+            state.mkdir(parents=True)
+            lbin.mkdir(parents=True)
+            (lbin / "mcserver").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_free:
+                s_free.bind(("127.0.0.1", 0))
+                custom_mc_port = s_free.getsockname()[1]
+
+            (state / "cluster_config.json").write_text(
+                json.dumps({
+                    "smp_root": str(docs),
+                    "server_dir": str(srv_dir),
+                    "backups_dir": str(bkp_dir),
+                    "mc_port": custom_mc_port,
+                    "server_jar": "paper-1.21.jar",
+                }),
+                encoding="utf-8",
+            )
+            # Also add an unsafe profile entry pointing directly at Documents (protected!)
+            prof_dir = state / "profiles" / "unsafe-test"
+            prof_dir.mkdir(parents=True)
+            (prof_dir / "cluster_config.json").write_text(
+                json.dumps({
+                    "server_dir": str(docs),
+                    "backups_dir": str(fake_home),
+                    "mc_port": custom_mc_port,
+                }),
+                encoding="utf-8",
+            )
+
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(fake_home),
+                "XDG_DATA_HOME": str(root / "share"),
+                "XDG_STATE_HOME": str(root / "state"),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "MCH_LOCAL_BIN": str(lbin),
+            }
+
+            # 1. While custom_mc_port is open, uninstaller MUST refuse BEFORE deleting anything
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_busy:
+                s_busy.bind(("127.0.0.1", custom_mc_port))
+                s_busy.listen(1)
+                r_busy = subprocess.run(
+                    ["bash", str(un_sh)],
+                    input="YES\n",
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            self.assertNotEqual(r_busy.returncode, 0)
+            self.assertIn("currently RUNNING", r_busy.stdout + r_busy.stderr)
+            self.assertTrue(srv_dir.exists())
+            self.assertTrue(keep_note.exists())
+
+            # 2. Once stopped, YES + DELETE-WORLD deletes ONLY server_dir & backups_dir, NEVER ~/Documents!
+            r_ok = subprocess.run(
+                ["bash", str(un_sh)],
+                input="YES\nDELETE-WORLD\n",
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + "\n" + r_ok.stderr)
+            self.assertIn("Refusing unsafe DELETE-WORLD target", r_ok.stdout + r_ok.stderr)
+            self.assertFalse(srv_dir.exists())
+            self.assertFalse(bkp_dir.exists())
+            self.assertTrue(docs.is_dir(), "Parent smp_root (Documents) MUST NOT be deleted!")
+            self.assertTrue(keep_note.is_file(), "Unrelated user file in Documents MUST be preserved!")
+
+    def test_update_sh_git_pull_rolls_back_broken_commit(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        up_sh = repo_root / "update.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_bare = root / "remote.git"
+            work_src = root / "work_src"
+            share = root / "share"
+            state = root / "state"
+            lbin = root / "bin"
+            lbin.mkdir(parents=True)
+            state_dir = state / "mc-host-manager"
+            state_dir.mkdir(parents=True)
+            (state_dir / "cluster_config.json").write_text(json.dumps({"node_id": "g1"}), encoding="utf-8")
+
+            # Prepare initial valid repo and bare origin
+            work_src.mkdir()
+            (work_src / "utils").mkdir()
+            (work_src / "linux").mkdir()
+            (work_src / "utils" / "cluster_state.py").write_text("OK = True\n", encoding="utf-8")
+            (work_src / "mc_cli.py").write_text("print('good-cli')\n", encoding="utf-8")
+            (work_src / "mc_agent.py").write_text("GOOD_MARKER = 'v1'\n", encoding="utf-8")
+            (work_src / "linux" / "mcserver").write_text("#!/bin/sh\necho good\n", encoding="utf-8")
+
+            subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "config", "user.name", "Tester"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "commit", "-m", "v1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "remote", "add", "origin", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            # Clone into installed REPO_INSTALL path so update.sh hits the git-pull fast-forward branch
+            installed_repo = share / "mc-host-manager" / "repo"
+            installed_repo.parent.mkdir(parents=True)
+            subprocess.run(["git", "clone", "-b", "main", str(remote_bare), str(installed_repo)], check=True, capture_output=True)
+
+            # Push a broken Python syntax commit to origin
+            (work_src / "mc_agent.py").write_text("def broken(:\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_src), "commit", "-am", "broken"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_src), "push", "origin", "main"], check=True, capture_output=True)
+
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "XDG_DATA_HOME": str(share),
+                "XDG_STATE_HOME": str(state),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "MCH_LOCAL_BIN": str(lbin),
+            }
+            (root / "home").mkdir()
+            r_fail = subprocess.run(
+                ["bash", str(up_sh), "--no-restart"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertIn("rolling back", (r_fail.stdout + r_fail.stderr).lower())
+            self.assertEqual((installed_repo / "mc_agent.py").read_text(encoding="utf-8"), "GOOD_MARKER = 'v1'\n")
+            self.assertFalse(Path(str(installed_repo) + ".bak").exists())
 
 
 if __name__ == "__main__":

@@ -407,10 +407,19 @@ atomic_swap_repo() {
 if (( SAME_DIR == 0 )); then
     if [[ -d "$REPO_INSTALL/.git" ]] && command -v git >/dev/null 2>&1 && [[ -z "$SOURCE_OVERRIDE" ]]; then
         echo "[UPDATE] Fast-forwarding installed repo: $REPO_INSTALL"
+        rm -rf "${REPO_INSTALL}.bak" 2>/dev/null || true
+        cp -a "$REPO_INSTALL" "${REPO_INSTALL}.bak"
+        SWAP_PENDING_BACKUP=1
         if git -C "$REPO_INSTALL" pull --ff-only origin "$BRANCH" 2>/dev/null; then
+            if [[ ! -f "$REPO_INSTALL/mc_cli.py" || ! -f "$REPO_INSTALL/mc_agent.py" || ! -f "$REPO_INSTALL/utils/cluster_state.py" ]] || ! verify_staged_python "$REPO_INSTALL"; then
+                echo "[FAIL] Updated files failed Python verification after git pull; rolling back..." >&2
+                exit 1
+            fi
             [[ -z "$COMMIT_LABEL" ]] && COMMIT_LABEL="$(git -C "$REPO_INSTALL" rev-parse --short HEAD 2>/dev/null || true)"
         else
             echo "[WARN ] Installed repo git pull skipped; replacing with clean staged snapshot..."
+            SWAP_PENDING_BACKUP=0
+            rm -rf "${REPO_INSTALL}.bak" 2>/dev/null || true
             atomic_swap_repo "$STAGED_SRC"
         fi
     else
