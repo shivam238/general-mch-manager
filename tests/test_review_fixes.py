@@ -15,7 +15,7 @@ from unittest import mock
 
 import mc_cli
 import setup_wizard
-from utils import backup_manager, cli_pairing, cloud_sync, cluster_api, handover, process_guard, sync_manifest
+from utils import backup_manager, cli_lifecycle, cli_pairing, cloud_sync, cluster_api, handover, process_guard, sync_manifest
 from utils.cluster_state import (
     cluster_mutex,
     get_or_create_local_token,
@@ -791,6 +791,96 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
         self.assertTrue(process_guard._cmdline_matches_server_dir('java -Ddir="/srv/smp" -jar server.jar', "/srv/smp"))
         self.assertFalse(process_guard._cmdline_matches_server_dir("java -jar /srv/smp2/server.jar nogui", "/srv/smp"))
         self.assertFalse(process_guard._cmdline_matches_server_dir(r"C:\mc\smp2\server.jar", r"C:\mc\smp"))
+
+    def test_shared_backup_folder_prune_ignores_other_server_and_legacy_archives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_a = root / "a"
+            srv_b = root / "b"
+            shared_bkp = root / "backups"
+            srv_a.mkdir()
+            srv_b.mkdir()
+            shared_bkp.mkdir()
+            (srv_a / "level.txt").write_text("WORLD_A", encoding="utf-8")
+            (srv_b / "level.txt").write_text("WORLD_B", encoding="utf-8")
+
+            # Legacy untagged verified archive in shared folder.
+            legacy_arc = shared_bkp / "minecraft-server-2020-01-01_00-00-00.tar.gz"
+            with tarfile.open(legacy_arc, "w:gz") as tf:
+                info = tarfile.TarInfo("./level.txt")
+                data = b"LEGACY"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            Path(f"{legacy_arc}.sha256").write_text(
+                f"{backup_manager.sha256_file(legacy_arc)}  {legacy_arc.name}\n",
+                encoding="utf-8",
+            )
+
+            arc_a = backup_manager.create_verified_tar_backup(srv_a, shared_bkp, keep=2, cluster_id="cluster-a")
+            b_arcs = [
+                backup_manager.create_verified_tar_backup(srv_b, shared_bkp, keep=2, cluster_id="cluster-b")
+                for _ in range(3)
+            ]
+
+            self.assertTrue(legacy_arc.exists(), "Legacy untagged archive must not be auto-pruned")
+            self.assertTrue(arc_a.exists(), "Server A backup must not be pruned by Server B")
+            self.assertFalse(b_arcs[0].exists(), "Server B's oldest archive should be pruned")
+            self.assertTrue(b_arcs[1].exists() and b_arcs[2].exists())
+
+    def test_restore_command_confirms_legacy_untagged_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv = root / "srv"
+            bkp = root / "backups"
+            srv.mkdir()
+            bkp.mkdir()
+            (srv / "level.txt").write_text("CURRENT", encoding="utf-8")
+
+            legacy_arc = bkp / "minecraft-server-2020-01-01_00-00-00.tar.gz"
+            with tarfile.open(legacy_arc, "w:gz") as tf:
+                info = tarfile.TarInfo("./level.txt")
+                data = b"LEGACY_RESTORE"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            Path(f"{legacy_arc}.sha256").write_text(
+                f"{backup_manager.sha256_file(legacy_arc)}  {legacy_arc.name}\n",
+                encoding="utf-8",
+            )
+
+            cfg = {
+                "server_dir": str(srv),
+                "backups_dir": str(bkp),
+                "cluster_id": "cluster-x",
+                "mc_port": 25565,
+            }
+            with mock.patch.object(mc_cli, "inspect_minecraft_runtime", return_value={"running": False}), \
+                 mock.patch.object(mc_cli, "run_with_progress_box", side_effect=lambda _t, fn, **_kw: (fn(lambda *_: None), 0.01)):
+                # Non-TTY without --force must refuse cleanly
+                with mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=False):
+                    rc_nontty = cli_lifecycle.cmd_win_restore(cfg, [legacy_arc.name])
+                self.assertEqual(rc_nontty, 1)
+                self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "CURRENT")
+
+                # TTY 'n' cancels cleanly
+                with mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=True), \
+                     mock.patch("builtins.input", return_value="n"):
+                    rc_no = cli_lifecycle.cmd_win_restore(cfg, [legacy_arc.name])
+                self.assertEqual(rc_no, 0)
+                self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "CURRENT")
+
+                # TTY 'y' proceeds cleanly
+                with mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=True), \
+                     mock.patch("builtins.input", return_value="y"):
+                    rc_yes = cli_lifecycle.cmd_win_restore(cfg, [legacy_arc.name])
+                self.assertEqual(rc_yes, 0)
+                self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "LEGACY_RESTORE")
+
+                # Non-TTY with --force proceeds cleanly
+                (srv / "level.txt").write_text("CURRENT", encoding="utf-8")
+                with mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=False):
+                    rc_force = cli_lifecycle.cmd_win_restore(cfg, [legacy_arc.name, "--force"])
+                self.assertEqual(rc_force, 0)
+                self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "LEGACY_RESTORE")
 
 
 if __name__ == "__main__":

@@ -543,8 +543,19 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
     if not om.get("cluster_id") and not om.get("server_dir"):
         print(
             f"[WARN ] Backup '{target.name}' has no server/cluster ID tag (legacy archive); "
-            f"verify it matches '{cfg['server_dir']}'.",
+            f"in a shared backups folder this could belong to another server.",
         )
+        if not force_restore:
+            if not c.sys.stdin.isatty():
+                print(
+                    "[FAIL] Refusing unverified legacy archive restore non-interactively without --force.",
+                    file=sys.stderr,
+                )
+                return 1
+            ans = input(f"Restore legacy backup '{target.name}' into '{cfg['server_dir']}'? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Restore cancelled.")
+                return 0
 
     if not c.ui_is_live():
         print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")

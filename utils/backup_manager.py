@@ -200,6 +200,8 @@ def _finalize_tar_archive(
     progress_cb: Optional[Callable[[int, str], None]] = None,
     pct_checksum: int = 85,
     pct_verify: int = 92,
+    server_path: Path | None = None,
+    cluster_id: str = "",
 ) -> Path:
     """Write .sha256 sidecar, verify tar archive, move atomically into backup_path, and prune old archives."""
     final_archive = backup_path / name
@@ -226,7 +228,13 @@ def _finalize_tar_archive(
         raise
 
     shutil.rmtree(stage_dir, ignore_errors=True)
-    _prune_verified_archives(backup_path, prefix=prefix, keep=keep)
+    _prune_verified_archives(
+        backup_path,
+        prefix=prefix,
+        keep=keep,
+        server_path=server_path,
+        cluster_id=cluster_id,
+    )
     if progress_cb is not None:
         progress_cb(100, f"Verified backup created: {final_archive.name}")
     return final_archive
@@ -370,6 +378,8 @@ def create_verified_tar_backup(
             prefix=TAR_BACKUP_PREFIX,
             keep=keep,
             progress_cb=progress_cb,
+            server_path=server_path,
+            cluster_id=cluster_id,
         )
     except Exception:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -483,6 +493,8 @@ def create_delta_pre_sync_backup(
             progress_cb=progress_cb,
             pct_checksum=84,
             pct_verify=92,
+            server_path=server_path,
+            cluster_id=cluster_id,
         )
     except Exception:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -580,13 +592,21 @@ def _protected_full_base_names(backup_path: Path) -> set[str]:
     return protected
 
 
-def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> None:
+def _prune_verified_archives(
+    backup_path: Path,
+    *,
+    prefix: str,
+    keep: int,
+    server_path: Path | None = None,
+    cluster_id: str = "",
+) -> None:
     if not backup_path.is_dir():
         return
     keep = max(1, int(keep))
     archives = sorted(backup_path.glob(f"{prefix}*{TAR_BACKUP_SUFFIX}"))
     if len(archives) <= keep:
         return
+    resolved_srv = Path(os.path.realpath(server_path)) if server_path is not None else None
     protected = _protected_full_base_names(backup_path) if prefix == TAR_BACKUP_PREFIX else set()
     kept = 0
     for archive in reversed(archives):
@@ -595,6 +615,14 @@ def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> No
         ok, _ = verify_tar_backup(archive, deep=False)
         if not ok:
             continue
+        if resolved_srv is not None:
+            om = read_backup_owner_meta(archive)
+            if not om.get("cluster_id") and not om.get("server_dir"):
+                # Never auto-prune legacy untagged archives in a shared folder.
+                continue
+            ok_own, _ = _check_backup_belongs_to_server(archive, resolved_srv, cluster_id=cluster_id)
+            if not ok_own:
+                continue
         if kept < keep:
             kept += 1
             continue
@@ -605,8 +633,20 @@ def _prune_verified_archives(backup_path: Path, *, prefix: str, keep: int) -> No
         archive.with_name(f".{archive.name}.index.json").unlink(missing_ok=True)
 
 
-def prune_tar_backups(backup_dir: str | Path, keep: int = 10) -> None:
-    _prune_verified_archives(Path(backup_dir).expanduser(), prefix=TAR_BACKUP_PREFIX, keep=keep)
+def prune_tar_backups(
+    backup_dir: str | Path,
+    keep: int = 10,
+    *,
+    server_dir: str | Path | None = None,
+    cluster_id: str = "",
+) -> None:
+    _prune_verified_archives(
+        Path(backup_dir).expanduser(),
+        prefix=TAR_BACKUP_PREFIX,
+        keep=keep,
+        server_path=Path(server_dir).expanduser() if server_dir is not None else None,
+        cluster_id=cluster_id,
+    )
 
 
 def is_delta_tar_backup(archive_path: str | Path) -> bool:
@@ -832,9 +872,17 @@ def create_differential_tar_backup(
             prefix=DIFF_BACKUP_PREFIX,
             keep=keep,
             progress_cb=progress_cb,
+            server_path=server_path,
+            cluster_id=cluster_id,
         )
         # Re-prune full archives safely if an older full just lost its last surviving diff child.
-        _prune_verified_archives(backup_path, prefix=TAR_BACKUP_PREFIX, keep=keep)
+        _prune_verified_archives(
+            backup_path,
+            prefix=TAR_BACKUP_PREFIX,
+            keep=keep,
+            server_path=server_path,
+            cluster_id=cluster_id,
+        )
         return {
             "archive": arc,
             "kind": "diff",
@@ -978,6 +1026,8 @@ def _create_world_config_delta_snapshot(
             progress_cb=progress_cb,
             pct_checksum=84,
             pct_verify=92,
+            server_path=server_path,
+            cluster_id=cluster_id,
         )
         return {
             "archive": arc,
