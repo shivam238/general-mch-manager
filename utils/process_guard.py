@@ -119,13 +119,24 @@ def pid_alive(pid: int | None) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+
+    if system == "Linux":
+        try:
+            stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                after = stat_txt[rparen + 1 :].lstrip()
+                if after and after[0] in ("Z", "X"):
+                    return False
+        except OSError:
+            pass
+    return True
 
 
 def tmux_session_exists(session_name: str = "mc-cardboard") -> bool:

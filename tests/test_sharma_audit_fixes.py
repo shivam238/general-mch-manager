@@ -442,6 +442,27 @@ class SharmaAuditFixesTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("PAUSED", r.stderr)
 
+    def test_pid_alive_ignores_linux_zombie_state(self):
+        from utils import process_guard
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_stat = Path(td) / "stat"
+            fake_stat.write_text("99999 (java (mc)) Z 1 99999 99999 0 -1\n", encoding="utf-8")
+
+            orig_path = process_guard.Path
+
+            def fake_path(p):
+                if str(p) == "/proc/99999/stat":
+                    return fake_stat
+                return orig_path(p)
+
+            with mock.patch("utils.process_guard.platform.system", return_value="Linux"), \
+                 mock.patch("utils.process_guard.os.kill", return_value=None), \
+                 mock.patch("utils.process_guard.Path", side_effect=fake_path):
+                self.assertFalse(process_guard.pid_alive(99999))
+                fake_stat.write_text("99999 (java (mc)) S 1 99999 99999 0 -1\n", encoding="utf-8")
+                self.assertTrue(process_guard.pid_alive(99999))
+
 
 if __name__ == "__main__":
     unittest.main()
