@@ -38,11 +38,30 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
     c = _cli()
     default_user = getpass.getuser() or socket.gethostname()
     my_name = args.my_name or cfg.get("node_name") or default_user
-    my_id = args.my_id or cfg.get("node_id") or f"{my_name.lower()}-{'win11' if os.name == 'nt' else 'linux'}"
+    my_id = args.my_id or cfg.get("node_id") or c.generate_default_node_id(my_name)
     port = int(args.port or cfg.get("agent_port") or 7842)
     secret = cfg.get("cluster_secret") or c.generate_cluster_secret()
 
-    append_mode = bool(getattr(args, "append", False) or getattr(args, "invite", False))
+    reset_mode = bool(getattr(args, "reset", False))
+    already_enabled = bool(cfg.get("enabled"))
+    if already_enabled and reset_mode:
+        if sys.stdin.isatty() and not bool(getattr(args, "non_interactive", False)):
+            try:
+                ans = input(
+                    f"WARNING: Reset cluster '{cfg.get('cluster_id')}' and remove all {len(cfg.get('peers') or {})} peer(s) "
+                    "from this host? [y/N]: "
+                ).strip().lower()
+            except EOFError:
+                ans = ""
+            if ans not in ("y", "yes"):
+                print("Cancelled.")
+                return 130
+        append_mode = False
+    elif already_enabled:
+        # Preserve existing cluster peers & active owner by default when already paired.
+        append_mode = True
+    else:
+        append_mode = bool(getattr(args, "append", False) or getattr(args, "invite", False))
     universal_invite = bool(getattr(args, "invite", False)) or (
         not args.peer_id and not args.peer_name and not args.peer_ip
     )
@@ -190,6 +209,30 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         print("[FAIL] Invalid pairing token: missing 'initial_owner_id'.", file=sys.stderr)
         return 1
 
+    target = payload.get("target") or {}
+    target_id = str(target.get("node_id") or "").strip()
+    peer = payload.get("peer") or {}
+    token_peer_ids: set[str] = set()
+    if isinstance(payload.get("all_peers"), dict):
+        for pid_k in payload["all_peers"].keys():
+            if str(pid_k).strip():
+                token_peer_ids.add(str(pid_k).strip())
+    if target_id:
+        token_peer_ids.discard(target_id)
+    if isinstance(peer, dict) and peer.get("node_id"):
+        token_peer_ids.add(str(peer["node_id"]).strip())
+    if payload.get("initial_owner_id"):
+        token_peer_ids.add(str(payload["initial_owner_id"]).strip())
+
+    pre_candidate_id = str(args.my_id or target.get("node_id") or cfg["node_id"]).strip()
+    if pre_candidate_id in token_peer_ids:
+        print(
+            f"[FAIL] Duplicate host ID '{pre_candidate_id}': another host in this cluster already uses '{pre_candidate_id}'. "
+            f"Pass '--my-id <unique-id>' (e.g. --my-id {pre_candidate_id}-2) or change 'node_id'.",
+            file=sys.stderr,
+        )
+        return 1
+
     token_cid = str(payload.get("cluster_id") or cfg["cluster_id"])
     existing_profs = c.list_server_profiles()
     if (
@@ -218,6 +261,13 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     peer = payload.get("peer") or {}
     port = int(args.port or target.get("port") or cfg.get("agent_port") or 7842)
     my_id = str(args.my_id or target.get("node_id") or cfg["node_id"]).strip()
+    if my_id in token_peer_ids:
+        print(
+            f"[FAIL] Duplicate host ID '{my_id}': another host in this cluster already uses '{my_id}'. "
+            f"Pass '--my-id <unique-id>' (e.g. --my-id {my_id}-2) or change 'node_id'.",
+            file=sys.stderr,
+        )
+        return 1
     my_name = str(args.my_name or target.get("name") or cfg["node_name"]).strip()
 
     cfg["enabled"] = True

@@ -3903,6 +3903,104 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 res_n = subprocess.run([node_bin, str(drv)], capture_output=True, text=True, check=False)
                 self.assertEqual(res_n.returncode, 0, res_n.stderr)
 
+        # Pairing collision guard & default node_id random suffix + safe enabled pair-init default
+        d1 = mc_cli.generate_default_node_id("fedora")
+        d2 = mc_cli.generate_default_node_id("fedora")
+        self.assertRegex(d1, r"^fedora-(linux|win11)-[0-9a-f]{4}$")
+        self.assertRegex(d2, r"^fedora-(linux|win11)-[0-9a-f]{4}$")
+        self.assertNotEqual(d1, d2)
+
+        with tempfile.TemporaryDirectory() as tmp_pair:
+            st_host = Path(tmp_pair) / "host"
+            st_dup = Path(tmp_pair) / "dup"
+            st_host.mkdir()
+            st_dup.mkdir()
+            old_sd = os.environ.get("MC_CLUSTER_STATE_DIR")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_host)
+                save_cluster_config({
+                    "enabled": False,
+                    "cluster_id": "pair-smp",
+                    "node_id": "vm-linux",
+                    "node_name": "vm",
+                    "smp_root": str(Path(tmp_pair) / "smp_h"),
+                    "server_dir": str(Path(tmp_pair) / "smp_h" / "server"),
+                    "backups_dir": str(Path(tmp_pair) / "smp_h" / "backups"),
+                })
+                buf_p = io.StringIO()
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.1:7842"]),
+                    mock.patch("sys.stdout", buf_p),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-init", "--invite"]), 0)
+                tok_dup = next(ln.strip().split('"')[1] for ln in buf_p.getvalue().splitlines() if "MCHOST-PAIR-v1:" in ln)
+
+                # Friend with colliding node_id ('vm-linux') MUST be rejected by pair-join!
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_dup)
+                save_cluster_config({
+                    "enabled": False,
+                    "cluster_id": "my-smp",
+                    "node_id": "vm-linux",
+                    "node_name": "vm",
+                    "smp_root": str(Path(tmp_pair) / "smp_d"),
+                    "server_dir": str(Path(tmp_pair) / "smp_d" / "server"),
+                    "backups_dir": str(Path(tmp_pair) / "smp_d" / "backups"),
+                })
+                err_dup = io.StringIO()
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch("sys.stderr", err_dup),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-join", tok_dup]), 1)
+                self.assertIn("Duplicate host ID", err_dup.getvalue())
+
+                # Distinct ID succeeds cleanly and paired friend running bare `pair-init` preserves host peer & ownership
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.2:7842"]),
+                    mock.patch.object(mc_cli, "query_peer_status", return_value=(False, "off", {})),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-join", tok_dup, "--my-id", "friend-linux-abcd", "--my-name", "Friend"]), 0)
+                self.assertEqual(mc_cli.load_ownership(load_cluster_config()).get("owner_id"), "vm-linux")
+                self.assertIn("vm-linux", load_cluster_config().get("peers") or {})
+
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.2:7842"]),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-init"]), 0)
+                self.assertEqual(mc_cli.load_ownership(load_cluster_config()).get("owner_id"), "vm-linux")
+                self.assertIn("vm-linux", load_cluster_config().get("peers") or {})
+
+                # Explicit --reset resets peers & takes ownership (and prompts when TTY)
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.2:7842"]),
+                    mock.patch("sys.stdin.isatty", return_value=True),
+                    mock.patch("builtins.input", return_value="n"),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-init", "--reset"]), 130)
+                self.assertEqual(mc_cli.load_ownership(load_cluster_config()).get("owner_id"), "vm-linux")
+
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.2:7842"]),
+                    mock.patch("sys.stdin.isatty", return_value=False),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-init", "--reset"]), 0)
+                self.assertEqual(mc_cli.load_ownership(load_cluster_config()).get("owner_id"), "friend-linux-abcd")
+                self.assertEqual(load_cluster_config().get("peers"), {})
+            finally:
+                if old_sd is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_sd
+
 
 if __name__ == "__main__":
     unittest.main()

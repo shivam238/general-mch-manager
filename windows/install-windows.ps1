@@ -13,7 +13,7 @@
 param(
     [string]$SmpRoot = (Join-Path $env:USERPROFILE "Games\minecraft\my_mc_server"),
     [string]$NodeName = $env:USERNAME,
-    [string]$NodeId = ($env:COMPUTERNAME.ToLower() -replace '[^a-z0-9-]', '-') + "-win11",
+    [string]$NodeId = ($env:COMPUTERNAME.ToLower() -replace '[^a-z0-9-]', '-') + "-win11-" + ([Guid]::NewGuid().ToString('N').Substring(0, 4)),
     [string]$PairToken = "",
     [int]$AgentPort = 7842,
     [switch]$SkipFirewall,

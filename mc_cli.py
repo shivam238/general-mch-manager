@@ -104,6 +104,7 @@ from utils.cluster_state import (
     find_profile,
     validate_target_server_dir,
     generate_cluster_secret,
+    generate_default_node_id,
     get_active_profile_name,
     get_cluster_state_dir,
     get_or_create_local_token,
@@ -559,6 +560,7 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("--coordinator-url", default=None)
         p.add_argument("--append", "--add", dest="append", action="store_true")
         p.add_argument("--invite", action="store_true")
+        p.add_argument("--reset", action="store_true")
         return cmd_pair_init(cfg, p.parse_args(rest))
     if cmd == "peers":
         return cmd_peers(cfg)

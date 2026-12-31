@@ -25,6 +25,7 @@ from utils.cluster_state import (
     find_shared_azure_container,
     find_shared_s3_bucket,
     generate_cluster_secret,
+    generate_default_node_id,
     get_active_profile_name,
     list_server_profiles,
     load_cluster_config,
@@ -381,11 +382,29 @@ def run_setup_wizard(
             print()
 
         target = payload.get("target") or {}
+        target_id = str(target.get("node_id") or "").strip()
+        existing_member_ids = set(peers_preview)
+        if target_id:
+            existing_member_ids.discard(target_id)
+        if (payload.get("peer") or {}).get("node_id"):
+            existing_member_ids.add(str(payload["peer"]["node_id"]).strip())
+        if payload.get("initial_owner_id"):
+            existing_member_ids.add(str(payload["initial_owner_id"]).strip())
         d_name = node_name or target.get("name") or default_user
-        d_id = node_id or target.get("node_id") or f"{slugify_id(d_name, 'friend')}-{os_suffix}"
+        d_id = node_id or target.get("node_id") or generate_default_node_id(d_name)
         if not non_interactive:
             d_name = _prompt("Your display name", d_name)
-            d_id = slugify_id(_prompt("Your unique host ID", f"{slugify_id(d_name, 'friend')}-{os_suffix}"), d_id)
+            while True:
+                default_pick = d_id if (node_id or target.get("node_id")) else generate_default_node_id(d_name)
+                chosen_id = slugify_id(_prompt("Your unique host ID", default_pick), default_pick)
+                if chosen_id in existing_member_ids:
+                    print(f"[WARN] Host ID '{chosen_id}' is already used in this cluster; choose a unique ID.")
+                    continue
+                d_id = chosen_id
+                break
+        elif d_id in existing_member_ids:
+            print(f"[FAIL] Duplicate host ID '{d_id}': another host in this cluster already uses '{d_id}'. Pass --my-id <unique-id>.", file=sys.stderr)
+            return 1
 
         default_root = str(Path.home() / "Games" / "minecraft" / slugify_id(cid, "my_mc_server"))
         chosen_root = server_path or (default_root if non_interactive else _prompt("Local folder to store Minecraft server & backups", default_root))
@@ -519,7 +538,7 @@ def run_setup_wizard(
     d_name = node_name or (cfg.get("node_name") if cfg.get("node_name") else default_user)
     if not non_interactive:
         d_name = _prompt("Your display name", d_name)
-    d_id = node_id or f"{slugify_id(d_name, 'host')}-{os_suffix}"
+    d_id = node_id or generate_default_node_id(d_name)
     if not non_interactive:
         d_id = slugify_id(_prompt("Your unique host ID", d_id), d_id)
 

@@ -535,13 +535,20 @@ def default_smp_root() -> Path:
     return Path.home() / "Games" / "minecraft" / DEFAULT_SMP_NAME
 
 
+def generate_default_node_id(name_hint: str = "", *, os_tag: str = "") -> str:
+    raw = str(name_hint or socket.gethostname() or "host").strip().lower().split(".")[0]
+    slug = _slugify_profile(raw) if raw else "host"
+    os_part = os_tag or ("win11" if os.name == "nt" else "linux")
+    return f"{slug}-{os_part}-{secrets.token_hex(2)}"
+
+
 def load_cluster_config() -> dict[str, Any]:
     raw = _read_json_strict(cluster_config_path())
     root = Path(raw.get("smp_root") or default_smp_root()).expanduser()
     server_dir = Path(raw.get("server_dir") or (root / DEFAULT_SERVER_SUBDIR)).expanduser()
     backups_dir = Path(raw.get("backups_dir") or (root / DEFAULT_BACKUPS_SUBDIR)).expanduser()
     hostname = socket.gethostname()
-    default_node_id = f"{hostname.lower().split('.')[0]}-{'win11' if os.name == 'nt' else 'linux'}"
+    default_node_id = generate_default_node_id(hostname)
     prof_nm = str(raw.get("profile_name") or get_active_profile_name() or "")
     default_tmux = (f"mc-{_slugify_profile(prof_nm)}" if prof_nm else DEFAULT_TMUX_SESSION) if os.name != "nt" else ""
     raw_vc = raw.get("voicechat_port")

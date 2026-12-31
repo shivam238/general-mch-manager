@@ -7,7 +7,8 @@ set -euo pipefail
 SMP_ROOT="${SMP_ROOT:-$HOME/Games/minecraft/my_mc_server}"
 NODE_NAME="${NODE_NAME:-$(hostname -s 2>/dev/null || hostname)}"
 DEFAULT_HOST_ID=$(printf '%s' "$NODE_NAME" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//')
-NODE_ID="${NODE_ID:-${DEFAULT_HOST_ID}-linux}"
+DEFAULT_HOST_SUFFIX=$(python3 -c 'import secrets; print(secrets.token_hex(2))' 2>/dev/null || awk 'BEGIN{srand(); printf "%04x", int(rand()*65536)}')
+NODE_ID="${NODE_ID:-${DEFAULT_HOST_ID}-linux-${DEFAULT_HOST_SUFFIX}}"
 PAIR_TOKEN="${PAIR_TOKEN:-}"
 AGENT_PORT="${AGENT_PORT:-7842}"
 NON_INTERACTIVE=0
