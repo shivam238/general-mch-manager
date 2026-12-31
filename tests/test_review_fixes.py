@@ -911,12 +911,36 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
             fake_systemctl.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             fake_systemctl.chmod(0o755)
 
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_free:
+                s_free.bind(("127.0.0.1", 0))
+                free_port = s_free.getsockname()[1]
+
+            ping_pid_file = root / "restarted_agent.pid"
+            mc_cli_stub = (
+                "import http.server, pathlib, subprocess, sys\n"
+                "if len(sys.argv) >= 3 and sys.argv[1] == 'agent' and sys.argv[2] == 'start':\n"
+                "    srv_code = (\n"
+                "        'import http.server, signal, time\\n'\n"
+                "        'class H(http.server.BaseHTTPRequestHandler):\\n'\n"
+                "        '    def do_GET(self):\\n'\n"
+                "        '        self.send_response(200); self.end_headers(); self.wfile.write(b\"ok\")\\n'\n"
+                "        '    def log_message(self, *a): pass\\n'\n"
+                f"        's = http.server.HTTPServer((\"127.0.0.1\", {free_port}), H)\\n'\n"
+                "        's.timeout = 0.2\\n'\n"
+                "        'end = time.monotonic() + 10\\n'\n"
+                "        'while time.monotonic() < end: s.handle_request()\\n'\n"
+                "    )\n"
+                "    p = subprocess.Popen([sys.executable, '-c', srv_code], start_new_session=True)\n"
+                f"    pathlib.Path({repr(str(ping_pid_file))}).write_text(str(p.pid), encoding='utf-8')\n"
+                "sys.exit(0)\n"
+            )
+
             installed_repo = share / "mc-host-manager" / "repo"
             installed_repo.mkdir(parents=True)
             (installed_repo / "utils").mkdir()
             (installed_repo / "linux").mkdir()
             (installed_repo / "utils" / "cluster_state.py").write_text("OK = True\n", encoding="utf-8")
-            (installed_repo / "mc_cli.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            (installed_repo / "mc_cli.py").write_text(mc_cli_stub, encoding="utf-8")
             (installed_repo / "mc_agent.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
             (installed_repo / "linux" / "mcserver").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
 
@@ -925,12 +949,15 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
             (src_dir / "utils").mkdir()
             (src_dir / "linux").mkdir()
             (src_dir / "utils" / "cluster_state.py").write_text("OK = True\n", encoding="utf-8")
-            (src_dir / "mc_cli.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            (src_dir / "mc_cli.py").write_text(mc_cli_stub, encoding="utf-8")
             (src_dir / "mc_agent.py").write_text("UPDATED = True\n", encoding="utf-8")
             (src_dir / "linux" / "mcserver").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
 
             (state / "mc-host-manager").mkdir(parents=True)
-            (state / "mc-host-manager" / "cluster_config.json").write_text('{"node_id":"s1"}', encoding="utf-8")
+            (state / "mc-host-manager" / "cluster_config.json").write_text(
+                json.dumps({"node_id": "s1", "agent_port": free_port}),
+                encoding="utf-8",
+            )
 
             # Spawn dummy agent via canonical resolved path, just like mc_cli.py Path(__file__).resolve() does
             resolved_agent = installed_repo.resolve() / "mc_agent.py"
@@ -946,6 +973,7 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
                     "XDG_CONFIG_HOME": str(link_home / "config"),
                     "MCH_LOCAL_BIN": str(lbin),
                     "TMPDIR": str(utmp),
+                    "MCH_AGENT_PING_TIMEOUT": "2.0",
                 }
                 res = subprocess.run(
                     ["bash", str(up_sh), "--source", str(src_dir)],
@@ -961,6 +989,11 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+                if ping_pid_file.is_file():
+                    try:
+                        os.kill(int(ping_pid_file.read_text(encoding="utf-8").strip()), 9)
+                    except Exception:
+                        pass
 
 
 if __name__ == "__main__":
