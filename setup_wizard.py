@@ -602,6 +602,7 @@ def run_setup_wizard(
     if cloud_configured(cfg):
         print("\n  [Cloudflare Secret] Ensure this secret is set on your Worker (`npx wrangler secret put CLUSTER_SECRET`):")
         print(f"    (Stored locally in cluster_config.json -> 'cluster_secret')")
+        print("    Sharing one Worker across multiple servers? Set CLUSTER_SECRETS JSON mapping {\"<cluster_id>\": \"<secret>\", ...}.")
     print("\n  Share this Invite Token (via private DM) with any friend:")
     print(f'    mcserver pair-join "{token}"')
     print("\n  Try now:  mcserver status   |   mcserver on crossplay   |   mcserver off")

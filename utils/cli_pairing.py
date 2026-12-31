@@ -439,6 +439,7 @@ def _print_post_rotation_steps(cfg: dict[str, Any], rotated_ok: list[str], rotat
     if c.cloud_configured(cfg):
         print("  [ACTION REQUIRED FOR CLOUD MODE]:")
         print("    1. Update Worker secret: cd cloudflare_worker && npx wrangler secret put CLUSTER_SECRET")
+        print("       (Or update this cluster's entry in CLUSTER_SECRETS JSON if sharing one Worker across multiple clusters)")
         print("       (new secret saved in cluster_config.json -> 'cluster_secret')")
         print("    2. Rotate Azure Container SAS URL so any leaked invite link expires.")
 

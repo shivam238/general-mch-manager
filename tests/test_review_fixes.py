@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -994,6 +995,98 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
                         os.kill(int(ping_pid_file.read_text(encoding="utf-8").strip()), 9)
                     except Exception:
                         pass
+
+    def test_allocate_next_vc_port_skips_occupied_udp_port(self):
+        from utils import cluster_state
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy_udp:
+            busy_udp.bind(("127.0.0.1", 0))
+            busy_port = busy_udp.getsockname()[1]
+            with mock.patch.object(cluster_state, "_other_profile_ports", return_value=set()):
+                chosen = cluster_state.allocate_next_vc_port(busy_port)
+            self.assertGreater(chosen, busy_port)
+
+    def test_worker_supports_per_cluster_secrets_map(self):
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "Node.js is required to test cloudflare_worker/worker.js")
+        worker_js = Path(__file__).resolve().parent.parent / "cloudflare_worker" / "worker.js"
+        with tempfile.TemporaryDirectory() as jtmp:
+            raw_worker = worker_js.read_text(encoding="utf-8")
+            mjs_src = raw_worker.replace(
+                'import { DurableObject } from "cloudflare:workers";',
+                'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }',
+            )
+            (Path(jtmp) / "worker_test.mjs").write_text(mjs_src, encoding="utf-8")
+
+            sec_1 = "a" * 64
+            sec_2 = "b" * 64
+            sec_global = "c" * 64
+
+            def make_headers(secret: str, path: str) -> dict[str, str]:
+                ts = str(int(time.time()))
+                nonce = hashlib.sha256(f"{secret}:{path}:{ts}".encode()).hexdigest()[:16]
+                body_hash = hashlib.sha256(b"").hexdigest()
+                canonical = f"GET\n{path}\n{ts}\n{nonce}\n{body_hash}".encode("utf-8")
+                sig = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+                return {
+                    "X-MC-Cluster-TS": ts,
+                    "X-MC-Cluster-Nonce": nonce,
+                    "X-MC-Cluster-Sig": sig,
+                }
+
+            driver = Path(jtmp) / "driver.mjs"
+            driver.write_text(
+                f"""
+import assert from 'node:assert/strict';
+import worker from './worker_test.mjs';
+
+const env = {{
+  CLUSTER_SECRET: {json.dumps(sec_global)},
+  CLUSTER_SECRETS: JSON.stringify({{ "smp-2": {json.dumps(sec_2)} }}),
+  CLUSTER_DO: {{
+    getByName(cid) {{
+      return {{
+        async fetch() {{
+          return new Response(JSON.stringify({{ ok: true, cid }}), {{ status: 200 }});
+        }}
+      }};
+    }}
+  }}
+}};
+
+async function hit(path, headers) {{
+  const req = new Request('https://worker.example' + path, {{ method: 'GET', headers }});
+  const resp = await worker.fetch(req, env);
+  return {{ status: resp.status, body: await resp.json() }};
+}}
+
+// smp-2 matches CLUSTER_SECRETS["smp-2"]
+let r = await hit('/v1/cluster/smp-2/state', {json.dumps(make_headers(sec_2, '/v1/cluster/smp-2/state'))});
+assert.equal(r.status, 200);
+assert.equal(r.body.cid, 'smp-2');
+
+// global CLUSTER_SECRET is rejected for smp-2 when per-cluster secret overrides it
+r = await hit('/v1/cluster/smp-2/state', {json.dumps(make_headers(sec_global, '/v1/cluster/smp-2/state'))});
+assert.equal(r.status, 401);
+
+// smp-1 falls back cleanly to global CLUSTER_SECRET
+r = await hit('/v1/cluster/smp-1/state', {json.dumps(make_headers(sec_global, '/v1/cluster/smp-1/state'))});
+assert.equal(r.status, 200);
+assert.equal(r.body.cid, 'smp-1');
+
+// Malformed CLUSTER_SECRETS fails closed with 401
+const badEnv = {{ ...env, CLUSTER_SECRETS: '{{not-json' }};
+const badResp = await worker.fetch(
+  new Request('https://worker.example/v1/cluster/smp-1/state', {{ method: 'GET', headers: {json.dumps(make_headers(sec_global, '/v1/cluster/smp-1/state'))} }}),
+  badEnv
+);
+assert.equal(badResp.status, 401);
+console.log('WORKER_PER_CLUSTER_SECRETS_OK');
+""",
+                encoding="utf-8",
+            )
+            res = subprocess.run([node_bin, str(driver)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+            self.assertIn("WORKER_PER_CLUSTER_SECRETS_OK", res.stdout)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,33 @@ async function verifyHmac(secret, method, pathname, headers, bodyBytes) {
   return valid ? { ok: true, msg: "OK" } : { ok: false, msg: "Invalid cluster HMAC signature" };
 }
 
+function resolveClusterSecret(env, clusterId) {
+  const rawMap = String(env.CLUSTER_SECRETS || "").trim();
+  if (rawMap) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawMap);
+    } catch {
+      return { secret: "", msg: "Worker CLUSTER_SECRETS is invalid JSON" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { secret: "", msg: "Worker CLUSTER_SECRETS must be a JSON object" };
+    }
+    if (Object.prototype.hasOwnProperty.call(parsed, clusterId)) {
+      const perCluster = String(parsed[clusterId] || "").trim();
+      if (!perCluster) {
+        return { secret: "", msg: `Worker secret for cluster '${clusterId}' is empty` };
+      }
+      return { secret: perCluster, msg: "OK" };
+    }
+  }
+  const globalSecret = String(env.CLUSTER_SECRET || "").trim();
+  if (!globalSecret) {
+    return { secret: "", msg: `Worker CLUSTER_SECRET is not configured for cluster '${clusterId}'` };
+  }
+  return { secret: globalSecret, msg: "OK" };
+}
+
 function jsonResp(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -526,13 +553,17 @@ export default {
     if (bodyBytes.byteLength > MAX_REQUEST_BODY_BYTES) {
       return jsonResp({ ok: false, msg: "Payload too large" }, 413);
     }
-    const auth = await verifyHmac(env.CLUSTER_SECRET, request.method, url.pathname, request.headers, bodyBytes);
+    const clusterId = m[1];
+    const action = m[2];
+    const resolved = resolveClusterSecret(env, clusterId);
+    if (!resolved.secret) {
+      return jsonResp({ ok: false, msg: resolved.msg }, 401);
+    }
+    const auth = await verifyHmac(resolved.secret, request.method, url.pathname, request.headers, bodyBytes);
     if (!auth.ok) {
       return jsonResp({ ok: false, msg: auth.msg }, 401);
     }
 
-    const clusterId = m[1];
-    const action = m[2];
     const stub = env.CLUSTER_DO.getByName(clusterId);
     const forwardReq = new Request(`https://do.internal/${clusterId}/${action}`, {
       method: request.method,

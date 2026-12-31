@@ -260,6 +260,15 @@ def allocate_next_mc_port(start_port: int = 25565, *, exclude_profile: str = "")
     return start_port
 
 
+def _is_udp_port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind(("0.0.0.0", int(port)))
+            return True
+        except OSError:
+            return False
+
+
 def allocate_next_vc_port(start_port: int = 24454, *, exclude_profile: str = "") -> int:
     base = int(start_port or 0)
     if base <= 0:
@@ -267,7 +276,7 @@ def allocate_next_vc_port(start_port: int = 24454, *, exclude_profile: str = "")
     used = _other_profile_ports("voicechat_port", exclude_profile=exclude_profile)
     cand = max(1024, base)
     while cand < 65000:
-        if cand not in used:
+        if cand not in used and _is_udp_port_free(cand):
             return cand
         cand += 1
     return base
