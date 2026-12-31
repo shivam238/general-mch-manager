@@ -1217,7 +1217,7 @@ def cmd_launch_check(cfg: dict[str, Any], *, record_sha: str = "", record_curren
         print("SKIP running")
         return 0
 
-    remote_sha = _fetch_remote_branch_sha(repo, branch, timeout=2.5)
+    remote_sha = _fetch_remote_branch_sha(repo, branch, timeout=1.5)
     if not remote_sha:
         print("SKIP offline")
         return 0

@@ -1,6 +1,7 @@
 """Status display and multi-server profile management commands."""
 from __future__ import annotations
 
+import concurrent.futures
 import platform
 import sys
 import time
@@ -30,13 +31,47 @@ def _get_playit_live_status(cfg: dict[str, Any]) -> tuple[bool, str]:
     return False, saved
 
 
-def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False) -> int:
+def _collect_status_probes(
+    cfg: dict[str, Any],
+    *,
+    want_providers: bool,
+    want_cloud: bool,
+    want_peers: bool,
+) -> tuple[
+    dict[str, Any] | None,
+    tuple[bool | None, str | None],
+    tuple[bool, str, dict[str, Any]] | None,
+    list[tuple[str, bool, str, dict[str, Any]]],
+]:
+    c = _cli()
+    ts: dict[str, Any] | None = None
+    pl_pair: tuple[bool | None, str | None] = (None, None)
+    cstate: tuple[bool, str, dict[str, Any]] | None = None
+    peer_rows: list[tuple[str, bool, str, dict[str, Any]]] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        fut_ts = pool.submit(c.collect_tailscale_info) if want_providers else None
+        fut_pl = pool.submit(_get_playit_live_status, cfg) if want_providers else None
+        fut_cloud = pool.submit(c.fetch_cloud_state, cfg) if want_cloud else None
+        fut_peers = pool.submit(lambda: c.query_peers_parallel(cfg, timeout=(0.8, 1.8))) if want_peers else None
+        if fut_ts is not None:
+            ts = fut_ts.result()
+        if fut_pl is not None:
+            pl_pair = fut_pl.result()
+        if fut_cloud is not None:
+            cstate = fut_cloud.result()
+        if fut_peers is not None:
+            peer_rows = fut_peers.result()
+    return ts, pl_pair, cstate, peer_rows
+
+
+def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False, _from_watch: bool = False) -> int:
     c = _cli()
     if watch and not brief and c.ui_is_live():
         try:
             while True:
                 sys.stdout.write("\x1b[2J\x1b[H")
-                rc_w = cmd_status(cfg, brief=False, watch=False)
+                rc_w = cmd_status(cfg, brief=False, watch=False, _from_watch=True)
                 print("  [Live status — press Ctrl+C to return]")
                 sys.stdout.flush()
                 own_w = c.load_ownership(cfg)
@@ -85,11 +120,31 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False)
                 print(f"  Peer ({pid}):   UNREACHABLE ({msg_p})")
         return 0
 
+    want_providers = (platform.system() == "Windows" or bool(cfg.get("portable_cli")))
+    want_cloud = bool(cfg.get("enabled") and c.cloud_configured(cfg))
+    want_peers = bool(cfg.get("enabled"))
+
     if c.ui_is_live():
-        ts = c.collect_tailscale_info() if (platform.system() == "Windows" or cfg.get("portable_cli")) else None
-        pl_running, pl_addr = _get_playit_live_status(cfg) if ts is not None else (None, None)
-        cstate = c.fetch_cloud_state(cfg) if (cfg.get("enabled") and c.cloud_configured(cfg)) else None
-        peer_rows = c.query_peers_parallel(cfg, timeout=(1.5, 4.0)) if cfg.get("enabled") else []
+        if _from_watch:
+            ts, (pl_running, pl_addr), cstate, peer_rows = _collect_status_probes(
+                cfg,
+                want_providers=want_providers,
+                want_cloud=want_cloud,
+                want_peers=want_peers,
+            )
+        else:
+            (ts, (pl_running, pl_addr), cstate, peer_rows), _ = c.run_with_live_box(
+                "MCSERVER STATUS",
+                lambda: _collect_status_probes(
+                    cfg,
+                    want_providers=want_providers,
+                    want_cloud=want_cloud,
+                    want_peers=want_peers,
+                ),
+                lambda _el, tick: [
+                    c.format_status_row("spin", "Status", "Checking local server, Cloud & peers...", tick=tick),
+                ],
+            )
         c.print_status_box(cfg, own, rt, ts, cstate, peer_rows, playit_running=pl_running, playit_address=pl_addr)
         return 0
 
@@ -107,15 +162,12 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False)
     print(f"Active Owner:          {own.get('owner_name')} ({own.get('owner_id')}, epoch {own.get('epoch')})")
     print(f"Transfer State:        {own.get('transfer_state')}")
     print(f"Last Backup:           {own.get('last_backup_file') or 'None recorded'}")
-    ts: dict[str, Any] | None = None
-    pl_running: bool | None = None
-    pl_addr: str | None = None
-    if platform.system() == "Windows" or cfg.get("portable_cli"):
-        ts = c.collect_tailscale_info()
-        pl_running, pl_addr = c._get_playit_live_status(cfg)
-
-    cstate = c.fetch_cloud_state(cfg) if (cfg.get("enabled") and c.cloud_configured(cfg)) else None
-    peer_rows = c.query_peers_parallel(cfg, timeout=(1.5, 4.0)) if cfg.get("enabled") else []
+    ts, (pl_running, pl_addr), cstate, peer_rows = _collect_status_probes(
+        cfg,
+        want_providers=want_providers,
+        want_cloud=want_cloud,
+        want_peers=want_peers,
+    )
     active_host = c.resolve_active_host_info(
         cfg, own, rt, ts, cstate, peer_rows,
         playit_running=pl_running, playit_address=pl_addr,

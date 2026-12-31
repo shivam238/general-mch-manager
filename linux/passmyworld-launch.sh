@@ -6,10 +6,12 @@ REPO_INSTALL="$SHARE_BASE/repo"
 MC="$LOCAL_BIN/mcserver"
 
 if [[ -x "$MC" ]]; then
+    [[ -t 1 ]] && printf '\r\033[K\033[2mPassMyWorld: checking for updates...\033[0m'
     set +e
     out="$("$MC" launch-check 2>/dev/null)"
     rc=$?
     set -e
+    [[ -t 1 ]] && printf '\r\033[K'
     if (( rc == 42 )); then
         remote_sha="${out#UPDATE }"
         remote_sha="${remote_sha%%[[:space:]]*}"

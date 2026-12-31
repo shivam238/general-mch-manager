@@ -7,8 +7,10 @@ set "PMW_MC=%PMW_BIN%mcserver.cmd"
 set "PMW_REPO=%PMW_BASE%\repo"
 set "PMW_OUT=%TEMP%\pmw-lc-%RANDOM%%RANDOM%.txt"
 
+<nul set /p "=PassMyWorld: checking for updates..."
 call "%PMW_MC%" launch-check > "%PMW_OUT%" 2>nul
 set "PMW_RC=%ERRORLEVEL%"
+echo.
 set "PMW_LINE="
 if exist "%PMW_OUT%" (
     set /p PMW_LINE=<"%PMW_OUT%"
