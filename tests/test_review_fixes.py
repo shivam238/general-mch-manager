@@ -1753,19 +1753,41 @@ class SharmaAuditAndDuckDNSTests(unittest.TestCase):
             self.assertEqual((srv / "world" / "a.dat").read_bytes(), b"ORIG_A")
             self.assertEqual((srv / "world" / "b.dat").read_bytes(), b"ORIG_B")
 
-            # 2. Simulate abrupt power cut leaving .apply-journal.json + original inside .mc-sync-rollback
+            # 2. Simulate abrupt power cut mid-backup-move leaving a.dat in rollback AND original b.dat untouched in srv
             rb_sim = sync_manifest.rollback_dir_for(srv, "tx-power")
             (rb_sim / "world").mkdir(parents=True, exist_ok=True)
             shutil.move(str(srv / "world" / "a.dat"), str(rb_sim / "world" / "a.dat"))
-            (srv / "world" / "a.dat").write_bytes(b"PARTIAL_TORN_A")
+            (srv / "world" / "new_only.dat").write_bytes(b"NEW_ONLY_PARTIAL")
             (rb_sim / sync_manifest.SYNC_JOURNAL_FILENAME).write_text(
-                json.dumps({"transfer_id": "tx-power", "to_download": ["world/a.dat"], "to_delete": []}),
+                json.dumps({"transfer_id": "tx-power", "new_files": ["world/new_only.dat"], "to_delete": []}),
                 encoding="utf-8",
             )
             ok_rec, msg_rec = sync_manifest.recover_incomplete_sync_rollbacks(srv)
             self.assertTrue(ok_rec, msg_rec)
             self.assertEqual((srv / "world" / "a.dat").read_bytes(), b"ORIG_A")
+            self.assertEqual((srv / "world" / "b.dat").read_bytes(), b"ORIG_B")
+            self.assertFalse((srv / "world" / "new_only.dat").exists())
             self.assertFalse(rb_sim.exists())
+
+            # 2b. Simulate Ctrl+C occurring right inside shutil.move AFTER moving a.dat -> rollback_root
+            #     (before any in-memory list tracking could record a.dat) -> disk walk MUST restore a.dat!
+            tid_post = "tx-ctrlc-postmove"
+            files_stage_post = sync_manifest.staging_dir_for(srv, tid_post) / "files" / "world"
+            files_stage_post.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(remote / "world" / "a.dat", files_stage_post / "a.dat")
+            shutil.copy2(remote / "world" / "b.dat", files_stage_post / "b.dat")
+
+            def interrupt_right_after_first_backup_move(src, dst, *a, **kw):
+                res_mv = real_move(src, dst, *a, **kw)
+                if ".mc-sync-rollback" in str(dst) and str(src).endswith("a.dat"):
+                    raise KeyboardInterrupt("Ctrl+C right after move before bookkeeping")
+                return res_mv
+
+            with mock.patch("utils.sync_manifest.shutil.move", side_effect=interrupt_right_after_first_backup_move):
+                with self.assertRaises(KeyboardInterrupt):
+                    sync_manifest.apply_staged_sync(srv, tid_post, remote_m, plan)
+            self.assertEqual((srv / "world" / "a.dat").read_bytes(), b"ORIG_A")
+            self.assertEqual((srv / "world" / "b.dat").read_bytes(), b"ORIG_B")
 
             # 3. Simulate Ctrl+C during full restore -> rollback restores original world cleanly!
             (srv / "world" / "a.dat").write_bytes(b"PRE_RESTORE_A")

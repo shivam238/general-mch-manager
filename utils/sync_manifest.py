@@ -560,7 +560,7 @@ def _rollback_sync_paths(
     for rel_p in remove_rel_paths:
         target = root / rel_p
         try:
-            if target.exists() and not target.is_symlink():
+            if target.is_file() and not target.is_symlink():
                 target.unlink()
         except OSError as rm_err:
             rollback_errors.append(f"remove partial {rel_p.as_posix()}: {rm_err}")
@@ -570,7 +570,16 @@ def _rollback_sync_paths(
         if rb_src.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.move(str(rb_src), str(dest))
+                if dest.is_dir() and not any(dest.iterdir()):
+                    dest.rmdir()
+                try:
+                    shutil.move(str(rb_src), str(dest))
+                except FileExistsError:
+                    if dest.is_file() or dest.is_symlink():
+                        dest.unlink()
+                        shutil.move(str(rb_src), str(dest))
+                    else:
+                        raise
             except Exception as mv_err:
                 rollback_errors.append(f"restore {rel_p.as_posix()}: {mv_err}")
     return rollback_errors
@@ -597,7 +606,7 @@ def recover_incomplete_sync_rollbacks(local_server_dir: str | Path) -> tuple[boo
             return False, f"Invalid sync recovery journal {journal_p}"
 
         remove_rels: list[Path] = []
-        for s in jdata.get("to_download") or []:
+        for s in jdata.get("new_files") or []:
             try:
                 remove_rels.append(validate_rel_posix(str(s)))
             except ValueError:
@@ -605,9 +614,9 @@ def recover_incomplete_sync_rollbacks(local_server_dir: str | Path) -> tuple[boo
         restore_rels: list[Path] = []
         for cur_r, _dirs, files in os.walk(rb_dir, topdown=True, followlinks=False):
             for fn in files:
-                fp = Path(cur_r) / fn
-                if fp == journal_p:
+                if fn.startswith(SYNC_JOURNAL_FILENAME):
                     continue
+                fp = Path(cur_r) / fn
                 restore_rels.append(fp.relative_to(rb_dir))
         errs = _rollback_sync_paths(root, rb_dir, remove_rels, restore_rels)
         if errs:
@@ -676,20 +685,22 @@ def apply_staged_sync(
     rollback_root.mkdir(parents=True, exist_ok=True)
     journal_path = rollback_root / SYNC_JOURNAL_FILENAME
 
-    placed_new_rels: list[Path] = []
-    backed_up_rel_paths: list[Path] = []
+    new_rels: list[Path] = []
 
     try:
         _emit(20, f"Applying {len(plan['to_download'])} file update(s)...")
         affected_rels = [validate_rel_posix(item["path"]) for item in plan["to_download"]]
         delete_rels = [validate_rel_posix(p) for p in plan["to_delete"]]
 
+        # Only files that did not exist before sync should be unlinked if rollback triggers.
+        new_rels = [r for r in affected_rels if not (root / r).is_file()]
+
         # Write recovery journal before mutating server_dir so a crash/power cut can roll back safely.
         journal_tmp = rollback_root / f"{SYNC_JOURNAL_FILENAME}.tmp"
         with open(journal_tmp, "w", encoding="utf-8") as jfh:
             jfh.write(json.dumps({
                 "transfer_id": transfer_id,
-                "to_download": [str(item["path"]) for item in to_dl],
+                "new_files": [r.as_posix() for r in new_rels],
                 "to_delete": [str(p) for p in (plan.get("to_delete") or [])],
             }, separators=(",", ":")))
             jfh.flush()
@@ -703,7 +714,6 @@ def apply_staged_sync(
                 rb_dest = rollback_root / rel_p
                 rb_dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(dest), str(rb_dest))
-                backed_up_rel_paths.append(rel_p)
 
         # 3. Move staged files into destination
         for item in plan["to_download"]:
@@ -712,7 +722,6 @@ def apply_staged_sync(
             dest = root / rel_p
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
-            placed_new_rels.append(rel_p)
 
         # 4. Create empty persistent directories from manifest
         for ed in plan.get("empty_dirs") or []:
@@ -787,8 +796,15 @@ def apply_staged_sync(
         return True, f"Applied and verified {len(remote_files)} files ({len(plan['to_download'])} updated, {len(plan['unchanged'])} unchanged, {len(plan['to_delete'])} removed)."
 
     except BaseException as e:
-        # Roll back to pre-apply state (even on KeyboardInterrupt); keep preserved originals if any move fails.
-        rollback_errors = _rollback_sync_paths(root, rollback_root, placed_new_rels, backed_up_rel_paths)
+        # Roll back to pre-apply state (even on KeyboardInterrupt); derive originals from disk so a
+        # signal between a move and list bookkeeping can never lose a backed-up file.
+        restore_rels = [
+            (Path(d) / fn).relative_to(rollback_root)
+            for d, _dirs, files in os.walk(rollback_root)
+            for fn in files
+            if not fn.startswith(SYNC_JOURNAL_FILENAME)
+        ]
+        rollback_errors = _rollback_sync_paths(root, rollback_root, new_rels, restore_rels)
         journal_path.unlink(missing_ok=True)
         if not rollback_errors:
             shutil.rmtree(rollback_root, ignore_errors=True)
