@@ -1121,7 +1121,7 @@ def _fetch_remote_branch_sha(repo: str, branch: str, timeout: float = 2.5) -> st
             timeout=timeout,
         )
         if r.status_code == 200:
-            m = _re.search(rf"\b([0-9a-f]{{40}})\s+refs/heads/{_re.escape(branch)}\b", r.text or "", _re.I)
+            m = _re.search(rf"([0-9a-f]{{40}})[ \t]+refs/heads/{_re.escape(branch)}(?:[\x00\s]|$)", r.text or "", _re.I)
             if m:
                 return m.group(1).lower()
     except Exception:

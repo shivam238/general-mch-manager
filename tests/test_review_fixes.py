@@ -3485,6 +3485,16 @@ class PauseAndResumeTests(unittest.TestCase):
         ):
             self.assertEqual(cli_lifecycle.cmd_menu(fake_cfg), 0)
 
+        # _fetch_remote_branch_sha parses pkt-line length prefixes cleanly (no API lag fallback)
+        fake_pkt = mock.MagicMock(
+            status_code=200,
+            text="001e# service=git-upload-pack\n003d" + ("e" * 40) + " refs/heads/main\n0000\n",
+        )
+        with mock.patch("mc_cli.requests.get", return_value=fake_pkt) as mock_get:
+            got_sha = cli_lifecycle._fetch_remote_branch_sha("owner/repo", "main")
+        self.assertEqual(got_sha, "e" * 40)
+        self.assertEqual(mock_get.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -490,8 +490,15 @@ if [[ -f "$REPO_INSTALL/assets/icon.png" ]]; then
     mkdir -p "$ICON_DST_DIR" "$APPS_DST_DIR"
     install -m 644 "$REPO_INSTALL/assets/icon.png" "$ICON_DST_DIR/passmyworld.png"
     DESKTOP_EXEC="bash -lc \"'$LOCAL_BIN/mcserver' status; echo; exec bash\""
-    [[ -x "$LOCAL_BIN/passmyworld-launch" ]] && DESKTOP_EXEC="\"$LOCAL_BIN/passmyworld-launch\""
-    cat > "$APPS_DST_DIR/passmyworld.desktop" <<DESKEOF
+    if [[ -x "$LOCAL_BIN/passmyworld-launch" ]]; then
+        if [[ "$LOCAL_BIN/passmyworld-launch" == *" "* ]]; then
+            DESKTOP_EXEC="\"$LOCAL_BIN/passmyworld-launch\""
+        else
+            DESKTOP_EXEC="$LOCAL_BIN/passmyworld-launch"
+        fi
+    fi
+    tmp_desk="$(mktemp "$APPS_DST_DIR/.passmyworld.desktop.XXXXXX")"
+    cat > "$tmp_desk" <<DESKEOF
 [Desktop Entry]
 Type=Application
 Name=PassMyWorld
@@ -503,6 +510,9 @@ Terminal=true
 Categories=Game;
 Keywords=Minecraft;Server;PassMyWorld;Hosting;
 DESKEOF
+    chmod 644 "$tmp_desk"
+    rm -f "$APPS_DST_DIR/passmyworld.desktop"
+    mv -f "$tmp_desk" "$APPS_DST_DIR/passmyworld.desktop"
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$XDG_DATA_DIR/icons/hicolor" 2>/dev/null || true
     command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$XDG_DATA_DIR/icons/hicolor" 2>/dev/null || true
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DST_DIR" 2>/dev/null || true
