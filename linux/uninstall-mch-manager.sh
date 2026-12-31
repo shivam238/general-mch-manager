@@ -5,7 +5,6 @@ SHARE_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/mc-host-manager"
 STATE_BASE="${XDG_STATE_HOME:-$HOME/.local/state}/mc-host-manager"
 LOCAL_BIN="${MCH_LOCAL_BIN:-$HOME/.local/bin}"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-CFG_PATH="$STATE_BASE/cluster_config.json"
 
 # Collect explicit server_dir / backups_dir targets across all profiles before STATE_BASE is deleted.
 DELETE_TARGETS=()
@@ -152,7 +151,7 @@ PY
     local pt
     if command -v ss >/dev/null 2>&1; then
         for pt in $ports; do
-            if ss -tuln 2>/dev/null | grep -qE "[:.]$pt[[:space:]]"; then
+            if ss -tuln 2>/dev/null | grep -qE "[:.]${pt}([[:space:]]|$)"; then
                 return 1
             fi
         done

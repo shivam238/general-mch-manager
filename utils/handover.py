@@ -59,6 +59,21 @@ def _fedora_mcserver_bin() -> str | None:
     return shutil.which("mcserver")
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write text to a file via a sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
 def _stop_local_minecraft_for_handover(
     cfg: dict[str, Any],
     *,
@@ -234,7 +249,7 @@ def handle_handover_prepare(
                     manifest = build_manifest(cfg["server_dir"], cached_manifest=load_manifest_cache(cache_path))
                     save_manifest_cache(cache_path, manifest)
                     manifest_path = Path(cfg["backups_dir"]).parent / ".mc-last-manifest.json"
-                    manifest_path.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+                    _atomic_write_text(manifest_path, json.dumps(manifest, separators=(",", ":")))
                     own["last_manifest_sha256"] = manifest["manifest_sha256"]
                     save_ownership(own)
                     return 200, {
@@ -334,7 +349,7 @@ def handle_handover_prepare(
             return 500, {"ok": False, "msg": f"Manifest build failed: {e}"}
 
         manifest_cache = Path(cfg["backups_dir"]).parent / ".mc-last-manifest.json"
-        manifest_cache.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+        _atomic_write_text(manifest_cache, json.dumps(manifest, separators=(",", ":")))
 
         backup_archive = bkp_res.get("archive")
         backup_name = (
@@ -365,6 +380,8 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
     new_owner_id = str(req_body.get("new_owner_id") or "").strip()
     new_owner_name = str(req_body.get("new_owner_name") or new_owner_id).strip()
     transfer_id = str(req_body.get("transfer_id") or "").strip()
+    if not new_owner_id or not transfer_id:
+        return 400, {"ok": False, "msg": "Missing new_owner_id or transfer_id"}
     try:
         expected_epoch = int(req_body.get("expected_epoch") or 0)
     except (TypeError, ValueError):

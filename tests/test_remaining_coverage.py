@@ -445,19 +445,101 @@ class RemainingCoverageTests(unittest.TestCase):
             py_txt = base / "python_path.txt"
             py_txt.write_text(sys.executable, encoding="utf-8")
 
+            iso_state = base / "iso_localappdata"
+            iso_home = base / "iso_home"
+            iso_state.mkdir(parents=True)
+            iso_home.mkdir(parents=True)
+            env = os.environ.copy()
+            env["LOCALAPPDATA"] = str(iso_state)
+            env["USERPROFILE"] = str(iso_home)
+            env["HOME"] = str(iso_home)
+            env["MC_BASE_STATE_DIR"] = str(iso_state / "mc-host-manager")
+
             # Direct Python fast-path: no-arg help + bad command exit 1
-            r_noarg = subprocess.run(["cmd.exe", "/c", str(bin_d / "mcserver.cmd")], capture_output=True, text=True, check=False)
+            r_noarg = subprocess.run(["cmd.exe", "/c", str(bin_d / "mcserver.cmd")], capture_output=True, text=True, env=env, check=False)
             self.assertEqual(r_noarg.returncode, 0, r_noarg.stderr)
             self.assertIn("MCServer CLI", r_noarg.stdout)
 
-            r_bad = subprocess.run(["cmd.exe", "/c", str(bin_d / "mcserver.cmd"), "not-a-real-cmd"], capture_output=True, text=True, check=False)
+            r_bad = subprocess.run(["cmd.exe", "/c", str(bin_d / "mcserver.cmd"), "not-a-real-cmd"], capture_output=True, text=True, env=env, check=False)
             self.assertEqual(r_bad.returncode, 1)
 
             # Fallback to PowerShell when python_path.txt is absent
             py_txt.unlink()
-            r_fb = subprocess.run(["cmd.exe", "/c", str(bin_d / "mcserver.cmd"), "help"], capture_output=True, text=True, check=False)
+            r_fb = subprocess.run(["cmd.exe", "/c", str(bin_d / "mcserver.cmd"), "help"], capture_output=True, text=True, env=env, check=False)
             self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
             self.assertIn("MCServer CLI", r_fb.stdout)
+
+    def test_java_args_splitting_windows_and_linux(self):
+        from utils.server_controller import ServerController
+
+        # Standard JVM arguments
+        self.assertEqual(
+            ServerController._split_java_args("-Xms2G -Xmx4G -XX:+UseG1GC", system="Windows"),
+            ["-Xms2G", "-Xmx4G", "-XX:+UseG1GC"],
+        )
+        # Windows paths containing backslashes (must NOT be eaten as POSIX escapes)
+        self.assertEqual(
+            ServerController._split_java_args(r"-Djava.io.tmpdir=C:\Users\Alice\Temp -Xmx4G", system="Windows"),
+            [r"-Djava.io.tmpdir=C:\Users\Alice\Temp", "-Xmx4G"],
+        )
+        # Paths containing spaces and quoted JVM arguments
+        self.assertEqual(
+            ServerController._split_java_args(
+                r'-Djava.io.tmpdir="C:\Program Files\My App\tmp" "-Djava.library.path=C:\Users\Shivam Mahto\libs" -Duser=O\'Brien',
+                system="Windows",
+            ),
+            [
+                r"-Djava.io.tmpdir=C:\Program Files\My App\tmp",
+                r"-Djava.library.path=C:\Users\Shivam Mahto\libs",
+                r"-Duser=O\'Brien",
+            ],
+        )
+        # Escaped quote and doubled backslash before closing quote
+        self.assertEqual(
+            ServerController._split_java_args(r'-Ddir="C:\My Dir\\" -Dmsg="hello \"world\"" -Dempty=""', system="Windows"),
+            ["-Ddir=C:\\My Dir\\", '-Dmsg=hello "world"', "-Dempty="],
+        )
+        # Single quote in Windows path is literal (not a quote delimiter)
+        self.assertEqual(
+            ServerController._split_java_args(r"-Dhome=C:\Users\O'Brien\mc -Xmx2G", system="Windows"),
+            [r"-Dhome=C:\Users\O'Brien\mc", "-Xmx2G"],
+        )
+        # Empty/whitespace input
+        self.assertEqual(ServerController._split_java_args("   ", system="Windows"), [])
+        self.assertEqual(ServerController._split_java_args("", system="Linux"), [])
+        # Linux POSIX behavior preserved (single quotes + backslash escapes)
+        self.assertEqual(
+            ServerController._split_java_args("-Xms2G -Dname='my server' -Dpath=/opt/mc\\ srv", system="Linux"),
+            ["-Xms2G", "-Dname=my server", "-Dpath=/opt/mc srv"],
+        )
+        # Linux unbalanced quote falls back to .split()
+        self.assertEqual(
+            ServerController._split_java_args('-Xms2G -Dbad="unclosed', system="Linux"),
+            ["-Xms2G", '-Dbad="unclosed'],
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 short-path matching test")
+    def test_windows_short_long_path_cross_profile_match(self):
+        from utils import cluster_state as cs, process_guard as pg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1 = root / "servers" / "smp-one"
+            s2 = root / "servers" / "smp-two"
+            s1.mkdir(parents=True)
+            s2.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"MC_BASE_STATE_DIR": str(root / "state")}):
+                (cs.get_cluster_state_dir("smp-one") / "cluster_config.json").write_text(
+                    json.dumps({"server_dir": str(s1)}), encoding="utf-8"
+                )
+                (cs.get_cluster_state_dir("smp-two") / "cluster_config.json").write_text(
+                    json.dumps({"server_dir": str(s2)}), encoding="utf-8"
+                )
+                others = pg._other_profile_server_strs(str(s1.resolve()).lower())
+                cmd2_short = f'java -Xmx4G -jar "{s2 / "server.jar"}" nogui'.lower()
+                cmd2_long = f'java -Xmx4G -jar "{s2.resolve() / "server.jar"}" nogui'.lower()
+                self.assertTrue(pg._matches_other_profile(cmd2_short, others))
+                self.assertTrue(pg._matches_other_profile(cmd2_long, others))
 
     def test_playit_ui_status_and_systemd_tty_fallback(self):
         import mc_cli
@@ -479,53 +561,55 @@ class RemainingCoverageTests(unittest.TestCase):
             "results": {"playit": {"ok": False, "msg": "Needs sudo ('sudo systemctl start playit.service')"}},
             "addresses": {},
         }
-        with mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
-            tui.print_startup_summary(cfg, "crossplay", ["playit"], prov_fail, 12345, 2.5, "192.168.0.7", {})
-            out = tui._ANSI_RE.sub("", buf.getvalue())
-        self.assertIn("Not running (start failed)", out)
-        self.assertNotIn("Check Playit tunnel output", out)
+        with tempfile.TemporaryDirectory() as tmp_state, \
+             mock.patch.dict(os.environ, {"MC_BASE_STATE_DIR": tmp_state}):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+                tui.print_startup_summary(cfg, "crossplay", ["playit"], prov_fail, 12345, 2.5, "192.168.0.7", {})
+                out = tui._ANSI_RE.sub("", buf.getvalue())
+            self.assertIn("Not running (start failed)", out)
+            self.assertNotIn("Check Playit tunnel output", out)
 
-        # print_status_box shows Stopped vs Running explicitly
-        own = {"owner_name": "Shivam", "owner_id": "shivam-fedora", "epoch": 28, "transfer_state": "idle", "last_backup_file": "b.tar.gz"}
-        rt = {"running": True, "tcp_port_open": True, "udp_voicechat_open": True}
-        ts = {"connected": True, "ipv4": "100.72.65.38"}
-        with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_off:
-            tui.print_status_box(cfg, own, rt, ts, None, [], playit_running=False, playit_address="lr-mystical.tun.ply.gg")
-            out_off = tui._ANSI_RE.sub("", buf_off.getvalue())
-        self.assertIn("Stopped (lr-mystical.tun.ply.gg)", out_off)
+            # print_status_box shows Stopped vs Running explicitly
+            own = {"owner_name": "Shivam", "owner_id": "shivam-fedora", "epoch": 28, "transfer_state": "idle", "last_backup_file": "b.tar.gz"}
+            rt = {"running": True, "tcp_port_open": True, "udp_voicechat_open": True}
+            ts = {"connected": True, "ipv4": "100.72.65.38"}
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_off:
+                tui.print_status_box(cfg, own, rt, ts, None, [], playit_running=False, playit_address="lr-mystical.tun.ply.gg")
+                out_off = tui._ANSI_RE.sub("", buf_off.getvalue())
+            self.assertIn("Stopped (lr-mystical.tun.ply.gg)", out_off)
 
-        with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_on:
-            tui.print_status_box(cfg, own, rt, ts, None, [], playit_running=True, playit_address="lr-mystical.tun.ply.gg")
-            out_on = tui._ANSI_RE.sub("", buf_on.getvalue())
-        self.assertIn("Running (lr-mystical.tun.ply.gg)", out_on)
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as buf_on:
+                tui.print_status_box(cfg, own, rt, ts, None, [], playit_running=True, playit_address="lr-mystical.tun.ply.gg")
+                out_on = tui._ANSI_RE.sub("", buf_on.getvalue())
+            self.assertIn("Running (lr-mystical.tun.ply.gg)", out_on)
 
-        # TTY systemd stop helper invokes interactive sudo only when sudo -n cannot stop
-        calls = []
-        active = {"on": True}
+            # TTY systemd stop helper invokes interactive sudo only when sudo -n cannot stop
+            calls = []
+            active = {"on": True}
 
-        def fake_subproc(cmd, **_kwargs):
-            calls.append(cmd)
-            r = mock.Mock()
-            if cmd == ["sudo", "-n", "systemctl", "stop", "playit.service"]:
-                r.returncode = 1
-            elif cmd == ["sudo", "systemctl", "stop", "playit.service"]:
-                active["on"] = False
-                r.returncode = 0
-            else:
-                r.returncode = 0
-            return r
+            def fake_subproc(cmd, **_kwargs):
+                calls.append(cmd)
+                r = mock.Mock()
+                if cmd == ["sudo", "-n", "systemctl", "stop", "playit.service"]:
+                    r.returncode = 1
+                elif cmd == ["sudo", "systemctl", "stop", "playit.service"]:
+                    active["on"] = False
+                    r.returncode = 0
+                else:
+                    r.returncode = 0
+                return r
 
-        with mock.patch.object(mc_cli, "has_systemd_playit", return_value=True), \
-             mock.patch.object(mc_cli, "_systemd_playit_active", side_effect=lambda: active["on"]), \
-             mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=True), \
-             mock.patch.object(mc_cli.subprocess, "run", side_effect=fake_subproc), \
-             mock.patch("sys.stdout", io.StringIO()):
-            cleaned = mc_cli._stop_systemd_playit_if_needed()
-        self.assertTrue(cleaned)
-        self.assertEqual(calls, [
-            ["sudo", "-n", "systemctl", "stop", "playit.service"],
-            ["sudo", "systemctl", "stop", "playit.service"],
-        ])
+            with mock.patch.object(mc_cli, "has_systemd_playit", return_value=True), \
+                 mock.patch.object(mc_cli, "_systemd_playit_active", side_effect=lambda: active["on"]), \
+                 mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=True), \
+                 mock.patch.object(mc_cli.subprocess, "run", side_effect=fake_subproc), \
+                 mock.patch("sys.stdout", io.StringIO()):
+                cleaned = mc_cli._stop_systemd_playit_if_needed()
+            self.assertTrue(cleaned)
+            self.assertEqual(calls, [
+                ["sudo", "-n", "systemctl", "stop", "playit.service"],
+                ["sudo", "systemctl", "stop", "playit.service"],
+            ])
 
     def test_console_separate_window_launch_and_fallback(self):
         import mc_cli
@@ -546,44 +630,46 @@ class RemainingCoverageTests(unittest.TestCase):
             p.poll.return_value = 0
             return p
 
-        with mock.patch.object(mc_cli, "find_profile", return_value={"profile": "darkeeidea-smp"}):
-            built_cmd, _ = mc_cli._build_console_child_cmd(cfg)
-        self.assertIn("--server", built_cmd)
-        self.assertIn("--inline", built_cmd)
-        self.assertIn("--pause-on-stop", built_cmd)
+        with tempfile.TemporaryDirectory() as tmp_state, \
+             mock.patch.dict(os.environ, {"MC_BASE_STATE_DIR": tmp_state}):
+            with mock.patch.object(mc_cli, "find_profile", return_value={"profile": "darkeeidea-smp"}):
+                built_cmd, _ = mc_cli._build_console_child_cmd(cfg)
+            self.assertIn("--server", built_cmd)
+            self.assertIn("--inline", built_cmd)
+            self.assertIn("--pause-on-stop", built_cmd)
 
-        with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
-             mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
-             mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Done!"]})), \
-             mock.patch.object(cli_lifecycle, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
-             mock.patch.object(cli_lifecycle, "_is_windows", return_value=False), \
-             mock.patch.object(mc_cli.shutil, "which", side_effect=lambda b: "/usr/bin/ptyxis" if b == "ptyxis" else None), \
-             mock.patch.object(mc_cli.subprocess, "Popen", side_effect=fake_popen), \
-             mock.patch.object(mc_cli.time, "sleep", return_value=None), \
-             mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
-            rc = mc_cli.cmd_win_console(cfg, force_window=True)
+            with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
+                 mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
+                 mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Done!"]})), \
+                 mock.patch.object(cli_lifecycle, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
+                 mock.patch.object(cli_lifecycle, "_is_windows", return_value=False), \
+                 mock.patch.object(mc_cli.shutil, "which", side_effect=lambda b: "/usr/bin/ptyxis" if b == "ptyxis" else None), \
+                 mock.patch.object(mc_cli.subprocess, "Popen", side_effect=fake_popen), \
+                 mock.patch.object(mc_cli.time, "sleep", return_value=None), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+                rc = mc_cli.cmd_win_console(cfg, force_window=True)
 
-        self.assertEqual(rc, 0)
-        self.assertIn("Opened Minecraft console in a new window", buf.getvalue())
-        self.assertEqual(len(launched), 1)
-        self.assertEqual(launched[0][:5], ["/usr/bin/ptyxis", "--new-window", "-T", "Minecraft Console (darkeeidea-smp)", "--"])
-        self.assertEqual(launched[0][5:], built_cmd)
+            self.assertEqual(rc, 0)
+            self.assertIn("Opened Minecraft console in a new window", buf.getvalue())
+            self.assertEqual(len(launched), 1)
+            self.assertEqual(launched[0][:5], ["/usr/bin/ptyxis", "--new-window", "-T", "Minecraft Console (darkeeidea-smp)", "--"])
+            self.assertEqual(launched[0][5:], built_cmd)
 
-        # Fallback inline when no GUI terminal emulator exists
-        with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
-             mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
-             mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Server ready"]})), \
-             mock.patch.object(cli_lifecycle, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
-             mock.patch.object(cli_lifecycle, "_is_windows", return_value=False), \
-             mock.patch.object(mc_cli.shutil, "which", return_value=None), \
-             mock.patch("sys.stdin", io.StringIO(".detach\n")), \
-             mock.patch("sys.stdout", new_callable=io.StringIO) as buf_fb:
-            rc_fb = mc_cli.cmd_win_console(cfg, force_window=True)
+            # Fallback inline when no GUI terminal emulator exists
+            with mock.patch.object(mc_cli, "is_console_allowed", return_value=True), \
+                 mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
+                 mock.patch.object(mc_cli, "_local_get", return_value=(200, {"running": True, "logs": ["Server ready"]})), \
+                 mock.patch.object(cli_lifecycle, "_build_console_child_cmd", return_value=(built_cmd, dict(os.environ))), \
+                 mock.patch.object(cli_lifecycle, "_is_windows", return_value=False), \
+                 mock.patch.object(mc_cli.shutil, "which", return_value=None), \
+                 mock.patch("sys.stdin", io.StringIO(".detach\n")), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as buf_fb:
+                rc_fb = mc_cli.cmd_win_console(cfg, force_window=True)
 
-        self.assertEqual(rc_fb, 0)
-        self.assertIn("Could not open separate console window", buf_fb.getvalue())
-        self.assertIn("Server ready", buf_fb.getvalue())
-        self.assertIn("Detached from console", buf_fb.getvalue())
+            self.assertEqual(rc_fb, 0)
+            self.assertIn("Could not open separate console window", buf_fb.getvalue())
+            self.assertIn("Server ready", buf_fb.getvalue())
+            self.assertIn("Detached from console", buf_fb.getvalue())
 
     def test_differential_backup_all_pruning_and_restore(self):
         import tarfile

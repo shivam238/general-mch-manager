@@ -641,8 +641,18 @@ def _rollback_sync_paths(
                         same = False
                 if not orig.exists() or same:
                     hop.parent.mkdir(parents=True, exist_ok=True)
-                    orig.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(dst), str(hop))
+                    # Prune now-empty renamed-case parent dirs before recreating orig.parent so NTFS adopts original casing.
+                    dst_parent = dst.parent
+                    while dst_parent != root and dst_parent.is_dir():
+                        try:
+                            if any(dst_parent.iterdir()):
+                                break
+                            dst_parent.rmdir()
+                            dst_parent = dst_parent.parent
+                        except OSError:
+                            break
+                    orig.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(hop), str(orig))
         except Exception as rn_err:
             rollback_errors.append(f"revert rename {to_rel.as_posix()} -> {fr_rel.as_posix()}: {rn_err}")
@@ -823,16 +833,8 @@ def apply_staged_sync(
                 rb_dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(dest), str(rb_dest))
 
-        # 3. Move staged files into destination
-        for item in plan["to_download"]:
-            rel_p = validate_rel_posix(item["path"])
-            src = files_stage / rel_p
-            dest = root / rel_p
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
-
-        # 3b. Two-phase case-only renames: hop ALL sources out first so empty parent dirs (e.g. Config/ -> config/)
-        # get removed before recreating destinations on case-insensitive filesystems like NTFS.
+        # 3a. Hop case-only renames out & prune old-cased empty folders BEFORE placing downloaded/renamed files
+        # so mixed case-rename + new files in the same folder adopt the new directory casing on NTFS.
         hopped_renames: list[tuple[Path, Path]] = []
         for fr_rel, to_rel in rename_pairs:
             src_r = root / fr_rel
@@ -851,6 +853,14 @@ def apply_staged_sync(
                     parent_r = parent_r.parent
                 except OSError:
                     break
+
+        # 3b. Move staged files & finish case-only renames into destination
+        for item in plan["to_download"]:
+            rel_p = validate_rel_posix(item["path"])
+            src = files_stage / rel_p
+            dest = root / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dest))
         for hop_r, dst_r in hopped_renames:
             dst_r.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(hop_r), str(dst_r))

@@ -490,7 +490,9 @@ export class ClusterLockDO extends DurableObject {
       const phase = String(body.phase || "starting").trim();
       const detail = String(body.detail || "").trim().slice(0, 140);
       const reqLease = String(body.lease_id || "").trim().slice(0, 64);
-      const ttlMs = Math.max(15000, Math.min(1800000, Number(body.ttl_s || 1200) * 1000));
+      const rawTtl = Number(body.ttl_s != null ? body.ttl_s : 1200);
+      const safeTtlSec = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 1200;
+      const ttlMs = Math.max(15000, Math.min(1800000, safeTtlSec * 1000));
       if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
 
       if (phase !== "handover" && state.mc_state === "running" && state.owner_id && state.owner_id !== reqId) {

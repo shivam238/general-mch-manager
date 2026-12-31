@@ -174,7 +174,10 @@ def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> di
                 if attempt == 2:
                     raise RuntimeError(f"S3 list ({prefix}) failed: {exc}") from exc
             time.sleep(0.4 * (attempt + 1))
-        root = ET.fromstring(r.content)
+        try:
+            root = ET.fromstring(r.content)
+        except ET.ParseError as exc:
+            raise RuntimeError(f"S3 list ({prefix}) returned invalid XML: {exc}") from exc
         next_tok = ""
         is_trunc = False
         for child in root:
@@ -289,13 +292,19 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
                 etag = ""
                 for attempt in range(3):
                     p_url, p_hdrs = _sign_s3_headers(s3, "PUT", key, query_params=qp, payload_sha256=c_sha)
-                    r_p = sess.put(p_url, data=chunk, headers=p_hdrs, timeout=180.0)
-                    if r_p.status_code in (200, 201):
-                        etag = str(r_p.headers.get("ETag") or "").strip()
-                        break
-                    if attempt == 2:
-                        raise RuntimeError(f"S3 UploadPart failed for {key} part {part_num} (HTTP {r_p.status_code})")
-                    time.sleep(1.0)
+                    try:
+                        r_p = sess.put(p_url, data=chunk, headers=p_hdrs, timeout=180.0)
+                        if r_p.status_code in (200, 201):
+                            etag = str(r_p.headers.get("ETag") or "").strip()
+                            break
+                        if r_p.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
+                            raise RuntimeError(f"S3 UploadPart failed for {key} part {part_num} (HTTP {r_p.status_code})")
+                    except Exception as exc:
+                        if isinstance(exc, RuntimeError) and f"S3 UploadPart failed for {key}" in str(exc):
+                            raise
+                        if attempt == 2:
+                            raise RuntimeError(f"S3 UploadPart failed for {key} part {part_num}: {exc}") from exc
+                    time.sleep(0.4 * (attempt + 1))
                 if not etag:
                     raise RuntimeError(f"S3 UploadPart missing ETag for {key} part {part_num}")
                 parts_xml.append(f"<Part><PartNumber>{part_num}</PartNumber><ETag>{_xml_escape(etag)}</ETag></Part>")

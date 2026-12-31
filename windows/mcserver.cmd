@@ -40,11 +40,17 @@ if not exist "%MCH_REPO%\update.bat" goto run_cli
 call :collect_tail %*
 set "PMW_TMP=%TEMP%\pmw-cli-update-%RANDOM%%RANDOM%.bat"
 copy /y "%MCH_REPO%\update.bat" "%PMW_TMP%" >nul
-call "%PMW_TMP%" --no-pause%PMW_TAIL% & del /q "%PMW_TMP%" 2>nul & exit /b
+call "%PMW_TMP%" --no-pause%PMW_TAIL%
+set "PMW_RC=%ERRORLEVEL%"
+del /q "%PMW_TMP%" 2>nul
+exit /b %PMW_RC%
 
 :self_uninstall
 if not exist "%MCH_REPO%\windows\uninstall-mch-manager.bat" goto run_cli
 call :collect_tail %*
 set "PMW_TMP=%TEMP%\pmw-cli-uninstall-%RANDOM%%RANDOM%.bat"
 copy /y "%MCH_REPO%\windows\uninstall-mch-manager.bat" "%PMW_TMP%" >nul
-call "%PMW_TMP%" --no-pause%PMW_TAIL% & del /q "%PMW_TMP%" 2>nul & exit /b
+call "%PMW_TMP%" --no-pause%PMW_TAIL%
+set "PMW_RC=%ERRORLEVEL%"
+del /q "%PMW_TMP%" 2>nul
+exit /b %PMW_RC%

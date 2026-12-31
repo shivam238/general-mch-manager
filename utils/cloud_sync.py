@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 try:
     import requests
@@ -86,7 +86,8 @@ def _scoped_blob(cfg: dict[str, Any], rel_blob: str) -> str:
 
 def _blob_url(sas_container_url: str, blob_name: str, extra_query: str = "") -> str:
     parsed = urlparse(str(sas_container_url).strip())
-    base_path = parsed.path.rstrip("/") + "/" + blob_name.lstrip("/")
+    encoded_blob = quote(blob_name.lstrip("/"), safe="/-_.~")
+    base_path = parsed.path.rstrip("/") + "/" + encoded_blob
     q = parsed.query
     if extra_query:
         q = f"{q}&{extra_query}" if q else extra_query
@@ -568,17 +569,25 @@ def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int
             block_ids.append(b64_id)
             b_url = _blob_url(sas_url, blob_name, f"comp=block&blockid={requests.utils.quote(b64_id, safe='')}")
             for attempt in range(3):
-                r = sess.put(
-                    b_url,
-                    data=chunk,
-                    headers={"x-ms-version": AZURE_API_VERSION},
-                    timeout=180.0,
-                )
-                if r.status_code in (200, 201):
-                    break
-                if attempt == 2:
-                    raise RuntimeError(f"Put Block failed for {blob_name} chunk {idx} (HTTP {r.status_code})")
-                time.sleep(1.0)
+                try:
+                    r = sess.put(
+                        b_url,
+                        data=chunk,
+                        headers={"x-ms-version": AZURE_API_VERSION},
+                        timeout=180.0,
+                    )
+                    if r.status_code in (200, 201):
+                        break
+                    if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                        raise RuntimeError(f"Put Block failed for {blob_name} chunk {idx} (HTTP {r.status_code})")
+                except Exception as exc:
+                    if isinstance(exc, RuntimeError) and f"Put Block failed for {blob_name}" in str(exc):
+                        raise
+                    if attempt == 2:
+                        raise RuntimeError(
+                            f"Put Block failed for {blob_name} chunk {idx}: {_short_network_error(exc)}"
+                        ) from exc
+                time.sleep(0.4 * (attempt + 1))
             idx += 1
 
     xml_parts = ["<?xml version='1.0' encoding='utf-8'?><BlockList>"]
@@ -586,14 +595,25 @@ def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int
         xml_parts.append(f"<Latest>{bid}</Latest>")
     xml_parts.append("</BlockList>")
     list_url = _blob_url(sas_url, blob_name, "comp=blocklist")
-    r_fin = sess.put(
-        list_url,
-        data="".join(xml_parts).encode("utf-8"),
-        headers={"x-ms-version": AZURE_API_VERSION, "Content-Type": "application/xml"},
-        timeout=60.0,
-    )
-    if r_fin.status_code not in (200, 201):
-        raise RuntimeError(f"Put Block List failed for {blob_name} (HTTP {r_fin.status_code}): {r_fin.text[:200]}")
+    blocklist_bytes = "".join(xml_parts).encode("utf-8")
+    for attempt in range(3):
+        try:
+            r_fin = sess.put(
+                list_url,
+                data=blocklist_bytes,
+                headers={"x-ms-version": AZURE_API_VERSION, "Content-Type": "application/xml"},
+                timeout=60.0,
+            )
+            if r_fin.status_code in (200, 201):
+                return
+            if r_fin.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                raise RuntimeError(f"Put Block List failed for {blob_name} (HTTP {r_fin.status_code}): {r_fin.text[:200]}")
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and f"Put Block List failed for {blob_name}" in str(exc):
+                raise
+            if attempt == 2:
+                raise RuntimeError(f"Put Block List failed for {blob_name}: {_short_network_error(exc)}") from exc
+        time.sleep(0.4 * (attempt + 1))
 
 
 def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, dict[str, Any]]:

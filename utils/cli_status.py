@@ -278,7 +278,8 @@ def cmd_servers() -> int:
         mc_port = int(pcfg.get("mc_port") or 25565)
         running = _profile_running(pcfg) if pcfg.get("server_dir") else False
         mc_state = "Running" if running else ("Paused" if str(pown.get("mc_state") or "") == "paused" else "Stopped")
-        up, _ = c._ping_agent(ag_port)
+        st_dir = item.get("state_dir")
+        up = _agent_alive_dir(pcfg, Path(st_dir)) if st_dir else c._ping_agent(ag_port)[0]
         rows.append((
             bool(item.get("active")),
             str(item["profile"]),
@@ -375,19 +376,22 @@ def cmd_server_remove(rest: list[str]) -> int:
         return 2
     target = rest[0].strip()
     hit = c.find_profile(target)
-    hit_token: str | None = None
     if hit and hit.get("state_dir"):
-        try:
-            hit_token = c.get_or_create_local_token(Path(hit["state_dir"]))
-        except Exception:
-            hit_token = None
-    ok, msg = c.remove_server_profile(target, running_check_fn=_profile_running)
-    if ok and hit:
         hcfg = hit.get("config") or {}
-        if hcfg and _agent_alive_dir(hcfg, Path(hit["state_dir"])):
+        if hcfg and _profile_running(hcfg):
+            print(f"[FAIL] Minecraft is currently running on profile '{hit['profile']}'. Stop it first ('mcserver --server {hit['profile']} off').", file=sys.stderr)
+            return 1
+        hdir = Path(hit["state_dir"])
+        if hcfg and _agent_alive_dir(hcfg, hdir):
             try:
-                c._local_post(hcfg, "/v1/local/agent-shutdown", {}, timeout=2.0, token=hit_token)
+                hit_token = c.get_or_create_local_token(hdir)
+                code_sd, data_sd = c._local_post(hcfg, "/v1/local/agent-shutdown", {}, timeout=3.0, token=hit_token)
+                if code_sd == 200 and data_sd.get("ok"):
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and _agent_alive_dir(hcfg, hdir):
+                        time.sleep(0.1)
             except Exception:
                 pass
+    ok, msg = c.remove_server_profile(target, running_check_fn=_profile_running)
     print(f"[{' OK ' if ok else 'FAIL'}] {msg}", file=(sys.stdout if ok else sys.stderr))
     return 0 if ok else 1

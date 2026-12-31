@@ -960,7 +960,8 @@ def peer_endpoints(cfg: dict[str, Any], peer_id: str) -> list[str]:
     ts_ip = str(row.get("tailscale_ip") or "").strip()
     port = int(row.get("port") or cfg.get("agent_port") or DEFAULT_AGENT_PORT)
     if ts_ip:
-        cand = f"{ts_ip}:{port}"
+        host_part = f"[{ts_ip}]" if (":" in ts_ip and not ts_ip.startswith("[")) else ts_ip
+        cand = f"{host_part}:{port}"
         if cand not in endpoints:
             endpoints.append(cand)
     lan_ip = str(row.get("lan_ip") or "").strip()

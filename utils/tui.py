@@ -279,7 +279,21 @@ def read_key(timeout: float | None = None) -> str:
                 if not r3:
                     return "ESC"
                 b3 = os.read(fd, 1)
-                return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}.get(b3, "")
+                if b3 in (b"A", b"B", b"C", b"D"):
+                    return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}[b3]
+                # Drain multi-byte CSI tail (e.g. Delete '\x1b[3~', Ctrl+Arrow '\x1b[1;5C') so trailing chars never leak
+                if b2 == b"[":
+                    cur_b = b3
+                    for _ in range(12):
+                        if 0x40 <= cur_b[0] <= 0x7E:
+                            break
+                        r_tail, _, _ = select.select([fd], [], [], 0.02)
+                        if not r_tail:
+                            break
+                        cur_b = os.read(fd, 1)
+                        if not cur_b:
+                            break
+                return ""
             return "ESC"
         if b1 in (b"\x7f", b"\x08"):
             return "BACKSPACE"

@@ -363,7 +363,15 @@ def _query_minecraft_srv_record(host: str, timeout: float = 0.8) -> tuple[int | 
     if not clean or _IPV4_RE.match(clean):
         return None, ""
     qname = f"_minecraft._tcp.{clean}"
-    wire_name = b"".join(bytes([len(p)]) + p.encode("ascii", errors="ignore") for p in qname.split(".") if p) + b"\x00"
+    wire_parts: list[bytes] = []
+    for p in qname.split("."):
+        if not p:
+            continue
+        enc = p.encode("ascii", errors="ignore")
+        if not (1 <= len(enc) <= 63):
+            return None, ""
+        wire_parts.append(bytes([len(enc)]) + enc)
+    wire_name = b"".join(wire_parts) + b"\x00"
     txid = random.randint(1, 0xFFFF)
     pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + wire_name + struct.pack("!HH", 33, 1)
 
@@ -512,11 +520,15 @@ def other_profiles_using_playit(exclude_state_dir: str | Path | None = None) -> 
             continue
         if st_mc == "paused":
             return True
+        try:
+            other_port = int(pcfg.get("mc_port") or 25565)
+        except (TypeError, ValueError):
+            other_port = 25565
         rt = inspect_minecraft_runtime(
             str(pcfg.get("server_dir") or ""),
             server_jar=str(pcfg.get("server_jar") or "fabric-server-launch.jar"),
             tmux_session=str(pcfg.get("tmux_session") or ""),
-            mc_port=int(pcfg.get("mc_port") or 25565),
+            mc_port=other_port,
         )
         if rt.get("running"):
             return True
@@ -617,8 +629,12 @@ class WindowsProviderManager:
         threading.Thread(target=_reader, daemon=True).start()
         time.sleep(1.5)
         if proc.poll() is not None:
+            with self._lock:
+                if self.playit_proc is proc:
+                    self.playit_proc = None
             return False, f"Playit exited immediately (code {proc.returncode}). Run 'playit' once interactively to claim/link your agent."
-        addr = self.playit_address or fallback_addr or "Check Playit dashboard / output"
+        with self._lock:
+            addr = self.playit_address or fallback_addr or "Check Playit dashboard / output"
         return True, f"Playit active ({addr})"
 
     def stop_playit(self, *, keep_if_shared: bool = True) -> tuple[bool, str]:
@@ -670,11 +686,17 @@ class WindowsProviderManager:
             return False, f"Relay SSH key not found: {key_path}"
 
         mc_port = int(cfg.get("mc_port") or 25565)
-        remote_target = f"{relay.get('user', 'azureuser')}@{relay['host']}"
+        relay_host = str(relay["host"]).strip()
+        relay_user = str(relay.get("user") or "azureuser").strip()
+        if not relay_host or relay_host.startswith("-") or any(ch.isspace() for ch in relay_host):
+            return False, f"Invalid relay_ssh host: {relay_host!r}"
+        if not relay_user or relay_user.startswith("-") or any(ch.isspace() for ch in relay_user):
+            return False, f"Invalid relay_ssh user: {relay_user!r}"
+        remote_target = f"{relay_user}@{relay_host}"
         remote_port = int(relay.get("remote_port") or mc_port)
         with self._lock:
             if self.relay_proc is not None and self.relay_proc.poll() is None:
-                return True, f"{relay['host']}:{remote_port}"
+                return True, f"{relay_host}:{remote_port}"
 
         ssh_bin = shutil.which("ssh") or str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe")
         if not Path(ssh_bin).is_file() and not shutil.which(ssh_bin):
@@ -689,6 +711,7 @@ class WindowsProviderManager:
             "-o", "ServerAliveCountMax=3",
             "-N",
             "-R", f"0.0.0.0:{remote_port}:127.0.0.1:{mc_port}",
+            "--",
             remote_target,
         ]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -703,9 +726,31 @@ class WindowsProviderManager:
         except Exception as e:
             return False, f"Failed to start SSH relay: {e}"
 
+        from collections import deque
+        stderr_tail: deque[str] = deque(maxlen=25)
+
+        def _drain_relay_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                for raw_ln in iter(proc.stderr.readline, b""):
+                    stderr_tail.append(raw_ln.decode("utf-8", errors="replace").rstrip())
+                    if proc.poll() is not None and not raw_ln:
+                        break
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        err_th = threading.Thread(target=_drain_relay_stderr, daemon=True)
+        err_th.start()
         time.sleep(2.0)
         if proc.poll() is not None:
-            err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()
+            err_th.join(timeout=1.0)
+            err = "\n".join(stderr_tail).strip()
             return False, f"SSH relay exited (code {proc.returncode}): {err}"
 
         with self._lock:
@@ -741,7 +786,9 @@ class WindowsProviderManager:
         def _do_playit() -> tuple[bool, str, str]:
             if want_playit:
                 ok, msg = self.start_playit(cfg)
-                return ok, msg, self.playit_address
+                with self._lock:
+                    cur_addr = self.playit_address
+                return ok, msg, cur_addr
             return self.stop_playit() + ("",)
 
         def _do_relay() -> tuple[bool, str]:
@@ -810,13 +857,17 @@ class WindowsProviderManager:
         ts = collect_tailscale_info()
         mc_port = int(cfg.get("mc_port") or 25565)
         vc_port = int(cfg.get("voicechat_port") or 24454)
-        playit_running = (self.playit_proc is not None and self.playit_proc.poll() is None) or (
+        with self._lock:
+            pl_proc = self.playit_proc
+            pl_addr = self.playit_address
+            rl_proc = self.relay_proc
+        playit_running = (pl_proc is not None and pl_proc.poll() is None) or (
             has_systemd_playit() and _systemd_playit_active()
         )
-        relay_running = self.relay_proc is not None and self.relay_proc.poll() is None
+        relay_running = rl_proc is not None and rl_proc.poll() is None
         return {
             "playit_running": playit_running,
-            "playit_address": self.playit_address or (cfg.get("providers") or {}).get("playit_address", ""),
+            "playit_address": pl_addr or (cfg.get("providers") or {}).get("playit_address", ""),
             "tailscale": ts,
             "relay_running": relay_running,
             "ports": {

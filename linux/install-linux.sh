@@ -275,23 +275,24 @@ fi
 # 6. Write initial portable cluster_config.json if absent
 CFG_PATH="$STATE_BASE/cluster_config.json"
 if [[ ! -f "$CFG_PATH" ]]; then
-    python3 - <<PY
-import json
+    python3 - "$NODE_ID" "$NODE_NAME" "$SMP_ROOT" "$SERVER_DIR" "$BACKUPS_DIR" "$AGENT_PORT" "$JAVA_BIN" "$CFG_PATH" <<'PY'
+import json, sys
 from pathlib import Path
+node_id, node_name, smp_root, server_dir, backups_dir, agent_port, java_bin, cfg_path = sys.argv[1:9]
 cfg = {
     "enabled": False,
     "cluster_id": "my-smp",
-    "node_id": "$NODE_ID",
-    "node_name": "$NODE_NAME",
-    "smp_root": "$SMP_ROOT",
-    "server_dir": "$SERVER_DIR",
-    "backups_dir": "$BACKUPS_DIR",
+    "node_id": node_id,
+    "node_name": node_name,
+    "smp_root": smp_root,
+    "server_dir": server_dir,
+    "backups_dir": backups_dir,
     "server_jar": "server.jar",
     "tmux_session": "",
     "mc_port": 25565,
     "voicechat_port": 24454,
-    "agent_port": int($AGENT_PORT),
-    "java_bin": "$JAVA_BIN",
+    "agent_port": int(agent_port),
+    "java_bin": java_bin,
     "min_ram": "2G",
     "max_ram": "4G",
     "backup_retention": 10,
@@ -300,7 +301,7 @@ cfg = {
     "peers": {},
     "providers": {},
 }
-Path("$CFG_PATH").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+Path(cfg_path).write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 PY
     echo "[ OK  ] Initialized portable cluster_config.json."
 fi

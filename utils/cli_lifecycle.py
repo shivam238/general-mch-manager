@@ -55,7 +55,10 @@ def _prompt_providers() -> list[str] | None:
     print("  [4] Azure / SSH Relay (requires local relay_ssh config)")
     print("  [5] Full (playit, tailscale, azure)")
     print("  Or type names comma-separated (e.g. playit,tailscale)")
-    raw = input("Providers [1 / playit,tailscale]: ").strip() or "1"
+    try:
+        raw = input("Providers [1 / playit,tailscale]: ").strip() or "1"
+    except EOFError:
+        return None
     mapping = {
         "1": ["playit", "tailscale"],
         "2": ["playit"],
@@ -66,7 +69,11 @@ def _prompt_providers() -> list[str] | None:
     if raw in mapping:
         return list(mapping[raw])
     toks = [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]
-    return _normalize_providers(toks)
+    try:
+        return _normalize_providers(toks)
+    except ValueError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return None
 
 
 def _prompt_mode_and_providers() -> tuple[str, list[str]] | None:
@@ -87,7 +94,10 @@ def _prompt_mode_and_providers() -> tuple[str, list[str]] | None:
     print("\nSelect hosting mode:")
     print("  [1] Local (LAN / localhost)")
     print("  [2] Crossplay (Public / Tailscale / Playit)")
-    choice = input("Choose [1/2] (default 1): ").strip() or "1"
+    try:
+        choice = input("Choose [1/2] (default 1): ").strip() or "1"
+    except EOFError:
+        return None
     if choice == "1":
         return "local", []
     provs = _prompt_providers()
@@ -658,7 +668,10 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                     print("[WARN] Minecraft stopped safely, but playit.service is still running (personal Tailscale preserved).")
 
         if (was_running or was_paused) and not skip_backup_prompt and os.environ.get("MCSERVER_SKIP_BACKUP_PROMPT", "0") != "1" and c.sys.stdin.isatty():
-            ans = input("Create verified local backup (changes-only)? [y/N] (default N): ").strip().upper() or "N"
+            try:
+                ans = input("Create verified local backup (changes-only)? [y/N] (default N): ").strip().upper() or "N"
+            except EOFError:
+                ans = "N"
             if ans == "Y":
                 print("Creating verified backup...")
                 b_code, b_resp = c._local_post(cfg, "/v1/local/backup", {"mode": "diff"}, timeout=600.0)
@@ -807,7 +820,10 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
                 extra = ""
             cid_tag = f", cluster={arc['cluster_id']}" if arc.get("cluster_id") else ", legacy-untagged"
             print(f"  [{idx:2d}] [{kind_lbl}] {arc['name']} ({arc['size_mb']} MB, {badge}{cid_tag}{extra})")
-        pick = input("Choose backup number to restore (or Enter to cancel): ").strip()
+        try:
+            pick = input("Choose backup number to restore (or Enter to cancel): ").strip()
+        except EOFError:
+            pick = ""
         if not pick:
             print("Restore cancelled.")
             return 0
@@ -833,7 +849,10 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            ans = input(f"Restore legacy backup '{target.name}' into '{cfg['server_dir']}'? [y/N]: ").strip().lower()
+            try:
+                ans = input(f"Restore legacy backup '{target.name}' into '{cfg['server_dir']}'? [y/N]: ").strip().lower()
+            except EOFError:
+                ans = ""
             if ans not in ("y", "yes"):
                 print("Restore cancelled.")
                 return 0
@@ -1299,19 +1318,12 @@ def _run_maintenance_script(
     args: list[str] | None = None,
     replace_process: bool = True,
 ) -> int:
-    c = _cli()
-    rt = c.inspect_minecraft_runtime(
-        cfg.get("server_dir", ""),
-        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
-        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
-        mc_port=int(cfg.get("mc_port", 25565)),
-    )
-    if rt["running"]:
-        print(f"[FAIL] Minecraft is currently running. Run 'mcserver off' first before {action_gerund}.", file=sys.stderr)
-        return 1
-    own = c.load_ownership(cfg)
-    if str(own.get("mc_state") or "") == "paused":
-        print(f"[FAIL] Server is currently paused with providers active. Run 'mcserver off' first before {action_gerund}.", file=sys.stderr)
+    if _any_local_mc_running(cfg):
+        print(
+            f"[FAIL] Minecraft server is currently running or paused on a local profile. "
+            f"Run 'mcserver off' first before {action_gerund}.",
+            file=sys.stderr,
+        )
         return 1
     repo = _resolve_installed_repo_root()
     script = repo / (win_rel if _is_windows() else linux_rel)
@@ -1797,8 +1809,7 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
                 c.cmd_status(cur_cfg, brief=False, watch=True)
                 _pause_before_menu()
             elif choice == "handover":
-                c.ensure_local_agent(cur_cfg)
-                ok_h, msg_h, _ = c.perform_handover_to_me(
+                ok_h, msg_h, _ = c.run_handover_and_sync_cloud(
                     cur_cfg,
                     progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
                 )

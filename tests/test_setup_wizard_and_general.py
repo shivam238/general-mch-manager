@@ -155,7 +155,9 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
                 r.returncode, r.stdout, r.stderr = 0, "", ""
             return r
 
-        with mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
+        with tempfile.TemporaryDirectory() as tmp_state, \
+             mock.patch.dict(os.environ, {"MC_BASE_STATE_DIR": tmp_state}), \
+             mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
              mock.patch.object(providers_win, "_systemd_playit_active", side_effect=lambda: active_state["running"]), \
              mock.patch.object(providers_win.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(providers_win.shutil, "which", return_value="/usr/bin/playit"):

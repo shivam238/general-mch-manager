@@ -1,13 +1,14 @@
 from pathlib import Path
 from typing import Any, Optional
 import os
+import platform
+import re
+import shlex
 import shutil
 import signal
 import subprocess
 import threading
-import platform
 import time
-import re
 from collections import deque
 
 class ServerController:
@@ -45,6 +46,62 @@ class ServerController:
     def is_running(self):
         return self.proc is not None and self.proc.poll() is None
 
+    @staticmethod
+    def _split_windows_args(raw_args: str) -> list[str]:
+        """Parse Windows command-line style JVM arguments (preserves backslashes, handles quotes/spaces)."""
+        s = str(raw_args or "")
+        args: list[str] = []
+        i = 0
+        n = len(s)
+        while i < n:
+            while i < n and s[i] in " \t\r\n":
+                i += 1
+            if i >= n:
+                break
+            buf: list[str] = []
+            in_quotes = False
+            while i < n:
+                ch = s[i]
+                if not in_quotes and ch in " \t\r\n":
+                    break
+                if ch == "\\":
+                    bs_start = i
+                    while i < n and s[i] == "\\":
+                        i += 1
+                    bs_count = i - bs_start
+                    if i < n and s[i] == '"':
+                        buf.append("\\" * (bs_count // 2))
+                        if bs_count % 2 == 1:
+                            buf.append('"')
+                            i += 1
+                        else:
+                            in_quotes = not in_quotes
+                            i += 1
+                    else:
+                        buf.append("\\" * bs_count)
+                    continue
+                if ch == '"':
+                    in_quotes = not in_quotes
+                    i += 1
+                    continue
+                buf.append(ch)
+                i += 1
+            args.append("".join(buf))
+        return args
+
+    @classmethod
+    def _split_java_args(cls, java_args: str, *, system: str | None = None) -> list[str]:
+        raw = str(java_args or "")
+        if not raw.strip():
+            return []
+        target_sys = system if system is not None else platform.system()
+        if target_sys == "Windows":
+            return cls._split_windows_args(raw)
+        try:
+            return shlex.split(raw)
+        except ValueError:
+            return raw.split()
+
     def start(self, server_dir, jar_name, java_args, shared_dir=None, java_bin=""):
         if self.is_running(): return False, "Already running"
         
@@ -53,8 +110,7 @@ class ServerController:
         if eula_file.is_file():
             try:
                 for ln in eula_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    low = ln.strip().lower()
-                    if low.startswith("eula=") and low.split("=", 1)[1].strip() == "false":
+                    if re.match(r"^\s*eula\s*=\s*false\s*(?:#.*)?$", ln, re.IGNORECASE):
                         return False, "Minecraft EULA is set to false in eula.txt (review https://aka.ms/MinecraftEULA and set eula=true)."
             except OSError:
                 pass
@@ -86,7 +142,8 @@ class ServerController:
             if jar_file is None:
                 return False, f"Server jar not found in {server_path}. Set correct 'server_jar' in Options."
             resolved_java = self._resolve_java_binary(java_bin=java_bin)
-            cmd = [resolved_java] + java_args.split() + ["-jar", jar_file.name, "nogui"]
+            parsed_args = self._split_java_args(java_args, system=system)
+            cmd = [resolved_java] + parsed_args + ["-jar", jar_file.name, "nogui"]
 
         try:
             with self.state_lock:
@@ -147,12 +204,18 @@ class ServerController:
                             # Retry loop to handle Windows file lock contention with Syncthing
                             max_retries = 3 if is_windows else 2
                             for attempt in range(max_retries):
+                                tmp_console = console_file.with_name(f".remote_console.tmp.{os.getpid()}")
                                 try:
-                                    with open(str(console_file), "w", encoding="utf-8", errors="replace") as f:
+                                    with open(str(tmp_console), "w", encoding="utf-8", errors="replace") as f:
                                         # Use compact JSON (no indent) to reduce file size and write time
                                         json.dump({"logs": lines}, f, ensure_ascii=False, separators=(',', ':'))
+                                    os.replace(tmp_console, console_file)
                                     break
                                 except (PermissionError, OSError):
+                                    try:
+                                        tmp_console.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
                                     if attempt < max_retries - 1:
                                         time.sleep(0.2 if is_windows else 0.1)
                         except Exception:
@@ -162,6 +225,7 @@ class ServerController:
 
             return True, "Server started"
         except Exception as e:
+            self._mark_failed_start()
             return False, str(e)
 
     @staticmethod
@@ -392,8 +456,9 @@ class ServerController:
         if proc is None:
             return True
 
-        self.send_command("save-all")
-        time.sleep(2)
+        if proc.poll() is None:
+            self.send_command("save-all")
+            time.sleep(2)
 
         try:
             if (stdin := proc.stdin) is not None:
@@ -578,8 +643,14 @@ class ServerController:
                 e["updated_at"] = time.time()
 
     def get_logs(self, n=50):
+        try:
+            n_val = int(n)
+        except (TypeError, ValueError):
+            n_val = 50
+        if n_val <= 0:
+            return []
         with self.log_lock:
-            return list(self.logs)[-n:]
+            return list(self.logs)[-n_val:]
 
     def clear_logs(self):
         with self.log_lock:

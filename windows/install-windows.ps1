@@ -507,7 +507,7 @@ if (Test-Path -LiteralPath $iconFile) {
             $launchCmd = Join-Path $binDir 'passmyworld-launch.cmd'
             if (Test-Path -LiteralPath $launchCmd) {
                 $lnk.TargetPath = "cmd.exe"
-                $lnk.Arguments = "/k `"$launchCmd`""
+                $lnk.Arguments = "/c `"$launchCmd`""
             } else {
                 $lnk.TargetPath = "cmd.exe"
                 $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"
@@ -521,12 +521,20 @@ if (Test-Path -LiteralPath $iconFile) {
 }
 [System.IO.File]::WriteAllText((Join-Path $installBase "python_path.txt"), $pythonExe, (New-Object System.Text.UTF8Encoding($false)))
 
-$userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+$envKey = Get-Item 'HKCU:\Environment'
+$userPath = $envKey.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
 if (-not $userPath) { $userPath = "" }
-$parts = $userPath -split ";" | Where-Object { $_ -and ($_.Trim() -ne "") }
-if ($parts -notcontains $binDir) {
+$parts = @($userPath -split ";" | Where-Object { $_ -and ($_.Trim() -ne "") })
+$hasBin = $false
+foreach ($p in $parts) {
+    if ([Environment]::ExpandEnvironmentVariables($p).TrimEnd('\') -ieq $binDir.TrimEnd('\')) {
+        $hasBin = $true
+        break
+    }
+}
+if (-not $hasBin) {
     $newPath = ($parts + $binDir) -join ";"
-    [System.Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    Set-ItemProperty -Path 'HKCU:\Environment' -Name Path -Value $newPath -Type ExpandString
     $env:Path = "$env:Path;$binDir"
     Write-Ok "Added '$binDir' to User PATH."
 } else {

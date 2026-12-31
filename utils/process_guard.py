@@ -154,6 +154,45 @@ def tmux_session_exists(session_name: str = "mc-cardboard") -> bool:
         return False
 
 
+def _win_long_path(path_str: str) -> str:
+    """Resolve an existing Windows path (including mixed 8.3/long segments) to its long form."""
+    try:
+        import ctypes
+        fn = ctypes.windll.kernel32.GetLongPathNameW
+        fn.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        fn.restype = ctypes.c_uint
+        buf_len = fn(path_str, None, 0)
+        if buf_len > 0:
+            buf = ctypes.create_unicode_buffer(buf_len + 1)
+            if fn(path_str, buf, buf_len + 1) > 0:
+                return buf.value
+    except Exception:
+        pass
+    return path_str
+
+
+def _expand_win_short_paths(norm_cmd: str) -> str:
+    """Expand Windows 8.3 short-path prefixes inside a forward-slash lowercase command line."""
+    if os.name != "nt" or "~" not in norm_cmd:
+        return norm_cmd
+
+    def _replace_match(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        if "~" not in raw:
+            return raw
+        parts = raw.split("/")
+        # Find the longest existing prefix (handles trailing nonexistent jar/args)
+        for end in range(len(parts), 1, -1):
+            prefix = "/".join(parts[:end])
+            if os.path.exists(prefix):
+                expanded = _win_long_path(prefix).lower().replace("\\", "/").rstrip("/")
+                suffix = "/".join(parts[end:])
+                return f"{expanded}/{suffix}" if suffix else expanded
+        return raw
+
+    return re.sub(r'(?<=["\'])[a-z]:/[^"\']+|(?<![a-z0-9])[a-z]:/[^"\'\s]+', _replace_match, norm_cmd)
+
+
 def _cmdline_matches_server_dir(cmd_lower: str, server_str: str) -> bool:
     """True when `server_str` appears as a full path/token boundary inside a command line."""
     if not server_str or not cmd_lower:
@@ -162,13 +201,55 @@ def _cmdline_matches_server_dir(cmd_lower: str, server_str: str) -> bool:
     norm_srv = server_str.replace("\\", "/").rstrip("/")
     if not norm_srv:
         return False
-    return bool(re.search(rf'(?:^|[\s"\'=]){re.escape(norm_srv)}(?:$|[/\s"\'])', norm_cmd))
+    candidates = [norm_cmd]
+    if os.name == "nt" and "~" in norm_cmd:
+        expanded_cmd = _expand_win_short_paths(norm_cmd)
+        if expanded_cmd != norm_cmd:
+            candidates.append(expanded_cmd)
+    if os.name == "nt" and "~" in norm_srv:
+        srv_long = _win_long_path(norm_srv).lower().replace("\\", "/").rstrip("/")
+        srv_list = [norm_srv] + ([srv_long] if srv_long != norm_srv else [])
+    else:
+        srv_list = [norm_srv]
+    for cand_cmd in candidates:
+        for cand_srv in srv_list:
+            if re.search(rf'(?:^|[\s"\'=]){re.escape(cand_srv)}(?:$|[/\s"\'])', cand_cmd):
+                return True
+    return False
+
+
+def _cmdline_matches_jar(cmd_lower: str, jar_low: str) -> bool:
+    if not jar_low or not cmd_lower:
+        return False
+    return bool(re.search(rf'(?:^|[\s"\'/\\]){re.escape(jar_low)}(?:$|[\s"\'])', cmd_lower))
+
+
+def _other_profile_server_strs(current_server_str: str) -> list[str]:
+    out: list[str] = []
+    try:
+        from utils.cluster_state import list_server_profiles
+        cur_norm = current_server_str.replace("\\", "/").rstrip("/")
+        for prof in list_server_profiles():
+            od = str((prof.get("config") or {}).get("server_dir") or "").strip()
+            if not od:
+                continue
+            cand = str(Path(od).expanduser().resolve()).lower().replace("\\", "/").rstrip("/")
+            if cand and cand != cur_norm and cand not in out:
+                out.append(cand)
+    except Exception:
+        pass
+    return out
+
+
+def _matches_other_profile(cmd_lower: str, other_servers: list[str]) -> bool:
+    return any(_cmdline_matches_server_dir(cmd_lower, other_s) for other_s in other_servers)
 
 
 def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-server-launch.jar") -> list[int]:
     """Detect any live Java processes associated with server_dir or server_jar."""
     server_str = str(Path(server_dir).expanduser().resolve()).lower()
     jar_low = str(server_jar or "").lower()
+    other_servers = _other_profile_server_strs(server_str)
     pids: list[int] = []
 
     try:
@@ -182,7 +263,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 cmd = " ".join(proc.cmdline() or []).lower()
                 if server_str and (cwd == server_str or _cmdline_matches_server_dir(cmd, server_str)):
                     pids.append(int(proc.info["pid"]))
-                elif not cwd and jar_low and jar_low in cmd:
+                elif not cwd and _cmdline_matches_jar(cmd, jar_low) and not _matches_other_profile(cmd, other_servers):
                     pids.append(int(proc.info["pid"]))
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
@@ -208,7 +289,9 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                         cwd = os.readlink(entry / "cwd").lower()
                     except OSError:
                         pass
-                    if (server_str and (cwd == server_str or _cmdline_matches_server_dir(cmdline, server_str))) or (not cwd and jar_low and jar_low in cmdline):
+                    if (server_str and (cwd == server_str or _cmdline_matches_server_dir(cmdline, server_str))) or (
+                        not cwd and _cmdline_matches_jar(cmdline, jar_low) and not _matches_other_profile(cmdline, other_servers)
+                    ):
                         pids.append(pid)
                 except OSError:
                     continue
@@ -260,7 +343,9 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                     rows = [rows]
                 for row in rows:
                     cmd = str(row.get("CommandLine") or "").lower()
-                    if (server_str and _cmdline_matches_server_dir(cmd, server_str)) or (jar_low and jar_low in cmd):
+                    if (server_str and _cmdline_matches_server_dir(cmd, server_str)) or (
+                        _cmdline_matches_jar(cmd, jar_low) and not _matches_other_profile(cmd, other_servers)
+                    ):
                         pids.append(int(row["ProcessId"]))
         except Exception:
             pass

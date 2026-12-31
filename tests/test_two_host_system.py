@@ -602,7 +602,8 @@ class TwoHostSystemTests(unittest.TestCase):
                     return override
                 return orig_get_state_dir()
 
-            with mock.patch.object(cs_mod, "get_cluster_state_dir", side_effect=thread_scoped_state_dir):
+            with mock.patch.dict(os.environ, {"MC_BASE_STATE_DIR": str(root / "base_state")}), \
+                 mock.patch.object(cs_mod, "get_cluster_state_dir", side_effect=thread_scoped_state_dir):
                 local_tl.state_dir = state_a
                 save_cluster_config(cfg_a)
                 own_a = load_ownership(cfg_a)
@@ -1310,8 +1311,12 @@ class TwoHostSystemTests(unittest.TestCase):
         if os.name == "nt":
             for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
                 if Path(cand).is_file():
-                    bash_bin = cand
-                    break
+                    try:
+                        if subprocess.run([cand, "-c", "true"], capture_output=True, timeout=5, check=False).returncode == 0:
+                            bash_bin = cand
+                            break
+                    except Exception:
+                        pass
         if bash_bin is None:
             cand_w = shutil.which("bash")
             if cand_w:

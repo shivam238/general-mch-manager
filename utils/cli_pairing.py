@@ -34,11 +34,53 @@ def _detect_local_endpoints(port: int) -> list[str]:
     return eps
 
 
+def _format_endpoint(raw_host_or_ep: str, port: int) -> str:
+    raw = str(raw_host_or_ep or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        if "]:" in raw:
+            return raw
+        return f"{raw}:{port}"
+    try:
+        ip_obj = ipaddress.ip_address(raw)
+        if ip_obj.version == 6:
+            return f"[{raw}]:{port}"
+        return f"{raw}:{port}"
+    except ValueError:
+        pass
+    if ":" in raw:
+        return raw
+    return f"{raw}:{port}"
+
+
+def _is_protected_smp_root(cand_path: Path) -> bool:
+    try:
+        cand_real = Path(os.path.realpath(cand_path.expanduser()))
+    except OSError:
+        return True
+    anchor = Path(cand_real.anchor) if cand_real.anchor else Path("/")
+    if cand_real == anchor or len(cand_real.parts) <= 2:
+        return True
+    home_real = Path(os.path.realpath(Path.home()))
+    if cand_real == home_real or cand_real == home_real.parent:
+        return True
+    if cand_real.parent == home_real and cand_real.name.lower() in {
+        "desktop", "documents", "downloads", "pictures", "videos", "music", "public", "templates", "games",
+    }:
+        return True
+    return False
+
+
 def cmd_pair_init(cfg: dict[str, Any], args) -> int:
     c = _cli()
     default_user = getpass.getuser() or socket.gethostname()
-    my_name = args.my_name or cfg.get("node_name") or default_user
-    my_id = args.my_id or cfg.get("node_id") or c.generate_default_node_id(my_name)
+    raw_my_id_arg = getattr(args, "my_id", "")
+    if raw_my_id_arg and not str(raw_my_id_arg).strip():
+        print("[FAIL] Invalid --my-id: host ID cannot be blank/whitespace.", file=sys.stderr)
+        return 1
+    my_name = str(args.my_name or "").strip() or cfg.get("node_name") or default_user
+    my_id = str(raw_my_id_arg or "").strip() or cfg.get("node_id") or c.generate_default_node_id(my_name)
     port = int(args.port or cfg.get("agent_port") or 7842)
     secret = cfg.get("cluster_secret") or c.generate_cluster_secret()
 
@@ -224,7 +266,14 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     if payload.get("initial_owner_id"):
         token_peer_ids.add(str(payload["initial_owner_id"]).strip())
 
-    pre_candidate_id = str(args.my_id or target.get("node_id") or cfg["node_id"]).strip()
+    raw_my_id_arg = getattr(args, "my_id", "")
+    if raw_my_id_arg and not str(raw_my_id_arg).strip():
+        print("[FAIL] Invalid --my-id: host ID cannot be blank/whitespace.", file=sys.stderr)
+        return 1
+    pre_candidate_id = str(str(raw_my_id_arg).strip() or target.get("node_id") or cfg["node_id"]).strip()
+    if not pre_candidate_id:
+        print("[FAIL] Invalid host ID: host ID cannot be empty.", file=sys.stderr)
+        return 1
     if pre_candidate_id in token_peer_ids:
         print(
             f"[FAIL] Duplicate host ID '{pre_candidate_id}': another host in this cluster already uses '{pre_candidate_id}'. "
@@ -260,7 +309,7 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     target = payload.get("target") or {}
     peer = payload.get("peer") or {}
     port = int(args.port or target.get("port") or cfg.get("agent_port") or 7842)
-    my_id = str(args.my_id or target.get("node_id") or cfg["node_id"]).strip()
+    my_id = str(str(raw_my_id_arg).strip() or target.get("node_id") or cfg["node_id"]).strip()
     if my_id in token_peer_ids:
         print(
             f"[FAIL] Duplicate host ID '{my_id}': another host in this cluster already uses '{my_id}'. "
@@ -293,6 +342,9 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     cfg["agent_port"] = port
     if args.smp_root:
         root = Path(args.smp_root).expanduser()
+        if _is_protected_smp_root(root):
+            print(f"[FAIL] Refusing unsafe --smp-root folder: {root}", file=sys.stderr)
+            return 1
         cfg["smp_root"] = str(root)
         cfg["server_dir"] = str(root / "server")
         cfg["backups_dir"] = str(root / "backups")
@@ -330,13 +382,27 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     if payload.get("server_jar"):
         cfg["server_jar"] = str(payload["server_jar"])
     if payload.get("mc_port") is not None:
-        raw_mc_p = int(payload["mc_port"])
+        try:
+            raw_mc_p = int(payload["mc_port"])
+        except (TypeError, ValueError):
+            print(f"[FAIL] Invalid mc_port in pairing token: {payload.get('mc_port')!r}", file=sys.stderr)
+            return 1
+        if not (1 <= raw_mc_p <= 65535):
+            print(f"[FAIL] Out-of-range mc_port in pairing token: {raw_mc_p}", file=sys.stderr)
+            return 1
         free_mc_p = c.allocate_next_mc_port(raw_mc_p, exclude_profile=prof_slug_pj)
         if free_mc_p != raw_mc_p:
             print(f"[INFO] Port {raw_mc_p} already assigned to another profile; using local TCP port {free_mc_p} for '{prof_slug_pj}'.")
         cfg["mc_port"] = free_mc_p
     if payload.get("voicechat_port") is not None:
-        raw_vc_p = int(payload["voicechat_port"])
+        try:
+            raw_vc_p = int(payload["voicechat_port"])
+        except (TypeError, ValueError):
+            print(f"[FAIL] Invalid voicechat_port in pairing token: {payload.get('voicechat_port')!r}", file=sys.stderr)
+            return 1
+        if not (0 <= raw_vc_p <= 65535):
+            print(f"[FAIL] Out-of-range voicechat_port in pairing token: {raw_vc_p}", file=sys.stderr)
+            return 1
         free_vc_p = c.allocate_next_vc_port(raw_vc_p, exclude_profile=prof_slug_pj)
         if free_vc_p != raw_vc_p:
             print(f"[INFO] VoiceChat port {raw_vc_p} already assigned to another profile; using local UDP port {free_vc_p}.")
@@ -374,7 +440,9 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     my_endpoints = []
     raw_my_ip = str(getattr(args, "my_ip", "") or "").strip()
     if raw_my_ip:
-        my_endpoints.append(raw_my_ip if ":" in raw_my_ip else f"{raw_my_ip}:{port}")
+        ep_self = _format_endpoint(raw_my_ip, port)
+        if ep_self:
+            my_endpoints.append(ep_self)
     for ep in c._detect_local_endpoints(port):
         if ep not in my_endpoints:
             my_endpoints.append(ep)
@@ -446,9 +514,9 @@ def cmd_peer_add(cfg: dict[str, Any], args) -> int:
     name = str(args.name or pid).strip()
     eps: list[str] = []
     for raw_ip in (args.ip or []):
-        ep = str(raw_ip).strip()
-        if ep:
-            eps.append(ep if ":" in ep else f"{ep}:{port}")
+        ep = _format_endpoint(str(raw_ip), port)
+        if ep and ep not in eps:
+            eps.append(ep)
     if not eps:
         print("[FAIL] Provide at least one peer IP/endpoint with '--ip <ip_or_host>[:port]'.", file=sys.stderr)
         return 1
@@ -784,7 +852,18 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         cur_cfg["coordinator_url"] = ""
         cur_cfg["peers"] = {}
         cur_cfg["revoked_peers"] = []
-        c.save_cluster_config(cur_cfg)
+        saved_cfg = c.save_cluster_config(cur_cfg)
+        own_clr = c.load_ownership(saved_cfg)
+        own_clr["owner_id"] = saved_cfg["node_id"]
+        own_clr["owner_name"] = saved_cfg["node_name"]
+        own_clr["mc_state"] = "stopped"
+        own_clr["transfer_state"] = "idle"
+        own_clr["pending_new_owner"] = ""
+        own_clr["transfer_id"] = ""
+        own_clr.pop("pending_cloud_sync", None)
+        own_clr.pop("last_cloud_sync_error", None)
+        own_clr.pop("last_cloud_sync_error_at", None)
+        c.save_ownership(own_clr)
 
     print(f"\n[ OK ] Left cluster '{cfg.get('cluster_id')}' cleanly.")
     if notified:

@@ -113,6 +113,21 @@ def _prompt_yes_no(label: str, default_yes: bool = False) -> bool:
     return raw in ("y", "yes")
 
 
+def _validate_ram_spec(raw: str) -> str:
+    s = str(raw or "").strip().upper()
+    if re.fullmatch(r"\d+[GMK]?", s):
+        return s
+    return ""
+
+
+def _prompt_ram(label: str, default: str) -> str:
+    while True:
+        val = _validate_ram_spec(_prompt(label, default))
+        if val:
+            return val
+        print("[WARN] Enter a valid JVM RAM size like '2G', '4G', or '2048M'.")
+
+
 def _discover_server_jars(server_dir: Path) -> list[Path]:
     if not server_dir.is_dir():
         return []
@@ -494,7 +509,6 @@ def _run_setup_wizard_impl(
             role = "join" if ch == "2" else "host"
 
     default_user = getpass.getuser() or socket.gethostname()
-    os_suffix = "win11" if os.name == "nt" else "linux"
 
     if role == "join":
         raw_tok = invite_token
@@ -580,8 +594,22 @@ def _run_setup_wizard_impl(
         server_dir.mkdir(parents=True, exist_ok=True)
         backups_dir.mkdir(parents=True, exist_ok=True)
 
-        chosen_min = min_ram or (cfg.get("min_ram") or "2G" if non_interactive else _prompt("Minimum RAM (-Xms)", cfg.get("min_ram") or "2G"))
-        chosen_max = max_ram or (cfg.get("max_ram") or "4G" if non_interactive else _prompt("Maximum RAM (-Xmx)", cfg.get("max_ram") or "4G"))
+        raw_min = min_ram or (cfg.get("min_ram") or "2G")
+        raw_max = max_ram or (cfg.get("max_ram") or "4G")
+        if non_interactive or min_ram:
+            chosen_min = _validate_ram_spec(raw_min)
+            if not chosen_min:
+                print(f"[FAIL] Invalid min_ram value: {raw_min!r} (expected e.g. '2G' or '1536M').", file=sys.stderr)
+                return 1
+        else:
+            chosen_min = _prompt_ram("Minimum RAM (-Xms)", str(cfg.get("min_ram") or "2G"))
+        if non_interactive or max_ram:
+            chosen_max = _validate_ram_spec(raw_max)
+            if not chosen_max:
+                print(f"[FAIL] Invalid max_ram value: {raw_max!r} (expected e.g. '4G' or '4096M').", file=sys.stderr)
+                return 1
+        else:
+            chosen_max = _prompt_ram("Maximum RAM (-Xmx)", str(cfg.get("max_ram") or "4G"))
 
         if allow_console_friends is not None:
             allow_con = bool(allow_console_friends)
@@ -671,18 +699,26 @@ def _run_setup_wizard_impl(
         if ensure_agent_cb:
             ensure_agent_cb(cfg)
 
+        wiz_port = int(cfg.get("agent_port") or 7842)
+        wiz_eps: list[str] = []
+        ts_wiz = collect_tailscale_info()
+        if ts_wiz.get("ipv4"):
+            wiz_eps.append(f"{ts_wiz['ipv4']}:{wiz_port}")
+        lan_wiz = get_lan_ipv4()
+        if lan_wiz and lan_wiz != "127.0.0.1" and f"{lan_wiz}:{wiz_port}" not in wiz_eps:
+            wiz_eps.append(f"{lan_wiz}:{wiz_port}")
+
         if cloud_configured(cfg):
-            register_cloud_peer(cfg, node_id=d_id, node_name=d_name)
+            register_cloud_peer(
+                cfg,
+                node_id=d_id,
+                node_name=d_name,
+                endpoints=wiz_eps,
+                port=wiz_port,
+                os_name=cfg.get("os", ""),
+            )
         try:
             from utils.cli_pairing import announce_self_to_peers
-            wiz_port = int(cfg.get("agent_port") or 7842)
-            wiz_eps: list[str] = []
-            ts_wiz = collect_tailscale_info()
-            if ts_wiz.get("ipv4"):
-                wiz_eps.append(f"{ts_wiz['ipv4']}:{wiz_port}")
-            lan_wiz = get_lan_ipv4()
-            if lan_wiz and lan_wiz != "127.0.0.1" and f"{lan_wiz}:{wiz_port}" not in wiz_eps:
-                wiz_eps.append(f"{lan_wiz}:{wiz_port}")
             announce_self_to_peers(cfg, my_endpoints=wiz_eps, port=wiz_port)
             cfg = load_cluster_config()
         except Exception:
@@ -788,8 +824,20 @@ def _run_setup_wizard_impl(
     chosen_vc_port = voicechat_port if voicechat_port is not None else (free_vc if non_interactive else _prompt_int("Simple Voice Chat UDP port (0 if unused)", free_vc, min_val=0, max_val=65535))
     def_min = str(cfg.get("min_ram") or "2G") if already_enabled_same_cluster else "2G"
     def_max = str(cfg.get("max_ram") or "4G") if already_enabled_same_cluster else "4G"
-    chosen_min = min_ram or (def_min if non_interactive else _prompt("Minimum RAM (-Xms)", def_min))
-    chosen_max = max_ram or (def_max if non_interactive else _prompt("Maximum RAM (-Xmx)", def_max))
+    if non_interactive or min_ram:
+        chosen_min = _validate_ram_spec(min_ram or def_min)
+        if not chosen_min:
+            print(f"[FAIL] Invalid min_ram value: {(min_ram or def_min)!r} (expected e.g. '2G' or '1536M').", file=sys.stderr)
+            return 1
+    else:
+        chosen_min = _prompt_ram("Minimum RAM (-Xms)", def_min)
+    if non_interactive or max_ram:
+        chosen_max = _validate_ram_spec(max_ram or def_max)
+        if not chosen_max:
+            print(f"[FAIL] Invalid max_ram value: {(max_ram or def_max)!r} (expected e.g. '4G' or '4096M').", file=sys.stderr)
+            return 1
+    else:
+        chosen_max = _prompt_ram("Maximum RAM (-Xmx)", def_max)
     sync_local_server_port_files(server_dir, chosen_mc_port, chosen_vc_port)
     _ensure_launch_script(server_dir, chosen_jar, chosen_min, chosen_max)
     _prompt_eula_if_needed(server_dir, non_interactive=non_interactive)

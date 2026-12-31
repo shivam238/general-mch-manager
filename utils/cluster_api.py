@@ -183,7 +183,9 @@ def _read_raw_body(handler, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> bytes:
         length = int(raw_len or 0)
     except (TypeError, ValueError) as exc:
         raise InvalidContentLengthError("Invalid Content-Length header") from exc
-    if length <= 0:
+    if length < 0:
+        raise InvalidContentLengthError("Negative Content-Length header")
+    if length == 0:
         return b""
     if length > max_bytes:
         raise PayloadTooLargeError(f"Request body exceeds {max_bytes} byte limit")
@@ -718,7 +720,11 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             return True
 
         if path == "/v1/cluster/peer-join":
-            joining_id = str(body.get("node_id") or handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            joining_id = str(body.get("node_id") or sender).strip()
+            if joining_id != sender:
+                _send_json(handler, {"ok": False, "msg": "Sender identity mismatch on peer-join"}, code=403)
+                return True
             joining_name = str(body.get("name") or joining_id).strip()
             raw_eps = body.get("endpoints")
             if raw_eps is None:
@@ -732,6 +738,9 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 joining_port = int(body.get("port") or 7842)
             except (TypeError, ValueError):
                 _send_json(handler, {"ok": False, "msg": "Invalid port"}, code=400)
+                return True
+            if not (1 <= joining_port <= 65535):
+                _send_json(handler, {"ok": False, "msg": "Out-of-range port"}, code=400)
                 return True
             if not joining_id or joining_id == cfg["node_id"]:
                 _send_json(handler, {"ok": False, "msg": "Invalid joining node_id"}, code=400)
@@ -755,7 +764,11 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             return True
 
         if path == "/v1/cluster/peer-leave":
-            leaving_id = str(body.get("node_id") or handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            leaving_id = str(body.get("node_id") or sender).strip()
+            if leaving_id != sender:
+                _send_json(handler, {"ok": False, "msg": "Sender identity mismatch on peer-leave"}, code=403)
+                return True
             if not leaving_id or leaving_id == cfg["node_id"]:
                 _send_json(handler, {"ok": False, "msg": "Invalid leaving node_id"}, code=400)
                 return True
@@ -1105,6 +1118,16 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 if mc_server.is_running():
                     if not mc_server.stop(timeout_seconds=180.0, force_kill_on_timeout=False):
                         _send_json(handler, {"ok": False, "msg": "Minecraft did not exit within timeout"}, code=500)
+                        return True
+                else:
+                    rt_ext = inspect_minecraft_runtime(
+                        cfg["server_dir"],
+                        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                        mc_port=int(cfg.get("mc_port", 25565)),
+                    )
+                    if rt_ext["running"]:
+                        _send_json(handler, {"ok": False, "msg": f"Port {cfg['mc_port']} or Java is running outside agent control."}, code=409)
                         return True
                 stopped_ok, rt_after = wait_for_minecraft_stopped(
                     cfg["server_dir"],

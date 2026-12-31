@@ -1,5 +1,5 @@
 @echo off
-title passmyworld-cli - 1-Click Installer & Updater
+title passmyworld-cli - 1-Click Installer ^& Updater
 set "SELF=%~f0"
 set "MCH_UPDATE_ARGS=%*"
 for %%A in (%*) do if /i "%%~A"=="--no-pause" set "MCH_UPDATE_NOPAUSE=1"
@@ -20,7 +20,7 @@ function Write-Err([string]$msg)  { Write-Host "[FAIL] $msg" -ForegroundColor Re
 
 $rawArgs = @()
 if ($env:MCH_UPDATE_ARGS) {
-    $rawArgs = [regex]::Matches($env:MCH_UPDATE_ARGS, '(".*?"|\S+)') | ForEach-Object { $_.Value.Trim('"') }
+    $rawArgs = [regex]::Matches($env:MCH_UPDATE_ARGS, '(".*?"|[^=\s]+=".*?"|\S+)') | ForEach-Object { $_.Value }
 }
 
 $branch = if ($env:MCH_UPDATE_BRANCH) { $env:MCH_UPDATE_BRANCH } else { 'main' }
@@ -32,18 +32,35 @@ $noElevate = $false
 $installArgs = New-Object System.Collections.Generic.List[string]
 
 for ($i = 0; $i -lt $rawArgs.Count; $i++) {
-    switch -Regex ($rawArgs[$i]) {
-        '^--branch$'     { if ($i + 1 -lt $rawArgs.Count) { $branch = $rawArgs[++$i] } }
-        '^--source$'     { if ($i + 1 -lt $rawArgs.Count) { $sourceOverride = $rawArgs[++$i] } }
+    $tok = $rawArgs[$i].Trim('"')
+    switch -Regex ($tok) {
+        '^--branch$'     {
+            if ($i + 1 -ge $rawArgs.Count) { Write-Err 'Missing value for --branch'; exit 1 }
+            $branch = $rawArgs[++$i].Trim('"')
+            if ([string]::IsNullOrWhiteSpace($branch)) { Write-Err 'Empty value for --branch'; exit 1 }
+        }
+        '^--branch=(.*)$' {
+            $branch = $Matches[1].Trim('"')
+            if ([string]::IsNullOrWhiteSpace($branch)) { Write-Err 'Empty value for --branch'; exit 1 }
+        }
+        '^--source$'     {
+            if ($i + 1 -ge $rawArgs.Count) { Write-Err 'Missing value for --source'; exit 1 }
+            $sourceOverride = $rawArgs[++$i].Trim('"')
+            if ([string]::IsNullOrWhiteSpace($sourceOverride)) { Write-Err 'Empty value for --source'; exit 1 }
+        }
+        '^--source=(.*)$' {
+            $sourceOverride = $Matches[1].Trim('"')
+            if ([string]::IsNullOrWhiteSpace($sourceOverride)) { Write-Err 'Empty value for --source'; exit 1 }
+        }
         '^--no-restart$' { $noRestart = $true }
         '^--install$'    { $forceInstall = $true }
         '^--no-elevate$' { $noElevate = $true }
         '^--no-pause$'   { $env:MCH_UPDATE_NOPAUSE = '1' }
         '^(-SkipWizard|-NonInteractive|--skip-wizard|--non-interactive)$' {
             $noElevate = $true
-            $installArgs.Add($rawArgs[$i])
+            $installArgs.Add($tok)
         }
-        default          { $installArgs.Add($rawArgs[$i]) }
+        default          { $installArgs.Add($tok) }
     }
 }
 
@@ -395,7 +412,7 @@ for t in targets:
                 $launchCmd = Join-Path $binDir 'passmyworld-launch.cmd'
                 if (Test-Path -LiteralPath $launchCmd) {
                     $lnk.TargetPath = 'cmd.exe'
-                    $lnk.Arguments = "/k `"$launchCmd`""
+                    $lnk.Arguments = "/c `"$launchCmd`""
                 } else {
                     $lnk.TargetPath = 'cmd.exe'
                     $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"

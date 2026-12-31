@@ -30,6 +30,7 @@ from utils.cli_cluster import (
     cmd_pre_resume,
     cmd_pre_start,
     cmd_sync_push,
+    run_handover_and_sync_cloud,
 )
 from utils.cli_lifecycle import (
     _build_console_child_cmd,
@@ -390,7 +391,7 @@ def _maybe_resolve_moved_server_dir(cfg: dict[str, Any]) -> dict[str, Any]:
     print(f"       Found matching server folder for '{prof_lbl}' at: {found}")
     try:
         ans = input("Update config to use this folder? [Y/n]: ").strip().lower()
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
         return cfg
     if ans and ans not in ("y", "yes"):
         return cfg
@@ -616,35 +617,10 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}", file=(sys.stdout if ok_c else sys.stderr))
         return 0 if ok_c else 1
     if cmd == "handover":
-        ensure_local_agent(cfg)
-        ok, msg, new_own = perform_handover_to_me(cfg, progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True))
-        if ok and cloud_configured(cfg):
-            rt_ho = inspect_minecraft_runtime(
-                cfg["server_dir"],
-                server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
-                tmux_session=cfg.get("tmux_session", "mc-cardboard"),
-                mc_port=int(cfg.get("mc_port", 25565)),
-            )
-            ho_sha = str((new_own or {}).get("last_manifest_sha256") or "").strip()
-            if not rt_ho.get("running") and ho_sha:
-                ok_cs, _, cs_ho = fetch_cloud_state(cfg)
-                if ok_cs and str(cs_ho.get("owner_id") or "") == cfg["node_id"] and str(cs_ho.get("mc_state") or "") == "running":
-                    ok_ms, _, cs_st = mark_cloud_stopped(cfg)
-                    if ok_ms:
-                        exp_ep = int(cs_st["epoch"]) if isinstance(cs_st, dict) and cs_st.get("epoch") is not None else None
-                        ok_sy, _, cs_sy = mark_cloud_synced(
-                            cfg,
-                            manifest_sha256=ho_sha,
-                            backup_file=str((new_own or {}).get("last_backup_file") or ""),
-                            expected_epoch=exp_ep,
-                        )
-                        if ok_sy and isinstance(cs_sy, dict):
-                            with cluster_mutex(timeout_seconds=10.0):
-                                own_sy = load_ownership(cfg)
-                                if cs_sy.get("epoch") is not None:
-                                    own_sy["epoch"] = int(cs_sy["epoch"])
-                                own_sy["mc_state"] = "stopped"
-                                save_ownership(own_sy)
+        ok, msg, _new_own = run_handover_and_sync_cloud(
+            cfg,
+            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+        )
         print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if cmd == "recover":

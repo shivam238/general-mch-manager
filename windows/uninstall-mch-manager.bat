@@ -34,12 +34,13 @@ function Test-SafeDeleteDir {
     if ($relParts.Count -lt 2) { return $null }
 
     $userHome = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/')
+    $usersParent = (Split-Path -Parent $userHome).TrimEnd('\', '/')
     $localApp = [System.IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\', '/')
     $roamApp = [System.IO.Path]::GetFullPath($env:APPDATA).TrimEnd('\', '/')
     $baseFull = [System.IO.Path]::GetFullPath($installBase).TrimEnd('\', '/')
     $protected = @(
         $userHome,
-        (Split-Path -Parent $userHome),
+        $usersParent,
         $localApp,
         $roamApp,
         $baseFull,
@@ -51,13 +52,41 @@ function Test-SafeDeleteDir {
         (Join-Path $userHome 'Music'),
         (Join-Path $userHome 'Games')
     )
-    if ($env:SystemRoot) { $protected += [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\', '/') }
-    if ($env:ProgramFiles) { $protected += [System.IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\', '/') }
-    if (${env:ProgramFiles(x86)}) { $protected += [System.IO.Path]::GetFullPath(${env:ProgramFiles(x86)}).TrimEnd('\', '/') }
+    $protectedPrefixes = @()
+    if ($env:SystemRoot) {
+        $sr = [System.IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\', '/')
+        $protected += $sr
+        $protectedPrefixes += $sr
+    }
+    if ($env:ProgramFiles) {
+        $pf = [System.IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\', '/')
+        $protected += $pf
+        $protectedPrefixes += $pf
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $pf86 = [System.IO.Path]::GetFullPath(${env:ProgramFiles(x86)}).TrimEnd('\', '/')
+        $protected += $pf86
+        $protectedPrefixes += $pf86
+    }
+    if ($env:ProgramData) {
+        $pd = [System.IO.Path]::GetFullPath($env:ProgramData).TrimEnd('\', '/')
+        $protected += $pd
+        $protectedPrefixes += $pd
+    }
     foreach ($prot in $protected) {
         if (-not [string]::IsNullOrWhiteSpace($prot) -and $full -ieq $prot.TrimEnd('\', '/')) {
             return $null
         }
+    }
+    foreach ($pref in $protectedPrefixes) {
+        if (-not [string]::IsNullOrWhiteSpace($pref) -and $full.StartsWith($pref + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $null
+        }
+    }
+    # Block direct children of the Users directory (e.g., C:\Users\SomeOtherUser)
+    $fullParent = (Split-Path -Parent $full)
+    if (-not [string]::IsNullOrWhiteSpace($usersParent) -and -not [string]::IsNullOrWhiteSpace($fullParent) -and $fullParent.TrimEnd('\', '/') -ieq $usersParent) {
+        return $null
     }
     return $full
 }
@@ -81,7 +110,7 @@ $rawBackupCandidates = New-Object System.Collections.Generic.List[string]
 
 foreach ($cf in $cfgFiles) {
     try {
-        $obj = Get-Content -Raw -LiteralPath $cf | ConvertFrom-Json
+        $obj = Get-Content -Raw -Encoding UTF8 -LiteralPath $cf | ConvertFrom-Json
         if ($cf -ieq $cfgPath -or $null -eq $cfgJson) { $cfgJson = $obj }
         if ($obj.mc_port) {
             try { [void]$mcPorts.Add([int]$obj.mc_port) } catch {}
@@ -172,7 +201,7 @@ if ($mcPortOpen -or $javaRunning) {
     Write-Host ''
     Write-Host '[FAIL] Minecraft server is currently RUNNING on this PC!' -ForegroundColor Red
     Write-Host "Run 'mcserver off' first so your world saves & syncs to Cloud cleanly before uninstalling." -ForegroundColor Yellow
-    return
+    exit 1
 }
 
 $pausedProfiles = New-Object System.Collections.Generic.List[string]
@@ -197,22 +226,29 @@ if ($pausedProfiles.Count -gt 0) {
     Write-Host ''
     Write-Host "[FAIL] Server is currently PAUSED with providers active ($($pausedProfiles -join ', '))!" -ForegroundColor Red
     Write-Host "Run 'mcserver off' first before uninstalling." -ForegroundColor Yellow
-    return
+    exit 1
 }
 
-if (Test-Path -LiteralPath $ownPath) {
-    try {
-        $ownJson = Get-Content -Raw -LiteralPath $ownPath | ConvertFrom-Json
-        $myId = if ($cfgJson -and $cfgJson.node_id) { [string]$cfgJson.node_id } else { '' }
-        if ($ownJson.owner_id -and $ownJson.owner_id -eq $myId -and $ownJson.mc_state -eq 'running') {
-            Write-Host ''
-            Write-Host '[WARN] Local state still shows Minecraft running. Run `mcserver off` (or `mcserver sync-push`) first if you have unsynced changes.' -ForegroundColor Yellow
-            if ((Read-Host 'Continue uninstall anyway? Type YES') -ne 'YES') {
-                Write-Host 'Cancelled.'
-                return
+foreach ($op in $ownCandidates) {
+    if (Test-Path -LiteralPath $op) {
+        try {
+            $ownJson = Get-Content -Raw -Encoding UTF8 -LiteralPath $op | ConvertFrom-Json
+            $profDir = Split-Path -Parent $op
+            $profCfgPath = Join-Path $profDir 'cluster_config.json'
+            $profCfg = if (Test-Path -LiteralPath $profCfgPath) { Get-Content -Raw -Encoding UTF8 -LiteralPath $profCfgPath | ConvertFrom-Json } else { $cfgJson }
+            $myId = if ($profCfg -and $profCfg.node_id) { [string]$profCfg.node_id } else { '' }
+            if ($ownJson.owner_id -and $ownJson.owner_id -eq $myId -and $ownJson.mc_state -eq 'running') {
+                $pLabel = if ($op -like '*\profiles\*') { Split-Path -Leaf $profDir } else { 'default' }
+                Write-Host ''
+                Write-Host "[WARN] Profile '$pLabel' state still shows Minecraft running. Run 'mcserver off' (or 'mcserver sync-push') first if you have unsynced changes." -ForegroundColor Yellow
+                if ((Read-Host 'Continue uninstall anyway? Type YES') -ne 'YES') {
+                    Write-Host 'Cancelled.'
+                    return
+                }
+                break
             }
-        }
-    } catch {}
+        } catch {}
+    }
 }
 
 # 2. Stop & unregister Scheduled Tasks + kill mc_agent.py process

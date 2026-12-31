@@ -94,7 +94,7 @@ PY
     local pt
     if command -v ss >/dev/null 2>&1; then
         for pt in $ports; do
-            if ss -tuln 2>/dev/null | grep -qE "[:.]$pt[[:space:]]"; then
+            if ss -tuln 2>/dev/null | grep -qE "[:.]${pt}([[:space:]]|$)"; then
                 return 1
             fi
         done
