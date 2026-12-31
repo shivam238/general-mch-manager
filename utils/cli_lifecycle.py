@@ -1438,77 +1438,248 @@ def _menu_pick_profile(cur_cfg: dict[str, Any]) -> bool:
     return False
 
 
-def _menu_run_tools(cur_cfg: dict[str, Any]) -> str:
-    """Sub-menu for less-frequent cluster & maintenance actions. Returns '', 'reloaded', 'uninstalled', or 'shell'."""
+def _menu_prompt_line(prompt: str) -> str | None:
+    try:
+        return input(prompt).strip()
+    except (KeyboardInterrupt, EOFError):
+        return None
+
+
+def _menu_run_advanced(cur_cfg: dict[str, Any]) -> None:
+    """Sub-menu for cluster/peer admin, folder re-link, agent control, and leave actions."""
     c = _cli()
-    opts = [
-        ("update", "Update PassMyWorld", "Update CLI & agent cleanly (keeps worlds)"),
-        ("setup", "Setup Wizard", "Configure new server or join with invite token"),
-        ("domain", "DuckDNS Domain", "View or set constant tailscale/DDNS domain"),
-        ("peers", "Cluster Peers", "Show configured peers & addresses"),
-        ("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"),
-        ("recover", "Break-Glass Recover", "Take ownership if peer PC is confirmed OFF"),
-        ("uninstall", "Uninstall Tool", "Remove PassMyWorld (worlds safe by default)"),
-        ("__back__", "Back", "Return to main menu"),
-    ]
-    choice = c.prompt_menu_tui("PASSMYWORLD • CLUSTER & TOOLS", opts, allow_back=True)
-    if not choice or choice == "__back__":
-        return ""
-    if choice == "update":
-        rc = c.cmd_self_update(cur_cfg, [], replace_process=False)
-        _pause_before_menu()
-        return "reloaded" if rc == 0 else ""
-    if choice == "uninstall":
-        rc = c.cmd_self_uninstall(cur_cfg, [], replace_process=False)
-        if rc == 0:
-            return "uninstalled"
-        _pause_before_menu()
-        return ""
-    if choice == "setup":
-        from setup_wizard import run_setup_wizard
-        run_setup_wizard(ensure_agent_cb=c.ensure_local_agent)
-        _pause_before_menu()
-        return ""
-    if choice == "domain":
-        dom = str(cur_cfg.get("duckdns_domain") or "").strip()
-        print(f"\nCurrent DuckDNS domain: {dom or '(not configured)'}")
-        if c.sys.stdin.isatty():
-            sub_dom = input("Enter new <subdomain.duckdns.org> (or Enter to keep / 'off' to disable): ").strip()
-            if sub_dom.lower() == "off":
-                cur_cfg["duckdns_domain"] = ""
-                cur_cfg["duckdns_token"] = ""
-                c.save_cluster_config(cur_cfg)
-                print("[ OK ] DuckDNS disabled.")
-            elif sub_dom:
-                tok = input("DuckDNS token: ").strip()
-                c.main(["domain", "set", sub_dom, tok])
-        _pause_before_menu()
-        return ""
-    if choice == "peers":
-        c.cmd_peers(cur_cfg)
-        _pause_before_menu()
-        return ""
-    if choice == "cleanup":
-        from utils.cloud_sync import cleanup_cloud_storage
-        ok_c, msg_c, _ = cleanup_cloud_storage(
-            cur_cfg,
-            keep_manifests=5,
-            progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
-        )
-        print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}")
-        _pause_before_menu()
-        return ""
-    if choice == "recover":
-        if c.sys.stdin.isatty():
-            ans = input("\nConfirm previous host PC is COMPLETELY OFF? Type RECOVER to proceed: ").strip()
-            if ans == "RECOVER":
-                ok_r, msg_r, _ = c.recover_ownership(cur_cfg, confirm_peer_offline=True)
-                print(f"[{' OK ' if ok_r else 'FAIL'}] {msg_r}")
+    while True:
+        cur_cfg = c.load_cluster_config()
+        opts = [
+            ("invite", "Invite Friend (Pair)", "Generate invite token or add a peer (pair-init / peer-add)"),
+            ("sync_push", "Sync Push to Cloud", "Force upload current world snapshot (sync-push)"),
+            ("set_path", "Set Server Folder", "Change or relink server folder path (set-path)"),
+            ("agent", "Host Agent Control", "Check, start, or stop background agent (agent)"),
+            ("kick_peer", "Kick / Remove Peer", "Disconnect & remove a member (kick / peer-remove)"),
+            ("rotate_secret", "Rotate Cluster Secret", "Regenerate auth secret after a kick (rotate-secret)"),
+            ("server_remove", "Remove Server Profile", "Delete a saved profile (server-remove)"),
+            ("leave", "Leave Cluster", "Unlink this PC from shared cluster (leave)"),
+            ("__back__", "Back", "Return to Cluster & Tools"),
+        ]
+        choice = c.prompt_menu_tui("PASSMYWORLD • ADVANCED & ADMIN", opts, allow_back=True)
+        if not choice or choice == "__back__":
+            return
+
+        if choice == "invite":
+            pick_inv = c.prompt_menu_tui(
+                "PASSMYWORLD • INVITE / ADD PEER",
+                [
+                    ("universal", "Generate Universal Invite Token", "Creates shareable token for a friend (pair-init --invite)"),
+                    ("manual", "Add Peer Manually", "Add known friend by Node ID & Tailscale IP (peer-add)"),
+                    ("__back__", "Back", "Cancel"),
+                ],
+                allow_back=True,
+            )
+            if not pick_inv or pick_inv == "__back__":
+                continue
+            if pick_inv == "universal":
+                c.main(["pair-init", "--invite", "--append"])
+                _pause_before_menu()
             else:
-                print("Cancelled.")
-        _pause_before_menu()
-        return ""
-    return ""
+                if c.sys.stdin.isatty():
+                    pid = _menu_prompt_line("\nFriend Node ID (e.g. alex-win11, Enter to cancel): ")
+                    if pid:
+                        pname = _menu_prompt_line(f"Friend Display Name [{pid}]: ") or pid
+                        pip = _menu_prompt_line("Friend Tailscale/LAN IP (optional): ") or ""
+                        cmd_args = ["peer-add", "--id", pid, "--name", pname]
+                        if pip:
+                            cmd_args.extend(["--ip", pip])
+                        c.main(cmd_args)
+                _pause_before_menu()
+            continue
+
+        if choice == "sync_push":
+            c.main(["sync-push"])
+            _pause_before_menu()
+            continue
+
+        if choice == "set_path":
+            print(f"\nCurrent server folder: {cur_cfg.get('server_dir') or '(not configured)'}")
+            if c.sys.stdin.isatty():
+                new_path = _menu_prompt_line("Enter new server folder path (or Enter to cancel): ")
+                if new_path:
+                    c.main(["set-path", new_path])
+                    _pause_before_menu()
+            continue
+
+        if choice == "agent":
+            act = c.prompt_menu_tui(
+                "PASSMYWORLD • HOST AGENT",
+                [
+                    ("status", "Agent Status", f"Check if local agent is listening on port {cur_cfg.get('agent_port', 7842)}"),
+                    ("start", "Start Agent", "Start background MC Host Agent service"),
+                    ("stop", "Stop Agent", "Stop background MC Host Agent service"),
+                    ("__back__", "Back", "Cancel"),
+                ],
+                allow_back=True,
+            )
+            if not act or act == "__back__":
+                continue
+            c.main(["agent", act])
+            _pause_before_menu()
+            continue
+
+        if choice == "kick_peer":
+            peers = dict(cur_cfg.get("peers") or {})
+            if not peers:
+                print("\n[INFO] No peers configured in this cluster.")
+                _pause_before_menu()
+                continue
+            peer_opts: list[tuple[str, str, str]] = []
+            for pid in sorted(peers.keys()):
+                pinfo = peers[pid] if isinstance(peers[pid], dict) else {}
+                pname = str(pinfo.get("name") or pid)
+                eps = ", ".join(pinfo.get("endpoints") or []) or str(pinfo.get("tailscale_ip") or "-")
+                peer_opts.append((pid, f"{pname} ({pid})", eps))
+            peer_opts.append(("__back__", "Back", "Cancel"))
+            target_pid = c.prompt_menu_tui("PASSMYWORLD • SELECT PEER", peer_opts, allow_back=True)
+            if not target_pid or target_pid == "__back__":
+                continue
+            mode_k = c.prompt_menu_tui(
+                f"PASSMYWORLD • REMOVE {target_pid}",
+                [
+                    ("kick", f"Kick '{target_pid}' (Recommended)", "Revoke access, remove peer & rotate secret"),
+                    ("remove", f"Remove '{target_pid}' locally only", "Remove peer entry without rotating secret"),
+                    ("__back__", "Back", "Cancel"),
+                ],
+                allow_back=True,
+            )
+            if not mode_k or mode_k == "__back__":
+                continue
+            if mode_k == "kick":
+                if c.sys.stdin.isatty():
+                    ans = _menu_prompt_line(f"\nKick '{target_pid}' and rotate cluster secret? [y/N]: ")
+                    if (ans or "").lower() not in ("y", "yes"):
+                        continue
+                c.main(["kick", target_pid])
+            else:
+                c.main(["peer-remove", target_pid])
+            _pause_before_menu()
+            continue
+
+        if choice == "rotate_secret":
+            if c.sys.stdin.isatty():
+                ans = _menu_prompt_line("\nRotate cluster_secret now? Old invite links will stop working [y/N]: ")
+                if (ans or "").lower() not in ("y", "yes"):
+                    continue
+            c.main(["rotate-secret"])
+            _pause_before_menu()
+            continue
+
+        if choice == "server_remove":
+            profs = c.list_server_profiles()
+            if not profs:
+                print("\n[INFO] No saved server profiles found.")
+                _pause_before_menu()
+                continue
+            prof_opts: list[tuple[str, str, str]] = []
+            for p in profs:
+                slug = str(p["profile"])
+                pcfg = p.get("config") or {}
+                cid = str(pcfg.get("cluster_id") or "-")
+                active_mark = " (active)" if p.get("active") else ""
+                prof_opts.append((slug, f"{slug}{active_mark}", f"cluster={cid} · port={pcfg.get('mc_port', 25565)}"))
+            prof_opts.append(("__back__", "Back", "Cancel"))
+            target_prof = c.prompt_menu_tui("PASSMYWORLD • REMOVE PROFILE", prof_opts, allow_back=True)
+            if not target_prof or target_prof == "__back__":
+                continue
+            if c.sys.stdin.isatty():
+                confirm = _menu_prompt_line(f"\nType profile name '{target_prof}' to remove (world files stay safe): ")
+                if confirm != target_prof:
+                    print("Cancelled.")
+                    _pause_before_menu()
+                    continue
+            c.main(["server-remove", target_prof])
+            _pause_before_menu()
+            continue
+
+        if choice == "leave":
+            cid = str(cur_cfg.get("cluster_id") or "default")
+            if c.sys.stdin.isatty():
+                confirm = _menu_prompt_line(f"\nLeave cluster '{cid}' on this PC? Type LEAVE to confirm (or Enter to cancel): ")
+                if confirm != "LEAVE":
+                    continue
+            c.main(["leave"])
+            _pause_before_menu()
+            continue
+
+
+def _menu_run_tools(cur_cfg: dict[str, Any]) -> str:
+    """Sub-menu for cluster & maintenance actions. Returns '', 'reloaded', or 'uninstalled'."""
+    c = _cli()
+    while True:
+        cur_cfg = c.load_cluster_config()
+        opts = [
+            ("update", "Update PassMyWorld", "Update CLI & agent cleanly (keeps worlds)"),
+            ("setup", "Setup Wizard", "Configure new server or join with invite token"),
+            ("domain", "DuckDNS Domain", "View or set constant tailscale/DDNS domain"),
+            ("peers", "Cluster Peers", "Show configured peers & addresses"),
+            ("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"),
+            ("recover", "Break-Glass Recover", "Take ownership if peer PC is confirmed OFF"),
+            ("advanced", "Advanced / Admin", "Invite/Kick peers, Sync Push, Set Path, Agent, Leave"),
+            ("uninstall", "Uninstall Tool", "Remove PassMyWorld (worlds safe by default)"),
+            ("__back__", "Back", "Return to main menu"),
+        ]
+        choice = c.prompt_menu_tui("PASSMYWORLD • CLUSTER & TOOLS", opts, allow_back=True)
+        if not choice or choice == "__back__":
+            return ""
+        if choice == "update":
+            rc = c.cmd_self_update(cur_cfg, [], replace_process=False)
+            _pause_before_menu()
+            if rc == 0:
+                return "reloaded"
+        elif choice == "uninstall":
+            rc = c.cmd_self_uninstall(cur_cfg, [], replace_process=False)
+            if rc == 0:
+                return "uninstalled"
+            _pause_before_menu()
+        elif choice == "advanced":
+            _menu_run_advanced(cur_cfg)
+        elif choice == "setup":
+            from setup_wizard import run_setup_wizard
+            run_setup_wizard(ensure_agent_cb=c.ensure_local_agent)
+            _pause_before_menu()
+        elif choice == "domain":
+            dom = str(cur_cfg.get("duckdns_domain") or "").strip()
+            print(f"\nCurrent DuckDNS domain: {dom or '(not configured)'}")
+            if c.sys.stdin.isatty():
+                sub_dom = _menu_prompt_line("Enter new <subdomain.duckdns.org> (or Enter to keep / 'off' to disable): ")
+                if sub_dom is not None:
+                    if sub_dom.lower() == "off":
+                        cur_cfg["duckdns_domain"] = ""
+                        cur_cfg["duckdns_token"] = ""
+                        c.save_cluster_config(cur_cfg)
+                        print("[ OK ] DuckDNS disabled.")
+                    elif sub_dom:
+                        tok = _menu_prompt_line("DuckDNS token: ") or ""
+                        c.main(["domain", "set", sub_dom, tok])
+            _pause_before_menu()
+        elif choice == "peers":
+            c.cmd_peers(cur_cfg)
+            _pause_before_menu()
+        elif choice == "cleanup":
+            from utils.cloud_sync import cleanup_cloud_storage
+            ok_c, msg_c, _ = cleanup_cloud_storage(
+                cur_cfg,
+                keep_manifests=5,
+                progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+            )
+            print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}")
+            _pause_before_menu()
+        elif choice == "recover":
+            if c.sys.stdin.isatty():
+                ans = _menu_prompt_line("\nConfirm previous host PC is COMPLETELY OFF? Type RECOVER to proceed: ")
+                if ans == "RECOVER":
+                    ok_r, msg_r, _ = c.recover_ownership(cur_cfg, confirm_peer_offline=True)
+                    print(f"[{' OK ' if ok_r else 'FAIL'}] {msg_r}")
+                else:
+                    print("Cancelled.")
+            _pause_before_menu()
 
 
 def _reload_menu_process() -> int:

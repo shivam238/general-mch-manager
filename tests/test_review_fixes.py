@@ -3560,6 +3560,26 @@ class PauseAndResumeTests(unittest.TestCase):
             self.assertEqual(cli_lifecycle.cmd_menu(fake_cfg), 0)
         mock_pause_ret.assert_not_called()
 
+        # Cluster & Tools -> Advanced / Admin dispatches admin commands and backs cleanly
+        adv_menus = iter([
+            "advanced",       # Cluster & Tools -> open Advanced / Admin
+            "sync_push",      # Advanced -> Sync Push
+            "agent",          # Advanced -> Host Agent Control
+            "status",         # Host Agent -> Agent Status
+            "__back__",       # Advanced -> back to Cluster & Tools
+            "__back__",       # Cluster & Tools -> exit
+        ])
+        with (
+            mock.patch("mc_cli.load_cluster_config", return_value=fake_cfg),
+            mock.patch("mc_cli.prompt_menu_tui", side_effect=lambda *_a, **_kw: next(adv_menus)) as m_adv_tui,
+            mock.patch("mc_cli.main", return_value=0) as m_adv_main,
+            mock.patch("utils.cli_lifecycle._pause_before_menu"),
+        ):
+            res_tools = cli_lifecycle._menu_run_tools(fake_cfg)
+        self.assertEqual(res_tools, "")
+        m_adv_main.assert_has_calls([mock.call(["sync-push"]), mock.call(["agent", "status"])])
+        self.assertGreaterEqual(m_adv_tui.call_count, 5)
+
 
 if __name__ == "__main__":
     unittest.main()
