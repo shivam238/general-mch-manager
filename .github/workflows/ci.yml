@@ -29,7 +29,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install Python dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt pytest pytest-xdist
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -52,5 +52,11 @@ jobs:
               assert b"\n" not in raw.replace(b"\r\n", b""), f"{rel} contains bare LF"
           PY
 
-      - name: Run full unit test suite
-        run: python -m unittest discover -s tests -v
+      - name: Run full unit test suite (parallel)
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            python -m pytest -n 2 --dist load -v tests
+          else
+            python -m pytest -n auto --dist load -v tests
+          fi
+        shell: bash

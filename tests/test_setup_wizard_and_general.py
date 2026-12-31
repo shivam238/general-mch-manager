@@ -171,12 +171,31 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
     def test_kick_revokes_peer_rotates_secret_and_leave_removes_self(self):
         import json
         import re
+        import socket
         import subprocess
         import time
+        import urllib.request
 
         repo = Path(__file__).resolve().parent.parent
         cli = str(repo / "mc_cli.py")
         agent_py = str(repo / "mc_agent.py")
+
+        def free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        def wait_agent(port: int, timeout_s: float = 12.0) -> None:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/cluster/ping", timeout=0.5) as resp:
+                        if resp.status == 200:
+                            return
+                except Exception:
+                    pass
+                time.sleep(0.1)
+            self.fail(f"Test agent failed to become ready on port {port}")
 
         def run_cli(st: Path, args: list[str]):
             env = os.environ.copy()
@@ -194,36 +213,38 @@ class GeneralSetupWizardAndRestoreTests(unittest.TestCase):
             (srv_a / "world").mkdir()
             (srv_a / "world" / "level.dat").write_bytes(b"WORLD")
 
+            p_a, p_b, p_c, mc_p = free_port(), free_port(), free_port(), free_port()
+
             st_a.mkdir(parents=True, exist_ok=True)
-            (st_a / "cluster_config.json").write_text(json.dumps({"agent_port": 20841}), encoding="utf-8")
+            (st_a / "cluster_config.json").write_text(json.dumps({"agent_port": p_a}), encoding="utf-8")
             ea = os.environ.copy(); ea["MC_CLUSTER_STATE_DIR"] = str(st_a); ea["PYTHONPATH"] = str(repo)
             ag_a = subprocess.Popen([sys.executable, agent_py], env=ea, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            time.sleep(0.8)
             ag_b = ag_c = None
             try:
+                wait_agent(p_a)
                 self.assertEqual(run_cli(st_a, [
                     "wizard", "--role", "host", "--cluster", "KickTest",
                     "--my-name", "Admin", "--my-id", "admin-pc",
-                    "--server-path", str(srv_a), "--mc-port", "26841", "--non-interactive",
+                    "--server-path", str(srv_a), "--mc-port", str(mc_p), "--non-interactive",
                 ]).returncode, 0)
-                tok1 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", "20841", "--invite"]).stdout).group(1)
+                tok1 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", str(p_a), "--invite"]).stdout).group(1)
                 st_b.mkdir(parents=True, exist_ok=True)
-                (st_b / "cluster_config.json").write_text(json.dumps({"agent_port": 20842}), encoding="utf-8")
+                (st_b / "cluster_config.json").write_text(json.dumps({"agent_port": p_b}), encoding="utf-8")
                 eb = os.environ.copy(); eb["MC_CLUSTER_STATE_DIR"] = str(st_b); eb["PYTHONPATH"] = str(repo)
                 ag_b = subprocess.Popen([sys.executable, agent_py], env=eb, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                time.sleep(0.6)
+                wait_agent(p_b)
                 self.assertEqual(run_cli(st_b, ["wizard", "--role", "join", "--token", tok1, "--my-name", "Trusted", "--my-id", "trusted-pc", "--server-path", str(root / "srv_b"), "--non-interactive"]).returncode, 0)
-                self.assertEqual(run_cli(st_a, ["peer-add", "--id", "trusted-pc", "--name", "Trusted", "--ip", "127.0.0.1:20842"]).returncode, 0)
+                self.assertEqual(run_cli(st_a, ["peer-add", "--id", "trusted-pc", "--name", "Trusted", "--ip", f"127.0.0.1:{p_b}"]).returncode, 0)
 
-                tok2 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", "20841", "--invite"]).stdout).group(1)
+                tok2 = re.search(r'"(MCHOST-PAIR-v1:[^"]+)"', run_cli(st_a, ["pair-init", "--my-ip", "127.0.0.1", "--port", str(p_a), "--invite"]).stdout).group(1)
                 st_c.mkdir(parents=True, exist_ok=True)
-                (st_c / "cluster_config.json").write_text(json.dumps({"agent_port": 20843}), encoding="utf-8")
+                (st_c / "cluster_config.json").write_text(json.dumps({"agent_port": p_c}), encoding="utf-8")
                 ec = os.environ.copy(); ec["MC_CLUSTER_STATE_DIR"] = str(st_c); ec["PYTHONPATH"] = str(repo)
                 ag_c = subprocess.Popen([sys.executable, agent_py], env=ec, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                time.sleep(0.6)
+                wait_agent(p_c)
                 self.assertEqual(run_cli(st_c, ["wizard", "--role", "join", "--token", tok2, "--my-name", "BadUser", "--my-id", "bad-pc", "--server-path", str(root / "srv_c"), "--non-interactive"]).returncode, 0)
-                self.assertEqual(run_cli(st_a, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", "127.0.0.1:20843"]).returncode, 0)
-                self.assertEqual(run_cli(st_b, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", "127.0.0.1:20843"]).returncode, 0)
+                self.assertEqual(run_cli(st_a, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", f"127.0.0.1:{p_c}"]).returncode, 0)
+                self.assertEqual(run_cli(st_b, ["peer-add", "--id", "bad-pc", "--name", "BadUser", "--ip", f"127.0.0.1:{p_c}"]).returncode, 0)
 
                 old_secret = json.loads((st_a / "cluster_config.json").read_text())["cluster_secret"]
 

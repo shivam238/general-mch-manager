@@ -896,12 +896,17 @@ class RemainingCoverageTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
                     local_hdrs = {LOCAL_TOKEN_HEADER: get_or_create_local_token()}
                 base_url = f"http://127.0.0.1:{ag_port}"
-                for _ in range(40):
+                ping_deadline = time.monotonic() + 12.0
+                ping_ok = False
+                while time.monotonic() < ping_deadline:
                     try:
                         if requests.get(f"{base_url}/v1/cluster/ping", timeout=0.5).status_code == 200:
+                            ping_ok = True
                             break
                     except Exception:
-                        time.sleep(0.1)
+                        pass
+                    time.sleep(0.1)
+                self.assertTrue(ping_ok, f"Agent failed to start on port {ag_port}")
 
                 r_unch = requests.post(f"{base_url}/v1/local/backup", json={"mode": "diff"}, headers=local_hdrs, timeout=10)
                 self.assertEqual(r_unch.status_code, 200)

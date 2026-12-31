@@ -185,7 +185,7 @@ if command -v systemctl >/dev/null 2>&1; then
     rm -f "$SYSTEMD_USER_DIR/mc-host-agent.service"
     systemctl --user daemon-reload 2>/dev/null || true
 fi
-pkill -f "mc_agent\.py" 2>/dev/null || true
+pkill -f "$SHARE_BASE/repo/mc_agent\.py" 2>/dev/null || true
 
 echo "[2/4] Removing mcserver CLI & state/data directories..."
 rm -f "$LOCAL_BIN/mcserver"

@@ -345,7 +345,7 @@ PY
     if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files mc-host-agent.service >/dev/null 2>&1; then
         systemctl --user stop mc-host-agent.service 2>/dev/null || true
     fi
-    pkill -f "mc_agent\.py" 2>/dev/null || true
+    pkill -f "$REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
 fi
 
 mkdir -p "$SHARE_BASE" "$LOCAL_BIN"

@@ -206,7 +206,7 @@ mkdir -p "$SERVER_DIR" "$BACKUPS_DIR"
 
 # 5. Copy portable repo & install mcserver wrapper
 echo "[SETUP] Installing portable mcserver CLI to '$LOCAL_BIN/mcserver'..."
-pkill -f "mc_agent\.py" 2>/dev/null || true
+pkill -f "$REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
 rm -rf "$REPO_INSTALL"
 mkdir -p "$REPO_INSTALL"
 cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
