@@ -2,6 +2,7 @@
 title passmyworld-cli - 1-Click Installer & Updater
 set "SELF=%~f0"
 set "MCH_UPDATE_ARGS=%*"
+for %%A in (%*) do if /i "%%~A"=="--no-pause" set "MCH_UPDATE_NOPAUSE=1"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -Encoding UTF8 -LiteralPath $env:SELF; $code = ($t -split ('#PS' + '_START'), 2)[1]; & ([scriptblock]::Create($code))"
 set "RC=%ERRORLEVEL%"
 if /i "%MCH_UPDATE_NOPAUSE%"=="1" exit /b %RC%

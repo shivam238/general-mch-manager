@@ -79,6 +79,23 @@ function Resolve-Python {
 }
 
 $repoRoot = Resolve-RepoRoot
+if ($CliArgs -and $CliArgs.Count -ge 1) {
+    $subCmd = $CliArgs[0].ToLowerInvariant()
+    if ($subCmd -eq "update" -or $subCmd -eq "uninstall") {
+        $srcBat = if ($subCmd -eq "update") { Join-Path $repoRoot "update.bat" } else { Join-Path $repoRoot "windows\uninstall-mch-manager.bat" }
+        if (Test-Path -LiteralPath $srcBat) {
+            $tmpBat = Join-Path $env:TEMP ("pmw-cli-$subCmd-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".bat")
+            Copy-Item -LiteralPath $srcBat -Destination $tmpBat -Force
+            $tail = if ($CliArgs.Count -gt 1) { $CliArgs[1..($CliArgs.Count - 1)] } else { @() }
+            try {
+                & cmd.exe /c "`"$tmpBat`" --no-pause $($tail -join ' ')"
+                exit $LASTEXITCODE
+            } finally {
+                Remove-Item -LiteralPath $tmpBat -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
 $pyInfo = Resolve-Python
 $cliScript = Join-Path $repoRoot "mc_cli.py"
 

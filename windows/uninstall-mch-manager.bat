@@ -1,10 +1,14 @@
 @echo off
 title passmyworld-cli - Complete Uninstall ^& Cleanup
 set "SELF=%~f0"
+set "PMW_UNINSTALL_NOPAUSE="
+for %%A in (%*) do if /i "%%~A"=="--no-pause" set "PMW_UNINSTALL_NOPAUSE=1"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = Get-Content -Raw -Encoding UTF8 -LiteralPath $env:SELF; Invoke-Expression ($t -split ('#PS' + '_START'),2)[1]"
+set "RC=%ERRORLEVEL%"
+if defined PMW_UNINSTALL_NOPAUSE exit /b %RC%
 echo.
 pause
-exit /b
+exit /b %RC%
 
 #PS_START
 $ErrorActionPreference = 'Stop'

@@ -41,6 +41,8 @@ from utils.cli_lifecycle import (
     _rollback_failed_cloud_start,
     _stop_systemd_playit_if_needed,
     cmd_restart,
+    cmd_self_uninstall,
+    cmd_self_update,
     cmd_launch_check,
     cmd_win_backup,
     cmd_win_console,
@@ -690,6 +692,10 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         return cmd_win_off(cfg)
     if cmd == "restart" or (cmd == "full" and rest and rest[0].lower() == "restart"):
         return cmd_restart(cfg)
+    if cmd == "update":
+        return cmd_self_update(cfg, rest)
+    if cmd == "uninstall":
+        return cmd_self_uninstall(cfg, rest)
     if cmd == "status":
         watch_flag = any(a in ("--watch", "-w") for a in rest)
         return cmd_status(cfg, brief=False, watch=watch_flag)

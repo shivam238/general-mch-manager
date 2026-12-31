@@ -3218,6 +3218,46 @@ class PauseAndResumeTests(unittest.TestCase):
                     (Path(__file__).resolve().parent.parent / "linux" / "passmyworld-launch.sh").read_text(encoding="utf-8"),
                 )
 
+    def test_update_and_uninstall_commands_guard_running_and_paused_and_exec_temp_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                srv = Path(tmp) / "srv"
+                srv.mkdir()
+                cfg = save_cluster_config({
+                    "enabled": False,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "backups"),
+                })
+
+                # Refuses when running
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": True}):
+                    self.assertEqual(cli_lifecycle.cmd_self_update(cfg, []), 1)
+                    self.assertEqual(cli_lifecycle.cmd_self_uninstall(cfg, []), 1)
+
+                # Refuses when paused with active services
+                save_ownership({"owner_id": "host-a", "mc_state": "paused", "epoch": 1})
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}):
+                    self.assertEqual(cli_lifecycle.cmd_self_update(cfg, []), 1)
+                    self.assertEqual(cli_lifecycle.cmd_self_uninstall(cfg, []), 1)
+
+                # Stopped: copies script to temp location and invokes via exec/cmd cleanly
+                save_ownership({"owner_id": "host-a", "mc_state": "stopped", "epoch": 1})
+                with (
+                    mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}),
+                    mock.patch("utils.cli_lifecycle._exec_temp_script", return_value=0) as mock_exec,
+                ):
+                    self.assertEqual(cli_lifecycle.cmd_self_update(cfg, ["--branch", "main"]), 0)
+                    self.assertEqual(mock_exec.call_args[0][0].name, "update.bat" if os.name == "nt" else "update.sh")
+                    self.assertEqual(mock_exec.call_args[0][1], ["--branch", "main"])
+
+                    self.assertEqual(cli_lifecycle.cmd_self_uninstall(cfg, []), 0)
+                    self.assertEqual(
+                        mock_exec.call_args[0][0].name,
+                        "uninstall-mch-manager.bat" if os.name == "nt" else "uninstall-mch-manager.sh",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

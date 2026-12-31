@@ -1230,3 +1230,101 @@ def cmd_launch_check(cfg: dict[str, Any], *, record_sha: str = "", record_curren
     print(f"UPDATE {remote_sha}")
     return 42
 
+
+def _resolve_installed_repo_root() -> Path:
+    c = _cli()
+    cand = Path(c.__file__).resolve().parent
+    if (cand / "mc_cli.py").is_file():
+        return cand
+    env_dir = os.environ.get("MC_HOST_MANAGER_DIR", "").strip()
+    if env_dir and (Path(env_dir) / "mc_cli.py").is_file():
+        return Path(env_dir).resolve()
+    return Path.home() / ".local" / "share" / "mc-host-manager" / "repo"
+
+
+def _exec_temp_script(src_path: Path, args: list[str], *, label: str) -> int:
+    import tempfile
+
+    if not src_path.is_file():
+        print(f"[FAIL] {label} script not found: {src_path}", file=sys.stderr)
+        return 1
+    if _is_windows():
+        tmp_dir = Path(tempfile.gettempdir())
+        tmp_copy = tmp_dir / f"pmw-cli-{label}-{os.getpid()}.bat"
+        tmp_copy.write_bytes(src_path.read_bytes())
+        try:
+            res = subprocess.run(["cmd.exe", "/c", "call", str(tmp_copy), "--no-pause", *args], check=False)
+            return int(res.returncode)
+        finally:
+            tmp_copy.unlink(missing_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f"pmw-cli-{label}-", suffix=".sh")
+    os.close(fd)
+    tmp_copy = Path(tmp_name)
+    tmp_copy.write_bytes(src_path.read_bytes())
+    os.chmod(tmp_copy, 0o700)
+    os.execvp(
+        "bash",
+        [
+            "bash",
+            "-c",
+            'rc=0; bash "$1" "${@:2}" || rc=$?; rm -f "$1"; exit "$rc"',
+            "_",
+            str(tmp_copy),
+            *args,
+        ],
+    )
+    return 0
+
+
+def _run_maintenance_script(
+    cfg: dict[str, Any],
+    *,
+    label: str,
+    action_gerund: str,
+    win_rel: str,
+    linux_rel: str,
+    args: list[str] | None = None,
+) -> int:
+    c = _cli()
+    rt = c.inspect_minecraft_runtime(
+        cfg.get("server_dir", ""),
+        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+        mc_port=int(cfg.get("mc_port", 25565)),
+    )
+    if rt["running"]:
+        print(f"[FAIL] Minecraft is currently running. Run 'mcserver off' first before {action_gerund}.", file=sys.stderr)
+        return 1
+    own = c.load_ownership(cfg)
+    if str(own.get("mc_state") or "") == "paused":
+        print(f"[FAIL] Server is currently paused with providers active. Run 'mcserver off' first before {action_gerund}.", file=sys.stderr)
+        return 1
+    repo = _resolve_installed_repo_root()
+    script = repo / (win_rel if _is_windows() else linux_rel)
+    return _exec_temp_script(script, list(args or []), label=label)
+
+
+def cmd_self_update(cfg: dict[str, Any], args: list[str] | None = None) -> int:
+    """Update passmyworld-cli cleanly using the bundled updater script."""
+    return _run_maintenance_script(
+        cfg,
+        label="update",
+        action_gerund="updating",
+        win_rel="update.bat",
+        linux_rel="update.sh",
+        args=args,
+    )
+
+
+def cmd_self_uninstall(cfg: dict[str, Any], args: list[str] | None = None) -> int:
+    """Safely uninstall passmyworld-cli while keeping worlds/backups unless explicitly deleted."""
+    return _run_maintenance_script(
+        cfg,
+        label="uninstall",
+        action_gerund="uninstalling",
+        win_rel="windows/uninstall-mch-manager.bat",
+        linux_rel="linux/uninstall-mch-manager.sh",
+        args=args,
+    )
+
