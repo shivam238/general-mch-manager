@@ -2047,6 +2047,43 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                 self.assertNotIn(f"clusters/smp-one/objects/{orphan_sha}", store)
                 self.assertIn(f"clusters/smp-one/manifests/{msha}.json", store)
                 self.assertTrue(all(a.startswith("AWS4-HMAC-SHA256 ") for a in auth_seen))
+
+                # Admin key override signs DELETE requests with the admin key instead of member key
+                store[f"clusters/smp-one/objects/{orphan_sha}"] = b"ORPHAN2"
+                del_auths: list[str] = []
+                with mock.patch.object(cloud_sync, "fetch_cloud_state", return_value=(True, "ok", {"mc_state": "stopped", "sync_state": "synced", "manifest_sha256": msha, "owner_id": "host-a"})), \
+                     mock.patch.object(cloud_sync, "reserve_cloud_start", return_value=(True, "ok", {})), \
+                     mock.patch.object(cloud_sync, "release_cloud_reservation"):
+                    auth_seen.clear()
+                    ok_adm, msg_adm, _ = cloud_sync.cleanup_cloud_storage(
+                        cfg_push,
+                        keep_manifests=1,
+                        admin_s3_access_key="ADMIN_KEY",
+                        admin_s3_secret_key="ADMIN_SEC",
+                    )
+                    del_auths = list(auth_seen)
+                self.assertTrue(ok_adm, msg_adm)
+                self.assertTrue(any("Credential=ADMIN_KEY/" in a for a in del_auths), "Expected DELETE to use admin key")
+
+                # Failing list_objects must abort push instead of re-uploading all files blindly
+                with mock.patch.object(s3_client, "list_objects", side_effect=RuntimeError("S3 network error")):
+                    ok_fail, msg_fail, _ = cloud_sync.push_server_to_cloud(cfg_push)
+                self.assertFalse(ok_fail)
+                self.assertIn("Failed to list existing S3 objects", msg_fail)
+
+                # Leave command must wipe all cloud_s3_* fields too
+                os.environ["MC_SERVER_PROFILE"] = "p2"
+                with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}), \
+                     mock.patch("mc_cli.remove_cloud_peer"):
+                    rc_leave = mc_cli.main(["leave", "--force-abandon"])
+                self.assertEqual(rc_leave, 0)
+                cfg_after_leave = load_cluster_config()
+                self.assertEqual(cfg_after_leave.get("cloud_storage_type"), "")
+                self.assertEqual(cfg_after_leave.get("cloud_s3_endpoint"), "")
+                self.assertEqual(cfg_after_leave.get("cloud_s3_bucket"), "")
+                self.assertEqual(cfg_after_leave.get("cloud_s3_access_key"), "")
+                self.assertEqual(cfg_after_leave.get("cloud_s3_secret_key"), "")
+                self.assertFalse(cloud_sync.cloud_configured(cfg_after_leave))
             finally:
                 srv_http.shutdown()
                 srv_http.server_close()
@@ -2058,6 +2095,50 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                     os.environ.pop("MC_SERVER_PROFILE", None)
                 else:
                     os.environ["MC_SERVER_PROFILE"] = old_prof
+
+    def test_s3_multipart_complete_http200_error_xml_raises_and_aborts(self):
+        from utils import s3_client
+
+        calls: list[tuple[str, str]] = []
+
+        class _FakeResp:
+            def __init__(self, status_code: int, content: bytes = b"", headers: dict[str, str] | None = None):
+                self.status_code = status_code
+                self.content = content
+                self.text = content.decode("utf-8", errors="replace")
+                self.headers = headers or {}
+
+        class _FakeSess:
+            def post(self, url, data=None, headers=None, timeout=None):
+                if "uploads=" in url or url.endswith("?uploads=") or "?uploads" in url:
+                    calls.append(("INIT", url))
+                    return _FakeResp(200, b"<InitiateMultipartUploadResult><UploadId>up-err-1</UploadId></InitiateMultipartUploadResult>")
+                calls.append(("COMPLETE", url))
+                return _FakeResp(200, b"<Error><Code>InternalError</Code><Message>assembly failed</Message></Error>")
+
+            def put(self, url, data=None, headers=None, timeout=None):
+                calls.append(("PART", url))
+                return _FakeResp(200, b"", headers={"ETag": '"etag1"'})
+
+            def delete(self, url, headers=None, timeout=None):
+                calls.append(("ABORT", url))
+                return _FakeResp(204, b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "region.mca"
+            fp.write_bytes(b"R" * 300)
+            cfg = {
+                "cloud_s3_endpoint": "https://s3.us-west-004.backblazeb2.com",
+                "cloud_s3_bucket": "bkt",
+                "cloud_s3_access_key": "K",
+                "cloud_s3_secret_key": "S",
+            }
+            with mock.patch.object(s3_client, "BLOCK_THRESHOLD_BYTES", 100), \
+                 mock.patch.object(s3_client, "BLOCK_CHUNK_BYTES", 120):
+                with self.assertRaises(RuntimeError) as ctx:
+                    s3_client.upload_file(_FakeSess(), cfg, "objects/test", fp, 300)
+            self.assertIn("InternalError", str(ctx.exception))
+            self.assertTrue(any(kind == "ABORT" and "uploadId=up-err-1" in url for kind, url in calls))
 
 
 if __name__ == "__main__":

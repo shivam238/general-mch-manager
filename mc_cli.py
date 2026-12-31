@@ -490,11 +490,15 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p = argparse.ArgumentParser()
         p.add_argument("--keep", type=int, default=5)
         p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--admin-key", default="")
+        p.add_argument("--admin-secret", default="")
         ns = p.parse_args(rest)
         ok_c, msg_c, _ = cleanup_cloud_storage(
             cfg,
             keep_manifests=ns.keep,
             dry_run=ns.dry_run,
+            admin_s3_access_key=ns.admin_key,
+            admin_s3_secret_key=ns.admin_secret,
             progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
         )
         print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}", file=(sys.stdout if ok_c else sys.stderr))

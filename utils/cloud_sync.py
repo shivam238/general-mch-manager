@@ -607,6 +607,8 @@ def cleanup_cloud_storage(
     keep_manifests: int = 5,
     dry_run: bool = False,
     admin_sas_url: str = "",
+    admin_s3_access_key: str = "",
+    admin_s3_secret_key: str = "",
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Safely prune stale manifests and unreferenced object blobs, keeping the active + N newest manifests."""
@@ -751,8 +753,24 @@ def cleanup_cloud_storage(
             return True, f"Cloud already clean (0 orphaned objects; keeping {len(kept_blobs)} snapshot(s), {summary['kept_mb']} MB).", summary
 
         if storage_kind == "s3":
+            adm_k = str(admin_s3_access_key or os.environ.get("MC_S3_ADMIN_KEY") or "").strip()
+            adm_s = str(admin_s3_secret_key or os.environ.get("MC_S3_ADMIN_SECRET") or "").strip()
+            del_cfg = dict(cfg)
+            if adm_k and adm_s:
+                del_cfg["cloud_s3_access_key"] = adm_k
+                del_cfg["cloud_s3_secret_key"] = adm_s
+
             def _do_delete(bname: str) -> None:
-                s3_client.delete_object(sess, cfg, bname)
+                try:
+                    s3_client.delete_object(sess, del_cfg, bname)
+                except RuntimeError as exc:
+                    msg_e = str(exc)
+                    if "HTTP 403" in msg_e or "AccessDenied" in msg_e:
+                        raise RuntimeError(
+                            "S3 delete denied (HTTP 403 / AccessDenied). If your shared key is Read+Write-only for friend safety, "
+                            "pass --admin-key <KEY_ID> --admin-secret <SECRET> on the bucket owner's PC."
+                        ) from exc
+                    raise
         else:
             delete_sas = str(admin_sas_url or "").strip() or _mint_temp_delete_sas(read_sas)
             if not delete_sas:
@@ -873,9 +891,9 @@ def push_server_to_cloud(
     if storage_kind == "s3":
         try:
             raw_s3 = s3_client.list_objects(_http_session(), cfg, prefix=obj_prefix)
-            existing = {k: int(v.get("size", -1)) for k, v in raw_s3.items()}
-        except Exception:
-            existing = {}
+        except Exception as exc:
+            return False, f"Failed to list existing S3 objects before push: {exc}", {}
+        existing = {k: int(v.get("size", -1)) for k, v in raw_s3.items()}
     else:
         existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
 

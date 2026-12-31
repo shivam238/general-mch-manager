@@ -234,7 +234,18 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
     r_init = sess.post(init_url, headers=init_hdrs, timeout=30.0)
     if r_init.status_code not in (200, 201):
         raise RuntimeError(f"S3 multipart init failed for {key} (HTTP {r_init.status_code}): {r_init.text[:200]}")
-    init_root = ET.fromstring(r_init.content)
+    try:
+        init_root = ET.fromstring(r_init.content)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"S3 multipart init returned invalid XML for {key}: {exc}") from exc
+    if _strip_ns(init_root.tag) == "Error":
+        err_msg = " / ".join(
+            el.text.strip()
+            for tag in ("Code", "Message")
+            for el in init_root.iter()
+            if _strip_ns(el.tag) == tag and el.text and el.text.strip()
+        )
+        raise RuntimeError(f"S3 multipart init returned error for {key}: {err_msg or r_init.text[:200]}")
     upload_id = ""
     for el in init_root.iter():
         if _strip_ns(el.tag) == "UploadId" and el.text:
@@ -281,6 +292,21 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
         r_comp = sess.post(c_url, data=comp_body, headers=c_hdrs, timeout=60.0)
         if r_comp.status_code not in (200, 201):
             raise RuntimeError(f"S3 multipart complete failed for {key} (HTTP {r_comp.status_code}): {r_comp.text[:200]}")
+        try:
+            comp_root = ET.fromstring(r_comp.content)
+        except ET.ParseError as exc:
+            raise RuntimeError(f"S3 multipart complete returned invalid XML for {key}: {exc}") from exc
+        if _strip_ns(comp_root.tag) != "CompleteMultipartUploadResult":
+            err_msg = " / ".join(
+                el.text.strip()
+                for tag in ("Code", "Message")
+                for el in comp_root.iter()
+                if _strip_ns(el.tag) == tag and el.text and el.text.strip()
+            )
+            raise RuntimeError(
+                f"S3 multipart complete returned unexpected XML root '{_strip_ns(comp_root.tag)}' for {key}: "
+                f"{err_msg or r_comp.text[:200]}"
+            )
     except Exception:
         try:
             ab_url, ab_hdrs = _sign_s3_headers(s3, "DELETE", key, query_params={"uploadId": upload_id})

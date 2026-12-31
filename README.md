@@ -15,14 +15,14 @@ Built so **2, 3, or any number of trusted friends** (mixing Linux and Windows) c
 - **No 24/7 paid hosting needed:** Whoever wants to play starts the server on their own PC.
 - **No world corruption / split-brain:** Only **one host** can hold the active lock at any time (fail-closed).
 - **Zero manual ZIPping or file copying:** World saves, `mods/`, `plugins/`, `config/`, `server.properties`, and JARs sync incrementally by SHA-256 hash—unchanged files are skipped in milliseconds.
-- **Play even if your friend's PC is OFF (Cloud Mode):** When enabled with Cloudflare Worker + Azure Blob Storage, the latest snapshot stays in Cloud so anyone in the group can boot the server anytime.
+- **Play even if your friend's PC is OFF (Cloud Mode):** When enabled with Cloudflare Worker + **Free S3 Storage (Backblaze B2 / Cloudflare R2)** or Azure Blob Storage, the latest snapshot stays in Cloud so anyone in the group can boot the server anytime.
 - **Run multiple independent servers on one PC:** Keep separate profiles (`alpha-smp`, `skyblock-smp`, etc.) with isolated configs, ports, and Cloud prefixes.
 
 ---
 
 ## How It Works
 
-Every host runs a lightweight local background daemon (`mc_agent.py` on port `7842+`). When you run `mcserver on` or `mcserver off`, the CLI coordinates with peers and (when configured) your Cloudflare Durable Object lock + Azure Blob container:
+Every host runs a lightweight local background daemon (`mc_agent.py` on port `7842+`). When you run `mcserver on` or `mcserver off`, the CLI coordinates with peers and (when configured) your Cloudflare Durable Object lock + S3 / Azure Blob storage:
 
 ```mermaid
 flowchart LR
@@ -31,7 +31,7 @@ flowchart LR
     Agent --> Watcher["OfflineAutoSyncWatcher (30s idle check)"]
     Agent <-->|"HMAC-SHA256 P2P Sync"| Peer["Friends' mc_agent.py"]
     Agent <-->|"Atomic Epoch Lock"| CF["Cloudflare Worker + Durable Object"]
-    Agent <-->|"Delta Objects & Manifests"| AZ["Azure Blob Storage"]
+    Agent <-->|"Delta Objects & Manifests"| S3["Backblaze B2 / R2 / Azure Blob"]
 ```
 
 ### Step-by-Step Lifecycle
@@ -59,8 +59,8 @@ flowchart LR
 - **Cross-Platform Installer (`setup.sh` & `setup.bat`):** Sets up Python `3.10+`, dependencies (`requests`, `psutil`), Java check, signed `playit` binary auto-download, Tailscale guidance/checks, firewall rules, background service (`systemd --user` on Linux / Scheduled Task on Windows), Windows dual-boot UTC clock check (`w32tm`), and `mcserver` on `PATH`.
 - **Two Coordination Modes:**
   1. **P2P Direct via Tailscale** *(100% free, zero cloud accounts required)*
-  2. **Always-On Cloud Mode** *(Cloudflare Worker Durable Object + Azure Blob Storage — host anytime even when friends are offline)*
-- **Multi-Server Profile Support:** `mcserver setup --new-profile`, `mcserver servers`, `mcserver use <profile>`, and `--server <name>` / `-s <name>`. Auto-migrates single-server configs, allocates unique `agent_port`s, and isolates shared Azure containers with `cloud_prefix = clusters/<cluster_id>/`.
+  2. **Always-On Cloud Mode** *(Cloudflare Worker Durable Object + Backblaze B2 / Cloudflare R2 S3 or Azure Blob Storage — host anytime even when friends are offline)*
+- **Multi-Server Profile Support:** `mcserver setup --new-profile`, `mcserver servers`, `mcserver use <profile>`, and `--server <name>` / `-s <name>`. Auto-migrates single-server configs, allocates unique `agent_port`s, and isolates shared Azure containers / S3 buckets with `cloud_prefix = clusters/<cluster_id>/`.
 - **Fast Verified Backups & Restores:**
   - Instant **Delta Pre-Sync Backups** (`pre-sync-delta-*.tar.gz`) before incoming syncs (`--no-backup` to skip)
   - Differential changes-only snapshots via `mcserver backup` & full `.tar.gz` + `.sha256` snapshots via `mcserver backup all`
