@@ -344,7 +344,14 @@ if [[ -n "$PAIR_TOKEN" ]]; then
     echo "[SETUP] Joining cluster..."
     "$LOCAL_BIN/mcserver" pair-join "$PAIR_TOKEN" --my-id "$NODE_ID" --my-name "$NODE_NAME" --smp-root "$SMP_ROOT" --port "$AGENT_PORT"
 elif (( NON_INTERACTIVE == 0 && SKIP_WIZARD == 0 )); then
-    "$LOCAL_BIN/mcserver" wizard
+    if [[ -t 0 ]]; then
+        "$LOCAL_BIN/mcserver" wizard
+    elif { : </dev/tty; } 2>/dev/null; then
+        "$LOCAL_BIN/mcserver" wizard </dev/tty
+    else
+        echo "[INFO ] No interactive terminal detected; running setup with non-interactive defaults..."
+        "$LOCAL_BIN/mcserver" wizard --non-interactive
+    fi
 fi
 
 echo

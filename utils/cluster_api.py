@@ -32,7 +32,7 @@ from utils.handover import (
     handle_handover_commit,
     handle_handover_prepare,
 )
-from utils.process_guard import inspect_minecraft_runtime, wait_for_minecraft_stopped
+from utils.process_guard import inspect_minecraft_runtime, pid_alive, wait_for_minecraft_stopped
 from utils.providers_win import WindowsProviderManager
 from utils.sync_manifest import (
     _world_dir_names,
@@ -56,7 +56,8 @@ def set_active_operation(
     *,
     state: str = "idle",
     detail: str = "",
-    ttl_s: float = 1800.0,
+    ttl_s: float = 25.0,
+    owner_pid: int | None = None,
 ) -> dict[str, Any]:
     key = str(Path(state_dir).expanduser().resolve())
     norm_state = str(state or "idle").strip().lower() or "idle"
@@ -67,12 +68,24 @@ def set_active_operation(
             return {"state": "idle", "detail": "", "elapsed_s": 0}
         prev = _active_ops.get(key)
         started_at = float(prev["started_at"]) if (prev and prev.get("started_at")) else now
-        entry = {
+        pid_val: int | None = None
+        if owner_pid is not None:
+            try:
+                cand_pid = int(owner_pid)
+                if cand_pid > 0:
+                    pid_val = cand_pid
+            except (TypeError, ValueError):
+                pid_val = None
+        elif prev and prev.get("owner_pid") and str(prev.get("state") or "") == norm_state:
+            pid_val = int(prev["owner_pid"])
+        entry: dict[str, Any] = {
             "state": norm_state,
             "detail": str(detail or "").strip()[:140],
             "started_at": started_at,
-            "expires_at": now + max(10.0, min(3600.0, float(ttl_s or 1800.0))),
+            "expires_at": now + max(5.0, min(120.0, float(ttl_s or 25.0))),
         }
+        if pid_val is not None:
+            entry["owner_pid"] = pid_val
         _active_ops[key] = entry
         return {
             "state": entry["state"],
@@ -89,6 +102,10 @@ def get_active_operation(state_dir: str | Path) -> dict[str, Any]:
         if not entry:
             return {"state": "idle", "detail": "", "elapsed_s": 0}
         if now > float(entry.get("expires_at") or 0):
+            _active_ops.pop(key, None)
+            return {"state": "idle", "detail": "", "elapsed_s": 0}
+        op_pid = entry.get("owner_pid")
+        if op_pid is not None and not pid_alive(int(op_pid)):
             _active_ops.pop(key, None)
             return {"state": "idle", "detail": "", "elapsed_s": 0}
         return {
@@ -315,13 +332,21 @@ class OfflineAutoSyncWatcher:
             cloud_sync_err = ""
             if expired_cloud_push:
                 cloud_sync_ok = False
-                set_active_operation(state_dir, state="pushing_cloud", detail="Syncing expired pause session to Cloud")
+                set_active_operation(state_dir, state="pushing_cloud", detail="Syncing expired pause session to Cloud", owner_pid=os.getpid())
                 try:
                     ok_ms, msg_ms, cs_stopped = mark_cloud_stopped(cfg)
                     if not ok_ms:
                         cloud_sync_err = f"mark-stopped failed: {msg_ms}"
                     else:
-                        push_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
+                        push_kw: dict[str, Any] = {
+                            "backup_file": str(own.get("last_backup_file") or ""),
+                            "progress_cb": lambda _p, _m: set_active_operation(
+                                state_dir,
+                                state="pushing_cloud",
+                                detail="Syncing expired pause session to Cloud",
+                                owner_pid=os.getpid(),
+                            ),
+                        }
                         if isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None:
                             push_kw["expected_epoch"] = int(cs_stopped["epoch"])
                         ok_p, msg_p, cstate2 = push_server_to_cloud(cfg, **push_kw)
@@ -467,9 +492,18 @@ class OfflineAutoSyncWatcher:
                 state_dir,
                 state="pushing_cloud",
                 detail="Auto-syncing offline changes to Cloud",
+                owner_pid=os.getpid(),
             )
             try:
-                watch_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
+                watch_kw: dict[str, Any] = {
+                    "backup_file": str(own.get("last_backup_file") or ""),
+                    "progress_cb": lambda _p, _m: set_active_operation(
+                        state_dir,
+                        state="pushing_cloud",
+                        detail="Auto-syncing offline changes to Cloud",
+                        owner_pid=os.getpid(),
+                    ),
+                }
                 if cstate.get("epoch") is not None:
                     watch_kw["expected_epoch"] = int(cstate["epoch"])
                 ok_p, msg_p, cstate2 = push_server_to_cloud(cfg, **watch_kw)
@@ -877,12 +911,14 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         if path == "/v1/local/operation":
             op_state = str(body.get("state") or "idle").strip().lower()
             op_detail = str(body.get("detail") or "").strip()
-            op_ttl = float(body.get("ttl_s") or 1800.0)
+            op_ttl = float(body.get("ttl_s") or 25.0)
+            op_pid = body.get("owner_pid")
             res_op = set_active_operation(
                 get_cluster_state_dir(),
                 state=op_state,
                 detail=op_detail,
                 ttl_s=op_ttl,
+                owner_pid=op_pid,
             )
             _send_json(handler, {"ok": True, "active_operation": res_op})
             return True

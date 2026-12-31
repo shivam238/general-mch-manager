@@ -78,7 +78,12 @@ def _detect_java_version() -> str:
         return "Not found"
 
 
+_PROMPT_COUNTER = 0
+
+
 def _prompt(label: str, default: str = "") -> str:
+    global _PROMPT_COUNTER
+    _PROMPT_COUNTER += 1
     suffix = f" [{default}]" if default else ""
     val = input(f"{label}{suffix}: ").strip()
     return val if val else default
@@ -99,6 +104,8 @@ def _prompt_int(label: str, default: int, *, min_val: int = 1, max_val: int = 65
 
 
 def _prompt_yes_no(label: str, default_yes: bool = False) -> bool:
+    global _PROMPT_COUNTER
+    _PROMPT_COUNTER += 1
     hint = "Y/n" if default_yes else "y/N"
     raw = input(f"{label} [{hint}]: ").strip().lower()
     if not raw:
@@ -336,6 +343,78 @@ def _print_env_banner() -> dict[str, Any]:
 
 
 def run_setup_wizard(
+    *,
+    role: str = "",
+    cluster_name: str = "",
+    node_name: str = "",
+    node_id: str = "",
+    server_path: str = "",
+    server_jar: str = "",
+    min_ram: str = "",
+    max_ram: str = "",
+    mc_port: int | None = None,
+    voicechat_port: int | None = None,
+    cloud_url: str = "",
+    cloud_storage: str = "",
+    cloud_sas: str = "",
+    s3_endpoint: str = "",
+    s3_bucket: str = "",
+    s3_region: str = "",
+    s3_access_key: str = "",
+    s3_secret_key: str = "",
+    duckdns_domain: str = "",
+    duckdns_token: str = "",
+    invite_token: str = "",
+    allow_console_friends: bool | None = None,
+    non_interactive: bool = False,
+    ensure_agent_cb=None,
+    profile: str = "",
+    new_profile: bool = False,
+) -> int:
+    global _PROMPT_COUNTER
+    _PROMPT_COUNTER = 0
+    call_kwargs = dict(
+        role=role,
+        cluster_name=cluster_name,
+        node_name=node_name,
+        node_id=node_id,
+        server_path=server_path,
+        server_jar=server_jar,
+        min_ram=min_ram,
+        max_ram=max_ram,
+        mc_port=mc_port,
+        voicechat_port=voicechat_port,
+        cloud_url=cloud_url,
+        cloud_storage=cloud_storage,
+        cloud_sas=cloud_sas,
+        s3_endpoint=s3_endpoint,
+        s3_bucket=s3_bucket,
+        s3_region=s3_region,
+        s3_access_key=s3_access_key,
+        s3_secret_key=s3_secret_key,
+        duckdns_domain=duckdns_domain,
+        duckdns_token=duckdns_token,
+        invite_token=invite_token,
+        allow_console_friends=allow_console_friends,
+        ensure_agent_cb=ensure_agent_cb,
+        profile=profile,
+        new_profile=new_profile,
+    )
+    try:
+        return _run_setup_wizard_impl(**call_kwargs, non_interactive=non_interactive)
+    except EOFError:
+        if not non_interactive and _PROMPT_COUNTER <= 1:
+            print("[INFO] No interactive input available (EOF); running setup with non-interactive defaults.")
+            return _run_setup_wizard_impl(**call_kwargs, non_interactive=True)
+        print(
+            "[FAIL] Setup aborted: stdin reached EOF (no interactive terminal attached). "
+            "Re-run inside a terminal or pass '--non-interactive'.",
+            file=sys.stderr,
+        )
+        return 1
+
+
+def _run_setup_wizard_impl(
     *,
     role: str = "",
     cluster_name: str = "",

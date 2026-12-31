@@ -1,8 +1,11 @@
 """Cluster lock hooks, pre-start/post-stop orchestration, and Cloud push helpers."""
 from __future__ import annotations
 
+import atexit
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +46,68 @@ def _check_any_peer_mc_running(cfg: dict[str, Any], *, skip_peer_poll: str = "")
     return True, ""
 
 
-def _set_local_operation(cfg: dict[str, Any], state: str, detail: str = "", ttl_s: int = 1800) -> None:
+_op_hb_lock = threading.Lock()
+_op_hb_stop: threading.Event | None = None
+_op_hb_thread: threading.Thread | None = None
+_op_hb_cfg: dict[str, Any] | None = None
+
+
+def _stop_local_op_heartbeat() -> None:
+    global _op_hb_stop, _op_hb_thread
+    with _op_hb_lock:
+        ev = _op_hb_stop
+        _op_hb_stop = None
+        _op_hb_thread = None
+    if ev is not None:
+        ev.set()
+
+
+def _post_local_operation_once(cfg: dict[str, Any], state: str, detail: str, ttl_s: float) -> None:
     try:
-        _cli()._local_post(cfg, "/v1/local/operation", {"state": state, "detail": detail, "ttl_s": ttl_s}, timeout=2.5)
+        _cli()._local_post(
+            cfg,
+            "/v1/local/operation",
+            {"state": state, "detail": detail, "ttl_s": ttl_s, "owner_pid": os.getpid()},
+            timeout=2.5,
+        )
     except Exception:
         pass
+
+
+def _cleanup_op_on_exit() -> None:
+    cfg = _op_hb_cfg
+    has_active = _op_hb_stop is not None
+    _stop_local_op_heartbeat()
+    if has_active and cfg is not None:
+        _post_local_operation_once(cfg, "idle", "", 25.0)
+
+
+atexit.register(_cleanup_op_on_exit)
+
+
+def _set_local_operation(cfg: dict[str, Any], state: str, detail: str = "", ttl_s: int = 25) -> None:
+    global _op_hb_stop, _op_hb_thread, _op_hb_cfg
+    norm_state = str(state or "idle").strip().lower() or "idle"
+    _stop_local_op_heartbeat()
+    eff_ttl = max(5.0, min(120.0, float(ttl_s or 25)))
+    _post_local_operation_once(cfg, norm_state, detail, eff_ttl)
+    if norm_state == "idle":
+        _op_hb_cfg = None
+        return
+
+    stop_evt = threading.Event()
+    interval = max(2.0, min(8.0, eff_ttl / 3.0))
+
+    def _renew_loop() -> None:
+        while not stop_evt.wait(interval):
+            _post_local_operation_once(cfg, norm_state, detail, eff_ttl)
+
+    th = threading.Thread(target=_renew_loop, daemon=True)
+    with _op_hb_lock:
+        _op_hb_cfg = cfg
+        _op_hb_stop = stop_evt
+        _op_hb_thread = th
+    th.start()
 
 
 def _check_peer_active_operations(cfg: dict[str, Any], *, skip_peer_poll: str = "") -> tuple[bool, str]:

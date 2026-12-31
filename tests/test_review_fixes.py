@@ -4439,6 +4439,69 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                     else:
                         os.environ[k] = v
 
+    def test_operation_heartbeat_dead_pid_expiry_and_wizard_eof_fallback(self):
+        import setup_wizard
+        from utils import cli_cluster, cluster_api
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp) / "state"
+            st.mkdir()
+            # 1. Operation registered by a dead CLI PID clears IMMEDIATELY on get_active_operation()
+            with mock.patch("utils.cluster_api.pid_alive", return_value=False):
+                cluster_api.set_active_operation(st, state="handover", detail="Handover from HostA", ttl_s=25.0, owner_pid=999999)
+                self.assertEqual(cluster_api.get_active_operation(st)["state"], "idle")
+
+            # 2. Live PID keeps operation active (and short default TTL is capped <= 120s, default 25s)
+            with mock.patch("utils.cluster_api.pid_alive", return_value=True):
+                op = cluster_api.set_active_operation(st, state="handover", detail="Handover from HostA", owner_pid=os.getpid())
+                self.assertEqual(op["state"], "handover")
+                self.assertEqual(cluster_api.get_active_operation(st)["state"], "handover")
+                cluster_api.set_active_operation(st, state="idle")
+
+            # 3. CLI _set_local_operation sends owner_pid & short TTL and cancels cleanly on idle
+            posts: list[tuple[str, dict]] = []
+
+            def fake_local_post(_cfg, path, payload=None, timeout=2.5):
+                posts.append((path, dict(payload or {})))
+                return 200, {"ok": True}
+
+            with mock.patch.object(mc_cli, "_local_post", side_effect=fake_local_post):
+                cli_cluster._set_local_operation({"agent_port": 7842}, "handover", "syncing")
+                cli_cluster._set_local_operation({"agent_port": 7842}, "idle")
+            self.assertEqual(posts[0][0], "/v1/local/operation")
+            self.assertEqual(posts[0][1]["owner_pid"], os.getpid())
+            self.assertLessEqual(posts[0][1]["ttl_s"], 30)
+            self.assertEqual(posts[-1][1]["state"], "idle")
+
+            # 4. Wizard EOF on initial prompt falls back to non-interactive cleanly instead of EOFError crash
+            fake_home = Path(tmp) / "home_eof"
+            srv_eof = Path(tmp) / "srv_eof"
+            srv_eof.mkdir()
+            (srv_eof / "server.jar").write_bytes(b"JAR")
+            old_sd = os.environ.get("MC_CLUSTER_STATE_DIR")
+            old_home = os.environ.get("HOME")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st / "wiz_state")
+                os.environ["HOME"] = str(fake_home)
+                with mock.patch("builtins.input", side_effect=EOFError()), \
+                     mock.patch.object(setup_wizard, "collect_tailscale_info", return_value={"connected": False, "ipv4": ""}), \
+                     mock.patch.object(setup_wizard, "get_lan_ipv4", return_value="127.0.0.1"):
+                    rc = setup_wizard.run_setup_wizard(server_path=str(srv_eof))
+                self.assertEqual(rc, 0)
+
+                # EOF mid-flow during join returns exit code 1 cleanly without unhandled EOFError
+                with mock.patch("builtins.input", side_effect=["2", EOFError()]), \
+                     mock.patch.object(setup_wizard, "collect_tailscale_info", return_value={"connected": False, "ipv4": ""}), \
+                     mock.patch.object(setup_wizard, "get_lan_ipv4", return_value="127.0.0.1"):
+                    rc_mid = setup_wizard.run_setup_wizard()
+                self.assertEqual(rc_mid, 1)
+            finally:
+                for k, v in (("MC_CLUSTER_STATE_DIR", old_sd), ("HOME", old_home)):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
