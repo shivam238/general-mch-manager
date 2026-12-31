@@ -334,6 +334,23 @@ def sync_local_server_port_files(server_dir: str | Path, mc_port: int, voicechat
     return changed
 
 
+def find_shared_s3_bucket(endpoint: str, bucket: str, *, exclude_profile: str = "") -> str | None:
+    ep_clean = str(endpoint or "").strip().rstrip("/").lower()
+    bk_clean = str(bucket or "").strip().strip("/").lower()
+    if not ep_clean or not bk_clean:
+        return None
+    excl_slug = _slugify_profile(exclude_profile, "") if exclude_profile else ""
+    for item in list_server_profiles():
+        if excl_slug and item["profile"] == excl_slug:
+            continue
+        oc = item.get("config") or {}
+        o_ep = str(oc.get("cloud_s3_endpoint") or "").strip().rstrip("/").lower()
+        o_bk = str(oc.get("cloud_s3_bucket") or "").strip().strip("/").lower()
+        if o_ep == ep_clean and o_bk == bk_clean:
+            return item["profile"]
+    return None
+
+
 def find_shared_azure_container(sas_url: str, *, exclude_profile: str = "") -> str | None:
     raw = str(sas_url or "").strip()
     if not raw:
@@ -550,7 +567,13 @@ def load_cluster_config() -> dict[str, Any]:
         "cluster_secret": str(raw.get("cluster_secret") or ""),
         "coordinator_url": str(raw.get("coordinator_url") or ""),
         "cloud_coordinator_url": str(raw.get("cloud_coordinator_url") or ""),
+        "cloud_storage_type": str(raw.get("cloud_storage_type") or "").strip().lower(),
         "cloud_blob_sas_url": str(raw.get("cloud_blob_sas_url") or ""),
+        "cloud_s3_endpoint": str(raw.get("cloud_s3_endpoint") or "").strip().rstrip("/"),
+        "cloud_s3_bucket": str(raw.get("cloud_s3_bucket") or "").strip().strip("/"),
+        "cloud_s3_region": str(raw.get("cloud_s3_region") or "").strip(),
+        "cloud_s3_access_key": str(raw.get("cloud_s3_access_key") or "").strip(),
+        "cloud_s3_secret_key": str(raw.get("cloud_s3_secret_key") or "").strip(),
         "cloud_prefix": str(raw.get("cloud_prefix") or "").strip().strip("/"),
         "duckdns_domain": str(raw.get("duckdns_domain") or "").strip().lower(),
         "duckdns_token": str(raw.get("duckdns_token") or "").strip(),

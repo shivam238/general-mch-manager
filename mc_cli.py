@@ -386,7 +386,13 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("--mc-port", type=int, default=None)
         p.add_argument("--voicechat-port", type=int, default=None)
         p.add_argument("--cloud-url", default="")
+        p.add_argument("--cloud-storage", default="")
         p.add_argument("--cloud-sas", default="")
+        p.add_argument("--s3-endpoint", default="")
+        p.add_argument("--s3-bucket", default="")
+        p.add_argument("--s3-region", default="")
+        p.add_argument("--s3-key", default="")
+        p.add_argument("--s3-secret", default="")
         p.add_argument("--duckdns-domain", default="")
         p.add_argument("--duckdns-token", default="")
         p.add_argument("--token", default="")
@@ -407,7 +413,13 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             mc_port=ns.mc_port,
             voicechat_port=ns.voicechat_port,
             cloud_url=ns.cloud_url,
+            cloud_storage=ns.cloud_storage,
             cloud_sas=ns.cloud_sas,
+            s3_endpoint=ns.s3_endpoint,
+            s3_bucket=ns.s3_bucket,
+            s3_region=ns.s3_region,
+            s3_access_key=ns.s3_key,
+            s3_secret_key=ns.s3_secret,
             duckdns_domain=ns.duckdns_domain,
             duckdns_token=ns.duckdns_token,
             invite_token=ns.token,

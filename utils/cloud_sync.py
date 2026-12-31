@@ -22,6 +22,7 @@ except ImportError:
     requests = None
 
 from utils.cluster_state import merge_remote_peers, sign_cluster_headers
+from utils import s3_client
 from utils.sync_manifest import (
     apply_staged_sync,
     build_manifest,
@@ -56,10 +57,21 @@ def _http_session():
     return sess
 
 
+def _cloud_storage_kind(cfg: dict[str, Any]) -> str:
+    explicit = str(cfg.get("cloud_storage_type") or "").strip().lower()
+    if explicit == "s3" and s3_client.s3_configured(cfg):
+        return "s3"
+    if str(cfg.get("cloud_blob_sas_url") or "").strip():
+        return "azure"
+    if s3_client.s3_configured(cfg):
+        return "s3"
+    return ""
+
+
 def cloud_configured(cfg: dict[str, Any]) -> bool:
     return bool(
         str(cfg.get("cloud_coordinator_url") or "").strip()
-        and str(cfg.get("cloud_blob_sas_url") or "").strip()
+        and _cloud_storage_kind(cfg)
         and str(cfg.get("cluster_secret") or "").strip()
     )
 
@@ -633,11 +645,15 @@ def cleanup_cloud_storage(
         reserved_cleanup = True
 
     try:
-        read_sas = str(cfg["cloud_blob_sas_url"]).strip()
+        storage_kind = _cloud_storage_kind(cfg)
+        read_sas = str(cfg.get("cloud_blob_sas_url") or "").strip()
         manifest_prefix = _scoped_blob(cfg, "manifests/")
         object_prefix = _scoped_blob(cfg, "objects/")
         progress(15, "Listing cloud manifests...")
-        manifest_blobs = _list_container_blobs(read_sas, prefix=manifest_prefix)
+        if storage_kind == "s3":
+            manifest_blobs = s3_client.list_objects(_http_session(), cfg, prefix=manifest_prefix)
+        else:
+            manifest_blobs = _list_container_blobs(read_sas, prefix=manifest_prefix)
 
         parsed_manifests: list[tuple[float, str, str]] = []
         for bname, meta in manifest_blobs.items():
@@ -650,7 +666,7 @@ def cleanup_cloud_storage(
 
         active_blob = f"{manifest_prefix}{active_sha}.json"
         if active_blob not in manifest_blobs:
-            return False, f"Fail-closed: active manifest {active_blob} missing from Azure Blob.", {}
+            return False, f"Fail-closed: active manifest {active_blob} missing from cloud storage.", {}
 
         # Sort newest first; always preserve active_blob plus newest keep_n overall
         parsed_manifests.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -667,8 +683,11 @@ def cleanup_cloud_storage(
         sess = _http_session()
         for bname in sorted(kept_blobs):
             expected_sha = bname[len(manifest_prefix) : -len(".json")].lower()
-            m_url = _blob_url(read_sas, bname)
-            r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+            if storage_kind == "s3":
+                r_m = s3_client.get_object_response(sess, cfg, bname, timeout=30.0)
+            else:
+                m_url = _blob_url(read_sas, bname)
+                r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
             if r_m.status_code != 200:
                 return False, f"Fail-closed abort: failed reading kept manifest {bname} (HTTP {r_m.status_code}).", {}
             try:
@@ -685,8 +704,11 @@ def cleanup_cloud_storage(
         if not referenced_shas:
             return False, "Fail-closed abort: kept manifests resolved 0 referenced objects.", {}
 
-        progress(50, "Scanning Azure Blob objects for unreferenced stale data...")
-        obj_blobs = _list_container_blobs(read_sas, prefix=object_prefix)
+        progress(50, "Scanning cloud storage objects for unreferenced stale data...")
+        if storage_kind == "s3":
+            obj_blobs = s3_client.list_objects(sess, cfg, prefix=object_prefix)
+        else:
+            obj_blobs = _list_container_blobs(read_sas, prefix=object_prefix)
         orphaned_objects: list[tuple[str, int]] = []
         kept_object_bytes = 0
         freed_bytes = 0
@@ -728,14 +750,21 @@ def cleanup_cloud_storage(
             progress(100, f"Cloud already clean ({len(kept_blobs)} manifest(s), {summary['kept_objects']} object(s), {summary['kept_mb']} MB).")
             return True, f"Cloud already clean (0 orphaned objects; keeping {len(kept_blobs)} snapshot(s), {summary['kept_mb']} MB).", summary
 
-        delete_sas = str(admin_sas_url or "").strip() or _mint_temp_delete_sas(read_sas)
-        if not delete_sas:
-            return False, "Cannot delete cloud blobs: Azure CLI (`az`) storage permissions unavailable on this host. Run 'mcserver cloud-cleanup' on the storage owner's machine.", summary
+        if storage_kind == "s3":
+            def _do_delete(bname: str) -> None:
+                s3_client.delete_object(sess, cfg, bname)
+        else:
+            delete_sas = str(admin_sas_url or "").strip() or _mint_temp_delete_sas(read_sas)
+            if not delete_sas:
+                return False, "Cannot delete cloud blobs: Azure CLI (`az`) storage permissions unavailable on this host. Run 'mcserver cloud-cleanup' on the storage owner's machine.", summary
+
+            def _do_delete(bname: str) -> None:
+                _delete_blob(delete_sas, bname)
 
         # Delete stale manifests first so no client can resolve a partially deleted manifest
         progress(65, f"Deleting {len(stale_manifests)} stale manifest(s)...")
         for bname in stale_manifests:
-            _delete_blob(delete_sas, bname)
+            _do_delete(bname)
 
         progress(75, f"Deleting {len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB)...")
         if orphaned_objects:
@@ -746,7 +775,7 @@ def cleanup_cloud_storage(
 
             def _del_one(item: tuple[str, int]) -> None:
                 nonlocal done_del, last_pct
-                _delete_blob(delete_sas, item[0])
+                _do_delete(item[0])
                 with lock:
                     done_del += 1
                     pct = 75 + int((done_del / total_del) * 23)
@@ -786,7 +815,8 @@ def push_server_to_cloud(
         if progress_cb:
             progress_cb(pct, msg)
 
-    sas_url = str(cfg["cloud_blob_sas_url"]).strip()
+    storage_kind = _cloud_storage_kind(cfg)
+    sas_url = str(cfg.get("cloud_blob_sas_url") or "").strip()
     server_dir = Path(cfg["server_dir"]).expanduser().resolve()
 
     progress(5, "Building SHA-256 manifest of server files...")
@@ -840,7 +870,14 @@ def push_server_to_cloud(
     progress(28, "Checking which files are already synced in cloud...")
     obj_prefix = _scoped_blob(cfg, "objects/")
     has_pref = bool(str(cfg.get("cloud_prefix") or "").strip().strip("/"))
-    existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
+    if storage_kind == "s3":
+        try:
+            raw_s3 = s3_client.list_objects(_http_session(), cfg, prefix=obj_prefix)
+            existing = {k: int(v.get("size", -1)) for k, v in raw_s3.items()}
+        except Exception:
+            existing = {}
+    else:
+        existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
 
     to_upload: list[tuple[str, Path, int]] = []
     upload_bytes = 0
@@ -866,7 +903,10 @@ def push_server_to_cloud(
         nonlocal done_bytes, done_count, last_reported_pct
         sha, fp, sz = item
         bname = f"{obj_prefix}{sha}"
-        _upload_blob_file(sas_url, bname, fp, sz)
+        if storage_kind == "s3":
+            s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
+        else:
+            _upload_blob_file(sas_url, bname, fp, sz)
         with lock:
             done_bytes += sz
             done_count += 1
@@ -887,7 +927,11 @@ def push_server_to_cloud(
 
     progress(90, "Uploading verified manifest to cloud...")
     manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
-    _upload_blob_bytes(sas_url, _scoped_blob(cfg, f"manifests/{manifest_sha}.json"), manifest_bytes, content_type="application/json")
+    manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha}.json")
+    if storage_kind == "s3":
+        s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json")
+    else:
+        _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
 
     progress(95, "Updating Cloudflare Durable Object lock state...")
     ok_m, msg_m, state = mark_cloud_synced(
@@ -920,13 +964,18 @@ def pull_server_from_cloud(
         if progress_cb:
             progress_cb(pct, msg)
 
-    sas_url = str(cfg["cloud_blob_sas_url"]).strip()
+    storage_kind = _cloud_storage_kind(cfg)
+    sas_url = str(cfg.get("cloud_blob_sas_url") or "").strip()
     server_dir = Path(cfg["server_dir"]).expanduser().resolve()
     server_dir.mkdir(parents=True, exist_ok=True)
 
     progress(10, "Downloading cloud manifest...")
-    m_url = _blob_url(sas_url, _scoped_blob(cfg, f"manifests/{manifest_sha256}.json"))
-    r_m = requests.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+    manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha256}.json")
+    if storage_kind == "s3":
+        r_m = s3_client.get_object_response(_http_session(), cfg, manifest_key, timeout=30.0)
+    else:
+        m_url = _blob_url(sas_url, manifest_key)
+        r_m = requests.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
     if r_m.status_code != 200:
         return False, f"Could not download cloud manifest {manifest_sha256} (HTTP {r_m.status_code})"
     manifest = r_m.json()
@@ -962,8 +1011,13 @@ def pull_server_from_cloud(
         sha = str(item["sha256"]).lower()
         sess = _http_session()
         if not stage_has_verified_file(stage_root, rel_posix, sz, sha):
-            b_url = _blob_url(sas_url, _scoped_blob(cfg, f"objects/{sha}"))
-            with sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0) as r:
+            obj_key = _scoped_blob(cfg, f"objects/{sha}")
+            if storage_kind == "s3":
+                cm = s3_client.get_object_response(sess, cfg, obj_key, stream=True, timeout=300.0)
+            else:
+                b_url = _blob_url(sas_url, obj_key)
+                cm = sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0)
+            with cm as r:
                 if r.status_code != 200:
                     raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code})")
                 write_staged_file_from_stream(

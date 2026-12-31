@@ -123,7 +123,13 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "cluster_secret": secret,
         "coordinator_url": cfg.get("coordinator_url", ""),
         "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
+        "cloud_storage_type": cfg.get("cloud_storage_type", ""),
         "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
+        "cloud_s3_endpoint": cfg.get("cloud_s3_endpoint", ""),
+        "cloud_s3_bucket": cfg.get("cloud_s3_bucket", ""),
+        "cloud_s3_region": cfg.get("cloud_s3_region", ""),
+        "cloud_s3_access_key": cfg.get("cloud_s3_access_key", ""),
+        "cloud_s3_secret_key": cfg.get("cloud_s3_secret_key", ""),
         "cloud_prefix": cfg.get("cloud_prefix", ""),
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
         "server_jar": cfg.get("server_jar", ""),
@@ -220,7 +226,13 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     cfg["cluster_secret"] = payload["cluster_secret"]
     cfg["coordinator_url"] = payload.get("coordinator_url") or ""
     cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
+    cfg["cloud_storage_type"] = str(payload.get("cloud_storage_type") or "").strip().lower()
     cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+    cfg["cloud_s3_endpoint"] = str(payload.get("cloud_s3_endpoint") or "").strip().rstrip("/")
+    cfg["cloud_s3_bucket"] = str(payload.get("cloud_s3_bucket") or "").strip().strip("/")
+    cfg["cloud_s3_region"] = str(payload.get("cloud_s3_region") or "").strip()
+    cfg["cloud_s3_access_key"] = str(payload.get("cloud_s3_access_key") or "").strip()
+    cfg["cloud_s3_secret_key"] = str(payload.get("cloud_s3_secret_key") or "").strip()
     cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
     if payload.get("duckdns_domain") and payload.get("duckdns_token"):
         cfg["duckdns_domain"] = str(payload["duckdns_domain"]).strip().lower()
@@ -453,7 +465,7 @@ def _print_post_rotation_steps(cfg: dict[str, Any], rotated_ok: list[str], rotat
         print("    1. Update Worker secret: cd cloudflare_worker && npx wrangler secret put CLUSTER_SECRET")
         print("       (Or update this cluster's entry in CLUSTER_SECRETS JSON if sharing one Worker across multiple clusters)")
         print("       (new secret saved in cluster_config.json -> 'cluster_secret')")
-        print("    2. Rotate Azure Container SAS URL so any leaked invite link expires.")
+        print("    2. Rotate your Cloud storage secret (Azure Container SAS URL or S3 Access Key) so any leaked invite link expires.")
 
 
 def cmd_rotate_secret(cfg: dict[str, Any]) -> int:

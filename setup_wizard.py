@@ -23,6 +23,7 @@ from utils.cluster_state import (
     allocate_next_vc_port,
     find_profile,
     find_shared_azure_container,
+    find_shared_s3_bucket,
     generate_cluster_secret,
     get_active_profile_name,
     list_server_profiles,
@@ -210,7 +211,13 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         "cluster_secret": cfg["cluster_secret"],
         "coordinator_url": cfg.get("coordinator_url", ""),
         "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
+        "cloud_storage_type": cfg.get("cloud_storage_type", ""),
         "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
+        "cloud_s3_endpoint": cfg.get("cloud_s3_endpoint", ""),
+        "cloud_s3_bucket": cfg.get("cloud_s3_bucket", ""),
+        "cloud_s3_region": cfg.get("cloud_s3_region", ""),
+        "cloud_s3_access_key": cfg.get("cloud_s3_access_key", ""),
+        "cloud_s3_secret_key": cfg.get("cloud_s3_secret_key", ""),
         "cloud_prefix": cfg.get("cloud_prefix", ""),
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
         "server_jar": cfg.get("server_jar", ""),
@@ -262,7 +269,13 @@ def run_setup_wizard(
     mc_port: int | None = None,
     voicechat_port: int | None = None,
     cloud_url: str = "",
+    cloud_storage: str = "",
     cloud_sas: str = "",
+    s3_endpoint: str = "",
+    s3_bucket: str = "",
+    s3_region: str = "",
+    s3_access_key: str = "",
+    s3_secret_key: str = "",
     duckdns_domain: str = "",
     duckdns_token: str = "",
     invite_token: str = "",
@@ -355,7 +368,10 @@ def run_setup_wizard(
             ([str((payload.get("peer") or {}).get("node_id") or "")] if (payload.get("peer") or {}).get("node_id") else [])
             + [str(k) for k in (payload.get("all_peers") or {}).keys()]
         ))
-        has_cloud = bool(payload.get("cloud_coordinator_url") and payload.get("cloud_blob_sas_url"))
+        has_cloud = bool(
+            payload.get("cloud_coordinator_url")
+            and (payload.get("cloud_blob_sas_url") or (payload.get("cloud_s3_endpoint") and payload.get("cloud_s3_bucket")))
+        )
         if not non_interactive:
             print("\n--- Cluster Invite Preview ---")
             print(f"  Cluster ID:   {cid}")
@@ -396,7 +412,13 @@ def run_setup_wizard(
         cfg["cluster_secret"] = payload["cluster_secret"]
         cfg["coordinator_url"] = payload.get("coordinator_url") or ""
         cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
+        cfg["cloud_storage_type"] = str(payload.get("cloud_storage_type") or "").strip().lower()
         cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+        cfg["cloud_s3_endpoint"] = str(payload.get("cloud_s3_endpoint") or "").strip().rstrip("/")
+        cfg["cloud_s3_bucket"] = str(payload.get("cloud_s3_bucket") or "").strip().strip("/")
+        cfg["cloud_s3_region"] = str(payload.get("cloud_s3_region") or "").strip()
+        cfg["cloud_s3_access_key"] = str(payload.get("cloud_s3_access_key") or "").strip()
+        cfg["cloud_s3_secret_key"] = str(payload.get("cloud_s3_secret_key") or "").strip()
         cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
         if payload.get("duckdns_domain") and payload.get("duckdns_token"):
             cfg["duckdns_domain"] = str(payload["duckdns_domain"]).strip().lower()
@@ -545,16 +567,41 @@ def run_setup_wizard(
 
     # Coordination Mode
     c_url = cloud_url.strip()
+    c_store = str(cloud_storage or "").strip().lower()
     c_sas = cloud_sas.strip()
-    if not non_interactive and not (c_url or c_sas):
+    c_s3_ep = s3_endpoint.strip().rstrip("/")
+    c_s3_bk = s3_bucket.strip().strip("/")
+    c_s3_rg = s3_region.strip()
+    c_s3_ak = s3_access_key.strip()
+    c_s3_sk = s3_secret_key.strip()
+    if not non_interactive and not (c_url or c_sas or c_s3_ep):
         print("\nCoordination / Sync Mode:")
         print("  [1] P2P Direct via Tailscale (100% Free, zero cloud accounts — current host stays online during handover)")
-        print("  [2] Always-On Cloud (Cloudflare Worker + Azure Blob — host even when friends' PCs are OFF!)")
+        print("  [2] Always-On Cloud (Cloudflare Worker + Free S3 B2/R2 or Azure Blob — host even when friends' PCs are OFF!)")
         m_ch = _prompt("Select [1/2]", "1")
         if m_ch == "2":
             print("\nDeploy 'cloudflare_worker/' with `npx wrangler deploy` & `npx wrangler secret put CLUSTER_SECRET`.")
             c_url = _prompt("Cloudflare Worker URL (e.g. https://mc-host-coordinator.yourname.workers.dev)", "")
-            c_sas = _prompt("Azure Blob Container SAS URL (rcwl permissions)", "")
+            print("\nCloud File Storage Backend:")
+            print("  [1] Azure Blob Container SAS URL")
+            print("  [2] Free S3 Storage — Backblaze B2 (10 GB Free, No Card) / Cloudflare R2 (10 GB Free)")
+            st_ch = _prompt("Select storage [1/2]", "1")
+            if st_ch == "2":
+                from utils.s3_client import infer_s3_region
+                c_store = "s3"
+                c_s3_ep = _prompt("S3 Endpoint URL (e.g. https://s3.us-west-004.backblazeb2.com or https://<id>.r2.cloudflarestorage.com)", "").rstrip("/")
+                c_s3_bk = _prompt("S3 Bucket Name", "").strip("/")
+                def_rg = infer_s3_region(c_s3_ep, "")
+                c_s3_rg = _prompt("S3 Region", def_rg)
+                c_s3_ak = _prompt("S3 Access Key ID", "")
+                c_s3_sk = _prompt("S3 Secret Access Key", "")
+            else:
+                c_store = "azure"
+                c_sas = _prompt("Azure Blob Container SAS URL (rcwl permissions)", "")
+    elif c_s3_ep and not c_store:
+        c_store = "s3"
+    elif c_sas and not c_store:
+        c_store = "azure"
 
     dd_dom = str(duckdns_domain or cfg.get("duckdns_domain") or "").strip().lower()
     dd_tok = str(duckdns_token or cfg.get("duckdns_token") or "").strip()
@@ -568,18 +615,28 @@ def run_setup_wizard(
     cfg["cluster_id"] = cid
     cfg["cluster_secret"] = secret
     cfg["cloud_coordinator_url"] = c_url.rstrip("/")
+    cfg["cloud_storage_type"] = c_store
     cfg["cloud_blob_sas_url"] = c_sas
+    cfg["cloud_s3_endpoint"] = c_s3_ep
+    cfg["cloud_s3_bucket"] = c_s3_bk
+    cfg["cloud_s3_region"] = c_s3_rg
+    cfg["cloud_s3_access_key"] = c_s3_ak
+    cfg["cloud_s3_secret_key"] = c_s3_sk
     cfg["duckdns_domain"] = dd_dom if (dd_dom and dd_tok) else ""
     cfg["duckdns_token"] = dd_tok if (dd_dom and dd_tok) else ""
     prof_slug = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or cid)
     cfg["profile_name"] = prof_slug
     if os.name != "nt":
         cfg["tmux_session"] = f"mc-{_slugify_profile(prof_slug)}"
-    if c_sas and not cfg.get("cloud_prefix"):
-        shared_with = find_shared_azure_container(c_sas, exclude_profile=prof_slug)
+    if not cfg.get("cloud_prefix"):
+        shared_with = (
+            find_shared_s3_bucket(c_s3_ep, c_s3_bk, exclude_profile=prof_slug)
+            if (c_store == "s3" and c_s3_ep and c_s3_bk)
+            else find_shared_azure_container(c_sas, exclude_profile=prof_slug)
+        )
         if shared_with:
             cfg["cloud_prefix"] = f"clusters/{cid}"
-            print(f"[INFO] Azure container is shared with '{shared_with}' — isolated prefix set to '{cfg['cloud_prefix']}/'.")
+            print(f"[INFO] Cloud storage container/bucket is shared with '{shared_with}' — isolated prefix set to '{cfg['cloud_prefix']}/'.")
     cfg["node_id"] = d_id
     cfg["node_name"] = d_name
     cfg["smp_root"] = str(smp_root)

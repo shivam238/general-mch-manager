@@ -1803,5 +1803,260 @@ class SharmaAuditAndDuckDNSTests(unittest.TestCase):
             self.assertEqual((srv / "world" / "a.dat").read_bytes(), b"PRE_RESTORE_A")
 
 
+class S3CompatibleCloudBackendTests(unittest.TestCase):
+    def test_s3_region_inference_and_sigv4_headers(self):
+        from utils import s3_client
+        self.assertEqual(s3_client.infer_s3_region("https://s3.us-west-004.backblazeb2.com"), "us-west-004")
+        self.assertEqual(s3_client.infer_s3_region("https://acct123.r2.cloudflarestorage.com"), "auto")
+        self.assertEqual(s3_client.infer_s3_region("https://play.s3.ap-south-1.amazonaws.com"), "ap-south-1")
+        self.assertEqual(s3_client.infer_s3_region("https://s3.us-west-004.backblazeb2.com", "eu-central-003"), "eu-central-003")
+
+        s3 = s3_client.normalize_s3_config({
+            "cloud_s3_endpoint": "https://s3.us-west-004.backblazeb2.com/",
+            "cloud_s3_bucket": "my-world-bkt/",
+            "cloud_s3_access_key": "AKIDEXAMPLE",
+            "cloud_s3_secret_key": "SECRETKEYEXAMPLE",
+        })
+        url, hdrs = s3_client._sign_s3_headers(s3, "GET", "", query_params={"list-type": "2", "prefix": "objects/"})
+        self.assertEqual(url, "https://s3.us-west-004.backblazeb2.com/my-world-bkt?list-type=2&prefix=objects%2F")
+        self.assertIn("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/", hdrs["Authorization"])
+        self.assertIn("/us-west-004/s3/aws4_request", hdrs["Authorization"])
+        self.assertEqual(len(hdrs["x-amz-content-sha256"]), 64)
+
+    def test_s3_push_pull_multipart_cleanup_and_shared_bucket_wizard_invite(self):
+        import http.server
+        from urllib.parse import parse_qs, urlparse
+        from xml.sax.saxutils import escape as xml_escape
+        from utils import s3_client
+
+        store: dict[str, bytes] = {}
+        mp_parts: dict[str, dict[int, bytes]] = {}
+        auth_seen: list[str] = []
+        s_lock = threading.Lock()
+
+        class MockS3Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a): pass
+            def _send(self, code: int, body: bytes = b"", ctype: str = "application/octet-stream", extra: dict[str, str] | None = None):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Type", ctype)
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def _auth_ok(self) -> bool:
+                ah = str(self.headers.get("Authorization") or "")
+                with s_lock:
+                    auth_seen.append(ah)
+                return ah.startswith("AWS4-HMAC-SHA256 ") and bool(self.headers.get("x-amz-date"))
+
+            def do_GET(self):
+                if not self._auth_ok():
+                    return self._send(403, b"Forbidden")
+                p = urlparse(self.path)
+                qs = parse_qs(p.query, keep_blank_values=True)
+                parts = [seg for seg in p.path.split("/") if seg]
+                if len(parts) == 1 and "list-type" in qs:
+                    pref = (qs.get("prefix") or [""])[0]
+                    with s_lock:
+                        keys = sorted(k for k in store.keys() if k.startswith(pref))
+                        rows = "".join(
+                            f"<Contents><Key>{xml_escape(k)}</Key><Size>{len(store[k])}</Size>"
+                            f"<LastModified>2026-12-31T08:00:00Z</LastModified></Contents>"
+                            for k in keys
+                        )
+                    xml_body = (
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>{rows}</ListBucketResult>'
+                    ).encode("utf-8")
+                    return self._send(200, xml_body, "application/xml")
+                key = "/".join(parts[1:])
+                with s_lock:
+                    val = store.get(key)
+                if val is None:
+                    return self._send(404, b"NotFound")
+                return self._send(200, val)
+
+            def do_PUT(self):
+                if not self._auth_ok():
+                    return self._send(403, b"Forbidden")
+                p = urlparse(self.path)
+                qs = parse_qs(p.query, keep_blank_values=True)
+                key = "/".join([seg for seg in p.path.split("/") if seg][1:])
+                n = int(self.headers.get("Content-Length") or "0")
+                data = self.rfile.read(n) if n > 0 else b""
+                if "uploadId" in qs and "partNumber" in qs:
+                    uid = qs["uploadId"][0]
+                    pnum = int(qs["partNumber"][0])
+                    with s_lock:
+                        mp_parts.setdefault(uid, {})[pnum] = data
+                    etag = f'"{hashlib.md5(data).hexdigest()}"'
+                    return self._send(200, b"", extra={"ETag": etag})
+                with s_lock:
+                    store[key] = data
+                return self._send(200, b"")
+
+            def do_POST(self):
+                if not self._auth_ok():
+                    return self._send(403, b"Forbidden")
+                p = urlparse(self.path)
+                qs = parse_qs(p.query, keep_blank_values=True)
+                key = "/".join([seg for seg in p.path.split("/") if seg][1:])
+                n = int(self.headers.get("Content-Length") or "0")
+                if n > 0:
+                    self.rfile.read(n)
+                if "uploads" in qs:
+                    uid = f"up-{len(mp_parts) + 1}"
+                    with s_lock:
+                        mp_parts[uid] = {}
+                    return self._send(200, f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>".encode("utf-8"), "application/xml")
+                if "uploadId" in qs:
+                    uid = qs["uploadId"][0]
+                    with s_lock:
+                        joined = b"".join(mp_parts[uid][k] for k in sorted(mp_parts[uid].keys()))
+                        store[key] = joined
+                    return self._send(200, b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>", "application/xml")
+                return self._send(400, b"BadPOST")
+
+            def do_DELETE(self):
+                if not self._auth_ok():
+                    return self._send(403, b"Forbidden")
+                p = urlparse(self.path)
+                key = "/".join([seg for seg in p.path.split("/") if seg][1:])
+                with s_lock:
+                    store.pop(key, None)
+                return self._send(204, b"")
+
+        srv_http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockS3Handler)
+        t = threading.Thread(target=srv_http.serve_forever, daemon=True)
+        t.start()
+        s3_ep = f"http://127.0.0.1:{srv_http.server_address[1]}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            srv_a = root / "srv_a"
+            bkp_a = root / "bkp_a"
+            srv_b = root / "srv_b"
+            bkp_b = root / "bkp_b"
+            for d in (state_dir, srv_a, bkp_a, srv_b, bkp_b):
+                d.mkdir(parents=True)
+
+            (srv_a / "fabric-server-launch.jar").write_bytes(b"JAR_BYTES")
+            (srv_a / "world").mkdir()
+            (srv_a / "world" / "level.dat").write_bytes(b"WORLD_S3_V1")
+            big_file = srv_a / "mods" / "big.jar"
+            big_file.parent.mkdir()
+            big_file.write_bytes(b"M" * 300)
+
+            old_env = os.environ.get("MC_CLUSTER_STATE_DIR")
+            old_prof = os.environ.get("MC_SERVER_PROFILE")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(state_dir)
+                os.environ.pop("MC_SERVER_PROFILE", None)
+
+                # Test wizard creates profile 1 + profile 2 sharing same S3 bucket -> auto cloud_prefix!
+                rc1 = mc_cli.main([
+                    "setup", "--non-interactive", "--role", "host", "--profile", "p1",
+                    "--cluster", "smp-one", "--my-id", "host-a", "--my-name", "HostA",
+                    "--server-path", str(srv_a.parent / "p1_ignored"),
+                    "--cloud-url", "https://worker.example", "--cloud-storage", "s3",
+                    "--s3-endpoint", s3_ep, "--s3-bucket", "mc-bkt", "--s3-region", "auto",
+                    "--s3-key", "KEY1", "--s3-secret", "SEC1",
+                ])
+                self.assertEqual(rc1, 0)
+                rc2 = mc_cli.main([
+                    "setup", "--non-interactive", "--new-profile", "--role", "host", "--profile", "p2",
+                    "--cluster", "smp-two", "--my-id", "host-a", "--my-name", "HostA",
+                    "--server-path", str(srv_b.parent / "p2_ignored"),
+                    "--cloud-url", "https://worker.example", "--cloud-storage", "s3",
+                    "--s3-endpoint", s3_ep, "--s3-bucket", "mc-bkt", "--s3-region", "auto",
+                    "--s3-key", "KEY1", "--s3-secret", "SEC1",
+                ])
+                self.assertEqual(rc2, 0)
+                os.environ["MC_SERVER_PROFILE"] = "p2"
+                cfg_p2 = load_cluster_config()
+                self.assertEqual(cfg_p2["cloud_prefix"], "clusters/smp-two")
+                self.assertTrue(cloud_sync.cloud_configured(cfg_p2))
+
+                # Universal invite preserves S3 config for joining friends cleanly
+                buf_inv = io.StringIO()
+                os.environ["MC_SERVER_PROFILE"] = "p1"
+                with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+                     mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.1:7842"]), \
+                     mock.patch("sys.stdout", buf_inv):
+                    self.assertEqual(mc_cli.main(["pair-init", "--invite"]), 0)
+                tok = next(ln.strip().split('"')[1] for ln in buf_inv.getvalue().splitlines() if "MCHOST-PAIR-v1:" in ln)
+                import base64 as _b64
+                tok_obj = json.loads(_b64.urlsafe_b64decode(tok.split(":", 1)[1]).decode("utf-8"))
+                self.assertEqual(tok_obj["cloud_storage_type"], "s3")
+                self.assertEqual(tok_obj["cloud_s3_bucket"], "mc-bkt")
+
+                # Push (with forced low multipart threshold to test S3 multipart path) + Pull + Cleanup
+                cfg_push = {
+                    "enabled": True,
+                    "cluster_id": "smp-one",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "cluster_secret": "s" * 64,
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_storage_type": "s3",
+                    "cloud_s3_endpoint": s3_ep,
+                    "cloud_s3_bucket": "mc-bkt",
+                    "cloud_s3_region": "us-west-004",
+                    "cloud_s3_access_key": "KEY1",
+                    "cloud_s3_secret_key": "SEC1",
+                    "cloud_prefix": "clusters/smp-one",
+                    "server_dir": str(srv_a),
+                    "backups_dir": str(bkp_a),
+                    "server_jar": "fabric-server-launch.jar",
+                    "mc_port": 25565,
+                }
+                with mock.patch.object(s3_client, "BLOCK_THRESHOLD_BYTES", 100), \
+                     mock.patch.object(s3_client, "BLOCK_CHUNK_BYTES", 120), \
+                     mock.patch.object(cloud_sync, "mark_cloud_synced", side_effect=lambda c, manifest_sha256, **_: (True, "ok", {"epoch": 2, "manifest_sha256": manifest_sha256})):
+                    ok_p, msg_p, st_p = cloud_sync.push_server_to_cloud(cfg_push)
+                self.assertTrue(ok_p, msg_p)
+                msha = st_p["manifest_sha256"]
+                self.assertIn(f"clusters/smp-one/manifests/{msha}.json", store)
+                self.assertTrue(len(mp_parts) >= 1, "Expected S3 multipart upload to trigger for big.jar")
+
+                cfg_pull = dict(cfg_push, node_id="host-b", node_name="HostB", server_dir=str(srv_b), backups_dir=str(bkp_b))
+                ok_dl, msg_dl = cloud_sync.pull_server_from_cloud(cfg_pull, manifest_sha256=msha, backup_mode="off")
+                self.assertTrue(ok_dl, msg_dl)
+                self.assertEqual((srv_b / "world" / "level.dat").read_bytes(), b"WORLD_S3_V1")
+                self.assertEqual((srv_b / "mods" / "big.jar").read_bytes(), b"M" * 300)
+
+                # Seed one stale manifest + orphaned object and confirm S3 cleanup deletes both cleanly
+                stale_m_sha = "1" * 64
+                orphan_sha = "2" * 64
+                store[f"clusters/smp-one/manifests/{stale_m_sha}.json"] = b"{}"
+                store[f"clusters/smp-one/objects/{orphan_sha}"] = b"ORPHAN"
+                with mock.patch.object(cloud_sync, "fetch_cloud_state", return_value=(True, "ok", {"mc_state": "stopped", "sync_state": "synced", "manifest_sha256": msha, "owner_id": "host-a"})), \
+                     mock.patch.object(cloud_sync, "reserve_cloud_start", return_value=(True, "ok", {})), \
+                     mock.patch.object(cloud_sync, "release_cloud_reservation"):
+                    ok_cl, msg_cl, sum_cl = cloud_sync.cleanup_cloud_storage(cfg_push, keep_manifests=1)
+                self.assertTrue(ok_cl, msg_cl)
+                self.assertEqual(sum_cl["deleted_manifests"], 1)
+                self.assertEqual(sum_cl["deleted_objects"], 1)
+                self.assertNotIn(f"clusters/smp-one/objects/{orphan_sha}", store)
+                self.assertIn(f"clusters/smp-one/manifests/{msha}.json", store)
+                self.assertTrue(all(a.startswith("AWS4-HMAC-SHA256 ") for a in auth_seen))
+            finally:
+                srv_http.shutdown()
+                srv_http.server_close()
+                if old_env is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_env
+                if old_prof is None:
+                    os.environ.pop("MC_SERVER_PROFILE", None)
+                else:
+                    os.environ["MC_SERVER_PROFILE"] = old_prof
+
+
 if __name__ == "__main__":
     unittest.main()
