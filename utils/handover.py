@@ -1019,6 +1019,17 @@ def _sync_newer_cloud_snapshot_before_recover(
     local_sha = str(own.get("last_manifest_sha256") or "").strip()
     pending_ho = own.get("pending_handover_commit")
     pending_ho_sha = str(pending_ho.get("manifest_sha256") or "").strip() if isinstance(pending_ho, dict) else ""
+    if pending_ho_sha:
+        exp_raw = pending_ho.get("expected_cloud_epoch") if isinstance(pending_ho, dict) else None
+        stale_ho = exp_raw is None
+        if not stale_ho:
+            try:
+                stale_ho = c_ep > int(exp_raw)
+            except (TypeError, ValueError):
+                stale_ho = True
+        if stale_ho:
+            pending_ho_sha = ""
+            own.pop("pending_handover_commit", None)
     recovery_sha = pending_ho_sha or local_sha
 
     should_pull = False

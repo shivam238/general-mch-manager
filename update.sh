@@ -121,6 +121,34 @@ if ! check_ports_and_java; then
     exit 1
 fi
 
+check_paused_profiles() {
+    command -v python3 >/dev/null 2>&1 || return 0
+    [[ -d "$STATE_BASE" ]] || return 0
+    python3 - "$STATE_BASE" <<'PY' 2>/dev/null || return 1
+import json, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+paused = []
+for p in [base / "cluster_ownership.json", *sorted((base / "profiles").glob("*/cluster_ownership.json"))]:
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if str(d.get("mc_state") or "") == "paused":
+                paused.append(p.parent.name if p.parent != base else "default")
+        except Exception:
+            pass
+if paused:
+    print(", ".join(paused))
+    sys.exit(1)
+PY
+}
+
+PAUSED_PROFS="$(check_paused_profiles)" || {
+    echo "[FAIL] Server is currently PAUSED with providers active (${PAUSED_PROFS:-profile})." >&2
+    echo "Run 'mcserver off' first to stop remaining providers and sync before updating." >&2
+    exit 1
+}
+
 resolve_active_agent_port() {
     python3 - "$STATE_BASE" <<'PY' 2>/dev/null || echo "7842"
 import json, sys

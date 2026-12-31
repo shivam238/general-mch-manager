@@ -2723,6 +2723,79 @@ console.log('WORKER_LIVE_HANDOVER_RESERVE_OK');
                 self.assertEqual(out_own["last_manifest_sha256"], "new_sha_999")
                 self.assertEqual(out_own["owner_id"], "host-b")
 
+    def test_recover_drops_stale_pending_handover_commit_when_cloud_epoch_advanced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                srv = Path(tmp) / "srv"
+                srv.mkdir()
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": "s" * 64,
+                    "node_id": "host-b",
+                    "node_name": "HostB",
+                    "server_dir": str(srv),
+                    "backups_dir": str(Path(tmp) / "backups"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=2023&sig=abc",
+                    "peers": {"host-a": {"name": "HostA", "endpoints": ["127.0.0.1:7842"]}},
+                }
+                # B previously saved a pending_handover_commit at epoch 1 that never reached A;
+                # A later pushed newer world 99999999 and crashed while running (dirty, epoch 3).
+                save_ownership(
+                    {
+                        "cluster_id": "test-smp",
+                        "epoch": 1,
+                        "owner_id": "host-a",
+                        "owner_name": "HostA",
+                        "last_manifest_sha256": "old_sha_111",
+                        "pending_handover_commit": {
+                            "from_owner_id": "host-a",
+                            "transfer_id": "tid-stale",
+                            "expected_epoch": 1,
+                            "expected_cloud_epoch": 1,
+                            "manifest_sha256": "stale_handover_sha",
+                        },
+                        "transfer_state": "idle",
+                    }
+                )
+
+                pull_calls = []
+                recover_calls = []
+
+                with (
+                    mock.patch("utils.handover.query_peer_status", return_value=(False, "offline", {})),
+                    mock.patch(
+                        "utils.cloud_sync.fetch_cloud_state",
+                        return_value=(
+                            True,
+                            "OK",
+                            {
+                                "owner_id": "host-a",
+                                "epoch": 3,
+                                "mc_state": "running",
+                                "sync_state": "dirty",
+                                "manifest_sha256": "99999999",
+                            },
+                        ),
+                    ),
+                    mock.patch(
+                        "utils.cloud_sync.pull_server_from_cloud",
+                        side_effect=lambda c, *, manifest_sha256, **_kw: (pull_calls.append(manifest_sha256) or (True, "OK")),
+                    ),
+                    mock.patch(
+                        "utils.cloud_sync.recover_cloud_lock",
+                        side_effect=lambda c, *, manifest_sha256="": (recover_calls.append(manifest_sha256) or (True, "OK", {"epoch": 4, "manifest_sha256": manifest_sha256})),
+                    ),
+                ):
+                    ok, msg, out_own = handover.recover_ownership(cfg, confirm_peer_offline=True)
+
+                self.assertTrue(ok, msg)
+                self.assertEqual(pull_calls, ["99999999"])
+                self.assertEqual(recover_calls, ["99999999"])
+                self.assertEqual(out_own["last_manifest_sha256"], "99999999")
+                self.assertNotIn("pending_handover_commit", out_own)
+
     def test_handover_commit_dropped_reply_saves_pending_and_reconciles_on_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
@@ -3294,6 +3367,24 @@ class PauseAndResumeTests(unittest.TestCase):
             ok_chk, msg_chk = cli_cluster._check_any_peer_mc_running({"node_id": "host-a", "peers": {"peer-b": {}}})
         self.assertFalse(ok_chk)
         self.assertIn("peer-b", msg_chk)
+
+    def test_updater_and_uninstaller_scripts_block_paused_profiles(self):
+        root = Path(__file__).resolve().parent.parent
+        for rel in ("update.bat", "windows/uninstall-mch-manager.bat"):
+            txt = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("mc_state -eq 'paused'", txt, rel)
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                state_dir = Path(tmp) / "state" / "mc-host-manager"
+                state_dir.mkdir(parents=True)
+                (state_dir / "cluster_ownership.json").write_text('{"mc_state":"paused"}', encoding="utf-8")
+                env = os.environ.copy()
+                env["HOME"] = tmp
+                env["XDG_STATE_HOME"] = str(Path(tmp) / "state")
+                env["XDG_DATA_HOME"] = str(Path(tmp) / "data")
+                res = subprocess.run(["bash", str(root / "update.sh")], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("PAUSED", res.stderr)
 
 
 if __name__ == "__main__":

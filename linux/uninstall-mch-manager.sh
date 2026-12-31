@@ -179,6 +179,32 @@ if ! check_running_mc_server; then
     exit 1
 fi
 
+PAUSED_PROFS=""
+if command -v python3 >/dev/null 2>&1 && [[ -d "$STATE_BASE" ]]; then
+    PAUSED_PROFS="$(python3 - "$STATE_BASE" <<'PY' 2>/dev/null
+import json, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+paused = []
+for p in [base / "cluster_ownership.json", *sorted((base / "profiles").glob("*/cluster_ownership.json"))]:
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if str(d.get("mc_state") or "") == "paused":
+                paused.append(p.parent.name if p.parent != base else "default")
+        except Exception:
+            pass
+if paused:
+    print(", ".join(paused))
+PY
+)"
+fi
+if [[ -n "$PAUSED_PROFS" ]]; then
+    echo "[FAIL] Server is currently PAUSED with providers active ($PAUSED_PROFS)!" >&2
+    echo "Run 'mcserver off' first before uninstalling." >&2
+    exit 1
+fi
+
 echo "[1/4] Stopping & removing mc-host-agent systemd service..."
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now mc-host-agent.service 2>/dev/null || true

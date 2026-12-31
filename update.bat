@@ -129,6 +129,30 @@ if ($portOpen -or $javaRunning) {
     exit 1
 }
 
+$pausedProfiles = New-Object System.Collections.Generic.List[string]
+$ownCandidates = @((Join-Path $installBase 'cluster_ownership.json'))
+if (Test-Path -LiteralPath $profRoot) {
+    Get-ChildItem -LiteralPath $profRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $ownCandidates += (Join-Path $_.FullName 'cluster_ownership.json')
+    }
+}
+foreach ($op in $ownCandidates) {
+    if (Test-Path -LiteralPath $op) {
+        try {
+            $oj = Get-Content -Raw -Encoding UTF8 -LiteralPath $op | ConvertFrom-Json
+            if ($oj.mc_state -eq 'paused') {
+                $pLabel = if ($op -like '*\profiles\*') { Split-Path -Leaf (Split-Path -Parent $op) } else { 'default' }
+                $pausedProfiles.Add($pLabel)
+            }
+        } catch {}
+    }
+}
+if ($pausedProfiles.Count -gt 0) {
+    Write-Err "Server is currently PAUSED with providers active ($($pausedProfiles -join ', '))!"
+    Write-Host "Run 'mcserver off' first to stop remaining providers and sync before updating." -ForegroundColor Yellow
+    exit 1
+}
+
 # 2. Fetch or locate latest source in verified temp staging dir
 $tmpStage = Join-Path ([System.IO.Path]::GetTempPath()) ("mch-update-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tmpStage | Out-Null

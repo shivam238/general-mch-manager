@@ -175,6 +175,31 @@ if ($mcPortOpen -or $javaRunning) {
     return
 }
 
+$pausedProfiles = New-Object System.Collections.Generic.List[string]
+$ownCandidates = @($ownPath)
+if (Test-Path -LiteralPath $profilesDir) {
+    Get-ChildItem -LiteralPath $profilesDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $ownCandidates += (Join-Path $_.FullName 'cluster_ownership.json')
+    }
+}
+foreach ($op in $ownCandidates) {
+    if (Test-Path -LiteralPath $op) {
+        try {
+            $oj = Get-Content -Raw -Encoding UTF8 -LiteralPath $op | ConvertFrom-Json
+            if ($oj.mc_state -eq 'paused') {
+                $pLabel = if ($op -like '*\profiles\*') { Split-Path -Leaf (Split-Path -Parent $op) } else { 'default' }
+                $pausedProfiles.Add($pLabel)
+            }
+        } catch {}
+    }
+}
+if ($pausedProfiles.Count -gt 0) {
+    Write-Host ''
+    Write-Host "[FAIL] Server is currently PAUSED with providers active ($($pausedProfiles -join ', '))!" -ForegroundColor Red
+    Write-Host "Run 'mcserver off' first before uninstalling." -ForegroundColor Yellow
+    return
+}
+
 if (Test-Path -LiteralPath $ownPath) {
     try {
         $ownJson = Get-Content -Raw -LiteralPath $ownPath | ConvertFrom-Json
