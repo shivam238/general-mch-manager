@@ -352,6 +352,9 @@ def main(argv: list[str] | None = None) -> int:
                     shutil.rmtree(pdir, ignore_errors=True)
             return rc
         return _dispatch_main(args, server_override=server_override)
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        return 130
     except CorruptStateError as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 1

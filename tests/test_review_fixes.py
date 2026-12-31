@@ -3452,6 +3452,39 @@ class PauseAndResumeTests(unittest.TestCase):
         self.assertIn('call "%PMW_MC%" menu', cmd_txt)
         self.assertIn('"20"', cmd_txt)
 
+        # Ctrl+C inside read_key / main / cmd_menu never dumps a KeyboardInterrupt traceback
+        fake_stdin = mock.MagicMock()
+        fake_stdin.fileno.return_value = 0
+        if os.name == "nt":
+            with mock.patch.dict(sys.modules, {"msvcrt": mock.MagicMock(kbhit=mock.MagicMock(side_effect=KeyboardInterrupt))}):
+                self.assertEqual(tui.read_key(timeout=0.5), "CTRL_C")
+        else:
+            with (
+                mock.patch.object(tui.sys, "stdin", fake_stdin),
+                mock.patch("select.select", side_effect=KeyboardInterrupt),
+            ):
+                self.assertEqual(tui.read_key(timeout=0.5), "CTRL_C")
+
+        with (
+            mock.patch("mc_cli.load_cluster_config", side_effect=KeyboardInterrupt),
+            mock.patch("sys.stdout", new=io.StringIO()) as out_k,
+        ):
+            rc_k = mc_cli.main(["status"])
+        self.assertEqual(rc_k, 130)
+        self.assertIn("Cancelled", out_k.getvalue())
+
+        choices_k = iter(["on", "quit"])
+        with (
+            mock.patch("mc_cli.ui_is_live", return_value=True),
+            mock.patch("mc_cli.load_cluster_config", return_value=fake_cfg),
+            mock.patch("mc_cli.load_ownership", return_value={"mc_state": "stopped", "owner_name": "HostA"}),
+            mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}),
+            mock.patch("mc_cli.prompt_menu_tui", side_effect=lambda *_a, **_kw: next(choices_k)),
+            mock.patch("mc_cli.cmd_win_on", side_effect=KeyboardInterrupt),
+            mock.patch("utils.cli_lifecycle._pause_before_menu"),
+        ):
+            self.assertEqual(cli_lifecycle.cmd_menu(fake_cfg), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

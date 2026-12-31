@@ -1569,64 +1569,68 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
 
         if choice == "shell":
             return MENU_EXIT_SHELL
-        if choice == "on":
-            c.cmd_win_on(cur_cfg, [])
-            _pause_before_menu()
-        elif choice == "pause":
-            c.cmd_win_pause(cur_cfg, [])
-            _pause_before_menu()
-        elif choice == "pause_force":
-            c.cmd_win_pause(cur_cfg, ["--force"])
-            _pause_before_menu()
-        elif choice == "resume":
-            c.cmd_win_resume(cur_cfg, [])
-            _pause_before_menu()
-        elif choice == "off":
-            c.cmd_win_off(cur_cfg)
-            _pause_before_menu()
-        elif choice == "restart":
-            c.cmd_restart(cur_cfg)
-            _pause_before_menu()
-        elif choice == "console":
-            c.cmd_win_console(cur_cfg)
-            _pause_before_menu()
-        elif choice == "status":
-            c.cmd_status(cur_cfg, brief=False, watch=False)
-            _pause_before_menu()
-        elif choice == "status_watch":
-            c.cmd_status(cur_cfg, brief=False, watch=True)
-            _pause_before_menu()
-        elif choice == "handover":
-            c.ensure_local_agent(cur_cfg)
-            ok_h, msg_h, _ = c.perform_handover_to_me(
-                cur_cfg,
-                progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
-            )
-            print(f"[{' OK ' if ok_h else 'FAIL'}] {msg_h}")
-            _pause_before_menu()
-        elif choice == "backup":
-            b_pick = c.prompt_menu_tui(
-                "PASSMYWORLD • BACKUP TYPE",
-                [
-                    ("diff", "Changes-Only Backup", "Fast incremental snapshot since last Full backup"),
-                    ("full", "Full Backup (all)", "Complete server archive"),
-                    ("__back__", "Back", "Cancel"),
-                ],
-            )
-            if b_pick in ("diff", "full"):
-                c.cmd_win_backup(cur_cfg, ["all"] if b_pick == "full" else [])
+        try:
+            if choice == "on":
+                c.cmd_win_on(cur_cfg, [])
                 _pause_before_menu()
-        elif choice == "restore":
-            c.cmd_win_restore(cur_cfg, [])
-            _pause_before_menu()
-        elif choice == "switch_profile":
-            if _menu_pick_profile(cur_cfg):
-                cfg = c.load_cluster_config()
+            elif choice == "pause":
+                c.cmd_win_pause(cur_cfg, [])
                 _pause_before_menu()
-        elif choice == "tools":
-            res_t = _menu_run_tools(cur_cfg)
-            if res_t == "uninstalled":
-                return 0
-            if res_t == "reloaded":
-                return _reload_menu_process()
+            elif choice == "pause_force":
+                c.cmd_win_pause(cur_cfg, ["--force"])
+                _pause_before_menu()
+            elif choice == "resume":
+                c.cmd_win_resume(cur_cfg, [])
+                _pause_before_menu()
+            elif choice == "off":
+                c.cmd_win_off(cur_cfg)
+                _pause_before_menu()
+            elif choice == "restart":
+                c.cmd_restart(cur_cfg)
+                _pause_before_menu()
+            elif choice == "console":
+                c.cmd_win_console(cur_cfg)
+                _pause_before_menu()
+            elif choice == "status":
+                c.cmd_status(cur_cfg, brief=False, watch=False)
+                _pause_before_menu()
+            elif choice == "status_watch":
+                c.cmd_status(cur_cfg, brief=False, watch=True)
+                _pause_before_menu()
+            elif choice == "handover":
+                c.ensure_local_agent(cur_cfg)
+                ok_h, msg_h, _ = c.perform_handover_to_me(
+                    cur_cfg,
+                    progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
+                )
+                print(f"[{' OK ' if ok_h else 'FAIL'}] {msg_h}")
+                _pause_before_menu()
+            elif choice == "backup":
+                b_pick = c.prompt_menu_tui(
+                    "PASSMYWORLD • BACKUP TYPE",
+                    [
+                        ("diff", "Changes-Only Backup", "Fast incremental snapshot since last Full backup"),
+                        ("full", "Full Backup (all)", "Complete server archive"),
+                        ("__back__", "Back", "Cancel"),
+                    ],
+                )
+                if b_pick in ("diff", "full"):
+                    c.cmd_win_backup(cur_cfg, ["all"] if b_pick == "full" else [])
+                    _pause_before_menu()
+            elif choice == "restore":
+                c.cmd_win_restore(cur_cfg, [])
+                _pause_before_menu()
+            elif choice == "switch_profile":
+                if _menu_pick_profile(cur_cfg):
+                    cfg = c.load_cluster_config()
+                    _pause_before_menu()
+            elif choice == "tools":
+                res_t = _menu_run_tools(cur_cfg)
+                if res_t == "uninstalled":
+                    return 0
+                if res_t == "reloaded":
+                    return _reload_menu_process()
+        except (KeyboardInterrupt, EOFError):
+            print("\n[INFO] Cancelled.")
+            _pause_before_menu()
 

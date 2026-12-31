@@ -230,61 +230,67 @@ def read_key(timeout: float | None = None) -> str:
         import msvcrt
         deadline = None if timeout is None else (time.monotonic() + timeout)
         while True:
-            if msvcrt.kbhit():
-                ch = msvcrt.getwch()
-                if ch in ("\x00", "\xe0"):
-                    ext = msvcrt.getwch()
-                    return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(ext, "")
-                if ch == "\x03":
-                    return "CTRL_C"
-                if ch == "\x1b":
-                    return "ESC"
-                if ch in ("\r", "\n"):
-                    return "ENTER"
-                if ch == " ":
-                    return "SPACE"
-                up = ch.upper()
-                if up in ("K", "W"):
-                    return "UP"
-                if up in ("J", "S"):
-                    return "DOWN"
-                return up
-            if deadline is not None and time.monotonic() >= deadline:
-                return ""
-            time.sleep(0.02)
+            try:
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        ext = msvcrt.getwch()
+                        return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(ext, "")
+                    if ch == "\x03":
+                        return "CTRL_C"
+                    if ch == "\x1b":
+                        return "ESC"
+                    if ch in ("\r", "\n"):
+                        return "ENTER"
+                    if ch == " ":
+                        return "SPACE"
+                    up = ch.upper()
+                    if up in ("K", "W"):
+                        return "UP"
+                    if up in ("J", "S"):
+                        return "DOWN"
+                    return up
+                if deadline is not None and time.monotonic() >= deadline:
+                    return ""
+                time.sleep(0.02)
+            except KeyboardInterrupt:
+                return "CTRL_C"
 
     import select
     fd = sys.stdin.fileno()
-    r, _, _ = select.select([fd], [], [], timeout)
-    if not r:
-        return ""
-    b1 = os.read(fd, 1)
-    if not b1:
-        return "EOF"
-    if b1 == b"\x03":
-        return "CTRL_C"
-    if b1 == b"\x1b":
-        r2, _, _ = select.select([fd], [], [], 0.05)
-        if not r2:
-            return "ESC"
-        b2 = os.read(fd, 1)
-        if b2 in (b"[", b"O"):
-            r3, _, _ = select.select([fd], [], [], 0.05)
-            if not r3:
+    try:
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            return ""
+        b1 = os.read(fd, 1)
+        if not b1:
+            return "EOF"
+        if b1 == b"\x03":
+            return "CTRL_C"
+        if b1 == b"\x1b":
+            r2, _, _ = select.select([fd], [], [], 0.05)
+            if not r2:
                 return "ESC"
-            b3 = os.read(fd, 1)
-            return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}.get(b3, "")
-        return "ESC"
-    if b1 in (b"\r", b"\n"):
-        return "ENTER"
-    if b1 == b" ":
-        return "SPACE"
-    ch = b1.decode("utf-8", errors="ignore").upper()
-    if ch in ("K", "W"):
-        return "UP"
-    if ch in ("J", "S"):
-        return "DOWN"
-    return ch
+            b2 = os.read(fd, 1)
+            if b2 in (b"[", b"O"):
+                r3, _, _ = select.select([fd], [], [], 0.05)
+                if not r3:
+                    return "ESC"
+                b3 = os.read(fd, 1)
+                return {b"A": "UP", b"B": "DOWN", b"C": "RIGHT", b"D": "LEFT"}.get(b3, "")
+            return "ESC"
+        if b1 in (b"\r", b"\n"):
+            return "ENTER"
+        if b1 == b" ":
+            return "SPACE"
+        ch = b1.decode("utf-8", errors="ignore").upper()
+        if ch in ("K", "W"):
+            return "UP"
+        if ch in ("J", "S"):
+            return "DOWN"
+        return ch
+    except KeyboardInterrupt:
+        return "CTRL_C"
 
 
 @contextmanager
@@ -548,15 +554,17 @@ def run_with_live_box(
     tick = 0
     lines_drawn = 0
     with _hidden_cursor(), _terminal_cbreak():
-        while not box_res["done"]:
-            elapsed = time.monotonic() - t0
-            footer = f"  {render_pulse_bar(tick, width=28)}   {DIM}Elapsed: {elapsed:5.1f}s{RESET}"
-            rows = [""] + status_rows_fn(elapsed, tick) + ["", footer]
-            lines = box_lines(title, rows, width=70)
-            lines_drawn = _redraw_lines(lines_drawn, lines)
-            tick += 1
-            th.join(timeout=poll_interval)
-        _clear_drawn_lines(lines_drawn)
+        try:
+            while not box_res["done"]:
+                elapsed = time.monotonic() - t0
+                footer = f"  {render_pulse_bar(tick, width=28)}   {DIM}Elapsed: {elapsed:5.1f}s{RESET}"
+                rows = [""] + status_rows_fn(elapsed, tick) + ["", footer]
+                lines = box_lines(title, rows, width=70)
+                lines_drawn = _redraw_lines(lines_drawn, lines)
+                tick += 1
+                th.join(timeout=poll_interval)
+        finally:
+            _clear_drawn_lines(lines_drawn)
 
     if box_res["err"] is not None:
         raise box_res["err"]
@@ -600,25 +608,27 @@ def run_with_progress_box(
     tick = 0
     lines_drawn = 0
     with _hidden_cursor(), _terminal_cbreak():
-        while True:
-            with state_lock:
-                done = bool(prog["done"])
-                pct = int(prog["pct"])
-                msg = str(prog["msg"])
-            if done:
-                break
-            elapsed = time.monotonic() - t0
-            rows = [
-                "",
-                format_status_row("spin", label, msg, f"{elapsed:5.1f}s", tick=tick, msg_width=38),
-                "",
-                f"  {render_progress_bar(pct, width=28)}   {DIM}Elapsed: {elapsed:5.1f}s{RESET}",
-            ]
-            lines = box_lines(title, rows, width=74)
-            lines_drawn = _redraw_lines(lines_drawn, lines)
-            tick += 1
-            th.join(timeout=poll_interval)
-        _clear_drawn_lines(lines_drawn)
+        try:
+            while True:
+                with state_lock:
+                    done = bool(prog["done"])
+                    pct = int(prog["pct"])
+                    msg = str(prog["msg"])
+                if done:
+                    break
+                elapsed = time.monotonic() - t0
+                rows = [
+                    "",
+                    format_status_row("spin", label, msg, f"{elapsed:5.1f}s", tick=tick, msg_width=38),
+                    "",
+                    f"  {render_progress_bar(pct, width=28)}   {DIM}Elapsed: {elapsed:5.1f}s{RESET}",
+                ]
+                lines = box_lines(title, rows, width=74)
+                lines_drawn = _redraw_lines(lines_drawn, lines)
+                tick += 1
+                th.join(timeout=poll_interval)
+        finally:
+            _clear_drawn_lines(lines_drawn)
 
     if prog["err"] is not None:
         raise prog["err"]
