@@ -4541,13 +4541,17 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
             bkps = root / "bkps"
             (src / "mods").mkdir(parents=True)
             (src / "plugins").mkdir(parents=True)  # empty dir on source
-            (src / "mods" / "a ").write_bytes(b"TRAILING_SPACE_MOD")
+            mod_rel = "mods/a " if os.name != "nt" else "mods/a.jar"
+            (src / mod_rel).write_bytes(b"TRAILING_SPACE_MOD")
             (src / "world").mkdir(parents=True)
             (src / "world" / "level.dat").write_bytes(b"WORLD_V1")
 
-            # 1. Trailing-space filename works across build_manifest -> compute_sync_plan -> apply_staged_sync
+            # 1. Trailing-space filename works on POSIX across build_manifest -> compute_sync_plan -> apply_staged_sync
+            if os.name == "nt":
+                with self.assertRaises(ValueError):
+                    sync_manifest.validate_rel_posix("mods/a ")
             m1 = sync_manifest.build_manifest(src)
-            self.assertIn("mods/a ", m1["files"])
+            self.assertIn(mod_rel, m1["files"])
             self.assertIn("plugins", m1["empty_dirs"])
 
             # 2. Touching a file (mtime_ns change, identical content) preserves manifest_sha256
@@ -4579,7 +4583,7 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 shutil.copy2(src / rp, dest_s)
             ok_ap, msg_ap = sync_manifest.apply_staged_sync(dst, "xfer-edge-1", m1, plan)
             self.assertTrue(ok_ap, msg_ap)
-            self.assertTrue((dst / "mods" / "a ").is_file())
+            self.assertTrue((dst / mod_rel).is_file())
             self.assertTrue((dst / "plugins").is_dir())
             self.assertFalse((dst / "config" / "old").exists())
             self.assertTrue((dst / "logs").is_dir())
@@ -4636,8 +4640,8 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                     urllib.request.urlopen(req2, timeout=3)
                 self.assertEqual(ctx2.exception.code, 400)
 
-                # Trailing space file transfer returns 200 (not 404)
-                b_sf = json.dumps({"path": "mods/a "}).encode("utf-8")
+                # File transfer (including POSIX trailing-space filename) returns 200 (not 404)
+                b_sf = json.dumps({"path": mod_rel}).encode("utf-8")
                 h_sf = cluster_state.sign_cluster_headers(sec, "POST", "/v1/cluster/sync/file", b_sf, sender_id="host-b")
                 req3 = urllib.request.Request(f"http://127.0.0.1:{ag_port}/v1/cluster/sync/file", data=b_sf, headers=h_sf, method="POST")
                 with urllib.request.urlopen(req3, timeout=3) as r3:
