@@ -40,6 +40,7 @@ from utils.cli_lifecycle import (
     _rollback_failed_cloud_start,
     _stop_systemd_playit_if_needed,
     cmd_restart,
+    cmd_launch_check,
     cmd_win_backup,
     cmd_win_console,
     cmd_win_off,
@@ -512,6 +513,12 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         ok, msg, _ = recover_ownership(cfg, confirm_peer_offline=("--confirm-peer-offline" in rest))
         print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
+    if cmd == "launch-check":
+        p = argparse.ArgumentParser()
+        p.add_argument("--record", default="")
+        p.add_argument("--record-current", action="store_true")
+        ns = p.parse_args(rest)
+        return cmd_launch_check(cfg, record_sha=ns.record, record_current=ns.record_current)
     if cmd == "agent":
         sub = rest[0].lower() if rest else "status"
         if sub == "start":

@@ -253,6 +253,7 @@ extract_archive_to() {
 
 STAGED_SRC=""
 COMMIT_LABEL=""
+COMMIT_FULL_SHA=""
 GIT_FAST_FORWARD=0
 
 fetch_github_archive() {
@@ -273,6 +274,10 @@ fetch_github_archive() {
 if [[ -n "$SOURCE_OVERRIDE" ]]; then
     if [[ -d "$SOURCE_OVERRIDE" ]]; then
         echo "[FETCH] Using local source directory: $SOURCE_OVERRIDE"
+        if [[ -d "$SOURCE_OVERRIDE/.git" ]] && command -v git >/dev/null 2>&1; then
+            COMMIT_FULL_SHA="$(git -C "$SOURCE_OVERRIDE" rev-parse HEAD 2>/dev/null || true)"
+            COMMIT_LABEL="$(git -C "$SOURCE_OVERRIDE" rev-parse --short HEAD 2>/dev/null || true)"
+        fi
         STAGED_SRC="$TMP_STAGE/src"
         mkdir -p "$STAGED_SRC"
         cp -a "$SOURCE_OVERRIDE/." "$STAGED_SRC/"
@@ -423,6 +428,7 @@ if (( SAME_DIR == 0 )); then
                 echo "[FAIL] Updated files failed Python verification after git pull; rolling back..." >&2
                 exit 1
             fi
+            [[ -z "$COMMIT_FULL_SHA" ]] && COMMIT_FULL_SHA="$(git -C "$REPO_INSTALL" rev-parse HEAD 2>/dev/null || true)"
             [[ -z "$COMMIT_LABEL" ]] && COMMIT_LABEL="$(git -C "$REPO_INSTALL" rev-parse --short HEAD 2>/dev/null || true)"
         else
             echo "[WARN ] git pull --ff-only failed in $REPO_INSTALL; restoring backup and fetching archive from GitHub..." >&2
@@ -443,6 +449,9 @@ if (( SAME_DIR == 0 )); then
 fi
 
 install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
+if [[ -f "$REPO_INSTALL/linux/passmyworld-launch.sh" ]]; then
+    install -m 755 "$REPO_INSTALL/linux/passmyworld-launch.sh" "$LOCAL_BIN/passmyworld-launch"
+fi
 chmod +x "$REPO_INSTALL/update.sh" "$REPO_INSTALL/setup.sh" "$REPO_INSTALL/uninstall.sh" 2>/dev/null || true
 echo "[ OK  ] Updated CLI wrapper: $LOCAL_BIN/mcserver"
 
@@ -452,13 +461,15 @@ APPS_DST_DIR="$XDG_DATA_DIR/applications"
 if [[ -f "$REPO_INSTALL/assets/icon.png" ]]; then
     mkdir -p "$ICON_DST_DIR" "$APPS_DST_DIR"
     install -m 644 "$REPO_INSTALL/assets/icon.png" "$ICON_DST_DIR/passmyworld.png"
+    DESKTOP_EXEC="bash -lc \"'$LOCAL_BIN/mcserver' status; echo; exec bash\""
+    [[ -x "$LOCAL_BIN/passmyworld-launch" ]] && DESKTOP_EXEC="$LOCAL_BIN/passmyworld-launch"
     cat > "$APPS_DST_DIR/passmyworld.desktop" <<DESKEOF
 [Desktop Entry]
 Type=Application
 Name=PassMyWorld
 GenericName=Multi-Host Minecraft Server Manager
 Comment=Shared Multi-Host Minecraft Server Manager
-Exec=bash -lc "'$LOCAL_BIN/mcserver' status; echo; exec bash"
+Exec=$DESKTOP_EXEC
 Icon=$ICON_DST_DIR/passmyworld.png
 Terminal=true
 Categories=Game;
@@ -499,6 +510,9 @@ fi
 
 SWAP_PENDING_BACKUP=0
 rm -rf "${REPO_INSTALL}.bak" 2>/dev/null || true
+if [[ "${COMMIT_FULL_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    printf '%s' "${COMMIT_FULL_SHA,,}" > "$REPO_INSTALL/.pmw_commit" 2>/dev/null || true
+fi
 
 echo
 if [[ -n "$COMMIT_LABEL" ]]; then

@@ -486,6 +486,9 @@ if (-not (Test-Path (Join-Path $repoLink "mc_cli.py"))) {
 }
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.ps1") -Destination (Join-Path $scriptsDir "mcserver.ps1") -Force
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.cmd") -Destination (Join-Path $binDir "mcserver.cmd") -Force
+if (Test-Path -LiteralPath (Join-Path $repoRoot "windows\passmyworld-launch.cmd")) {
+    Copy-Item -Path (Join-Path $repoRoot "windows\passmyworld-launch.cmd") -Destination (Join-Path $binDir "passmyworld-launch.cmd") -Force
+}
 Remove-Item -Force (Join-Path $binDir "mcserver.ps1") -ErrorAction SilentlyContinue
 $iconFile = Join-Path $repoLink "assets\icon.ico"
 if (Test-Path -LiteralPath $iconFile) {
@@ -495,8 +498,14 @@ if (Test-Path -LiteralPath $iconFile) {
             New-Item -ItemType Directory -Force -Path $progDir | Out-Null
             $wsh = New-Object -ComObject WScript.Shell
             $lnk = $wsh.CreateShortcut((Join-Path $progDir "PassMyWorld.lnk"))
-            $lnk.TargetPath = "cmd.exe"
-            $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"
+            $launchCmd = Join-Path $binDir 'passmyworld-launch.cmd'
+            if (Test-Path -LiteralPath $launchCmd) {
+                $lnk.TargetPath = "cmd.exe"
+                $lnk.Arguments = "/k `"$launchCmd`""
+            } else {
+                $lnk.TargetPath = "cmd.exe"
+                $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"
+            }
             $lnk.WorkingDirectory = $installBase
             $lnk.IconLocation = "$iconFile,0"
             $lnk.Description = "PassMyWorld - Shared Multi-Host Minecraft Server Manager"
@@ -589,6 +598,9 @@ if (-not $SkipScheduledTask) {
 $prev = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 & $pythonExe (Join-Path $repoLink "mc_cli.py") agent start
+if (-not $NonInteractive) {
+    try { & $pythonExe (Join-Path $repoLink "mc_cli.py") launch-check --record-current 2>$null | Out-Null } catch {}
+}
 $ErrorActionPreference = $prev
 
 # 11. Pairing or Friendly Setup Wizard

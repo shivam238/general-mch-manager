@@ -2141,5 +2141,59 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
             self.assertTrue(any(kind == "ABORT" and "uploadId=up-err-1" in url for kind, url in calls))
 
 
+class AutoUpdateLaunchCheckTests(unittest.TestCase):
+    def test_launch_check_current_update_running_offline_and_record(self):
+        from utils import cli_lifecycle
+
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            stamp_p = Path(tmp) / ".pmw_commit"
+            stamp_p.write_text(sha_a, encoding="utf-8")
+            cfg = {
+                "server_dir": tmp,
+                "server_jar": "server.jar",
+                "mc_port": 25565,
+            }
+            with mock.patch.object(cli_lifecycle, "_pmw_commit_stamp_path", return_value=stamp_p), \
+                 mock.patch.object(cli_lifecycle, "_any_local_mc_running", return_value=False):
+                # Same SHA -> 0 (already up to date)
+                buf = io.StringIO()
+                with mock.patch.object(cli_lifecycle, "_fetch_remote_branch_sha", return_value=sha_a), \
+                     mock.patch("sys.stdout", buf):
+                    rc = cli_lifecycle.cmd_launch_check(cfg)
+                self.assertEqual(rc, 0)
+                self.assertIn("CURRENT", buf.getvalue())
+
+                # Newer remote SHA -> 42 + UPDATE <sha>
+                buf = io.StringIO()
+                with mock.patch.object(cli_lifecycle, "_fetch_remote_branch_sha", return_value=sha_b), \
+                     mock.patch("sys.stdout", buf):
+                    rc = cli_lifecycle.cmd_launch_check(cfg)
+                self.assertEqual(rc, 42)
+                self.assertIn(f"UPDATE {sha_b}", buf.getvalue())
+
+                # Offline -> 0 (skip cleanly)
+                buf = io.StringIO()
+                with mock.patch.object(cli_lifecycle, "_fetch_remote_branch_sha", return_value=""), \
+                     mock.patch("sys.stdout", buf):
+                    rc = cli_lifecycle.cmd_launch_check(cfg)
+                self.assertEqual(rc, 0)
+                self.assertIn("SKIP offline", buf.getvalue())
+
+                # Record new SHA
+                self.assertEqual(cli_lifecycle.cmd_launch_check(cfg, record_sha=sha_b), 0)
+                self.assertEqual(stamp_p.read_text(encoding="utf-8"), sha_b)
+
+            # Minecraft running -> 0 (never trigger update mid-game)
+            buf = io.StringIO()
+            with mock.patch.object(cli_lifecycle, "_pmw_commit_stamp_path", return_value=stamp_p), \
+                 mock.patch.object(cli_lifecycle, "_any_local_mc_running", return_value=True), \
+                 mock.patch("sys.stdout", buf):
+                rc = cli_lifecycle.cmd_launch_check(cfg)
+            self.assertEqual(rc, 0)
+            self.assertIn("SKIP running", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

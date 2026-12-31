@@ -215,6 +215,9 @@ rm -rf "$REPO_INSTALL"
 mkdir -p "$REPO_INSTALL"
 cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
 install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
+if [[ -f "$REPO_INSTALL/linux/passmyworld-launch.sh" ]]; then
+    install -m 755 "$REPO_INSTALL/linux/passmyworld-launch.sh" "$LOCAL_BIN/passmyworld-launch"
+fi
 
 XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 ICON_DST_DIR="$XDG_DATA_DIR/icons/hicolor/512x512/apps"
@@ -222,13 +225,15 @@ APPS_DST_DIR="$XDG_DATA_DIR/applications"
 if [[ -f "$REPO_INSTALL/assets/icon.png" ]]; then
     mkdir -p "$ICON_DST_DIR" "$APPS_DST_DIR"
     install -m 644 "$REPO_INSTALL/assets/icon.png" "$ICON_DST_DIR/passmyworld.png"
+    DESKTOP_EXEC="bash -lc \"'$LOCAL_BIN/mcserver' status; echo; exec bash\""
+    [[ -x "$LOCAL_BIN/passmyworld-launch" ]] && DESKTOP_EXEC="$LOCAL_BIN/passmyworld-launch"
     cat > "$APPS_DST_DIR/passmyworld.desktop" <<DESKEOF
 [Desktop Entry]
 Type=Application
 Name=PassMyWorld
 GenericName=Multi-Host Minecraft Server Manager
 Comment=Shared Multi-Host Minecraft Server Manager
-Exec=bash -lc "'$LOCAL_BIN/mcserver' status; echo; exec bash"
+Exec=$DESKTOP_EXEC
 Icon=$ICON_DST_DIR/passmyworld.png
 Terminal=true
 Categories=Game;
@@ -314,6 +319,9 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/
     systemctl --user enable --now mc-host-agent.service >/dev/null 2>&1 || true
 fi
 "$LOCAL_BIN/mcserver" agent start || true
+if (( NON_INTERACTIVE == 0 )) && [[ -x "$LOCAL_BIN/mcserver" ]]; then
+    "$LOCAL_BIN/mcserver" launch-check --record-current >/dev/null 2>&1 || true
+fi
 
 # 9. Pairing or Interactive Setup Wizard
 if [[ -n "$PAIR_TOKEN" ]]; then

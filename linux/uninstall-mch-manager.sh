@@ -192,7 +192,7 @@ if [[ -n "$RESOLVED_REPO_INSTALL" && "$RESOLVED_REPO_INSTALL" != "$SHARE_BASE/re
 fi
 
 echo "[2/4] Removing mcserver CLI & state/data directories..."
-rm -f "$LOCAL_BIN/mcserver"
+rm -f "$LOCAL_BIN/mcserver" "$LOCAL_BIN/passmyworld-launch"
 XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 rm -f "$XDG_DATA_DIR/icons/hicolor/512x512/apps/passmyworld.png" "$XDG_DATA_DIR/applications/passmyworld.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$XDG_DATA_DIR/applications" 2>/dev/null || true

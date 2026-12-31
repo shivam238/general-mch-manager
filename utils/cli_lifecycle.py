@@ -803,3 +803,150 @@ def cmd_win_console(
     else:
         print("\nDetached from console (server continues running).")
     return 0
+
+
+def _pmw_commit_stamp_path() -> Path:
+    c = _cli()
+    return Path(c.__file__).resolve().parent / ".pmw_commit"
+
+
+def _local_repo_commit_sha() -> str:
+    import re as _re
+
+    c = _cli()
+    repo_root = Path(c.__file__).resolve().parent
+    stamp = _pmw_commit_stamp_path()
+    if stamp.is_file():
+        try:
+            raw = stamp.read_text(encoding="utf-8", errors="replace").strip().lower()
+            if _re.fullmatch(r"[0-9a-f]{40}", raw):
+                return raw
+        except OSError:
+            pass
+    if (repo_root / ".git").exists():
+        try:
+            kw = {"creationflags": getattr(c.subprocess, "CREATE_NO_WINDOW", 0)} if _is_windows() else {}
+            r = c.subprocess.run(
+                ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+                check=False,
+                **kw,
+            )
+            if r.returncode == 0:
+                cand = (r.stdout or "").strip().lower()
+                if _re.fullmatch(r"[0-9a-f]{40}", cand):
+                    return cand
+        except Exception:
+            pass
+    return ""
+
+
+def _fetch_remote_branch_sha(repo: str, branch: str, timeout: float = 2.5) -> str:
+    import re as _re
+
+    c = _cli()
+    if c.requests is None:
+        return ""
+    try:
+        r = c.requests.get(
+            f"https://github.com/{repo}.git/info/refs?service=git-upload-pack",
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            m = _re.search(rf"\b([0-9a-f]{{40}})\s+refs/heads/{_re.escape(branch)}\b", r.text or "", _re.I)
+            if m:
+                return m.group(1).lower()
+    except Exception:
+        pass
+    try:
+        r_api = c.requests.get(
+            f"https://api.github.com/repos/{repo}/commits/{branch}",
+            headers={"Accept": "application/vnd.github.sha"},
+            timeout=timeout,
+        )
+        if r_api.status_code == 200:
+            cand = (r_api.text or "").strip().lower()
+            if _re.fullmatch(r"[0-9a-f]{40}", cand):
+                return cand
+    except Exception:
+        pass
+    return ""
+
+
+def _any_local_mc_running(cfg: dict[str, Any]) -> bool:
+    c = _cli()
+    try:
+        if c.inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )["running"]:
+            return True
+    except Exception:
+        pass
+    try:
+        for prof in c.list_server_profiles():
+            pcfg = c.load_cluster_config(prof.get("config_path"))
+            if c.inspect_minecraft_runtime(
+                pcfg["server_dir"],
+                server_jar=pcfg.get("server_jar", "fabric-server-launch.jar"),
+                tmux_session=pcfg.get("tmux_session", "mc-cardboard"),
+                mc_port=int(pcfg.get("mc_port", 25565)),
+            )["running"]:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def cmd_launch_check(cfg: dict[str, Any], *, record_sha: str = "", record_current: bool = False) -> int:
+    """Fast desktop-shortcut update check. Exits 42 with 'UPDATE <sha>' when a newer main commit exists."""
+    import os as _os
+    import re as _re
+
+    repo = (_os.environ.get("MCH_GITHUB_REPO") or "shivam238/passmyworld-cli").strip()
+    branch = (_os.environ.get("MCH_UPDATE_BRANCH") or "main").strip()
+
+    if record_current:
+        sha = _local_repo_commit_sha() or _fetch_remote_branch_sha(repo, branch, timeout=2.0)
+        if _re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+            try:
+                _pmw_commit_stamp_path().write_text(sha.lower(), encoding="utf-8")
+                print(f"RECORDED {sha[:7]}")
+            except OSError:
+                pass
+        return 0
+
+    if record_sha:
+        clean = record_sha.strip().lower()
+        if not _re.fullmatch(r"[0-9a-f]{40}", clean):
+            return 2
+        try:
+            _pmw_commit_stamp_path().write_text(clean, encoding="utf-8")
+        except OSError:
+            return 1
+        print(f"RECORDED {clean[:7]}")
+        return 0
+
+    if _any_local_mc_running(cfg):
+        print("SKIP running")
+        return 0
+
+    remote_sha = _fetch_remote_branch_sha(repo, branch, timeout=2.5)
+    if not remote_sha:
+        print("SKIP offline")
+        return 0
+
+    local_sha = _local_repo_commit_sha()
+    if local_sha and local_sha.lower() == remote_sha.lower():
+        print(f"CURRENT {local_sha[:7]}")
+        return 0
+
+    print(f"UPDATE {remote_sha}")
+    return 42
+
