@@ -999,8 +999,15 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
     def test_allocate_next_vc_port_skips_occupied_udp_port(self):
         from utils import cluster_state
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as busy_udp:
-            busy_udp.bind(("127.0.0.1", 0))
-            busy_port = busy_udp.getsockname()[1]
+            busy_port = None
+            for cand in range(24500, 24600):
+                try:
+                    busy_udp.bind(("127.0.0.1", cand))
+                    busy_port = cand
+                    break
+                except OSError:
+                    continue
+            self.assertIsNotNone(busy_port, "Could not bind test UDP port in 24500..24599")
             with mock.patch.object(cluster_state, "_other_profile_ports", return_value=set()):
                 chosen = cluster_state.allocate_next_vc_port(busy_port)
             self.assertGreater(chosen, busy_port)
