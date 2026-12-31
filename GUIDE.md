@@ -16,7 +16,7 @@ flowchart LR
     Agent --> Watcher["OfflineAutoSyncWatcher (30s idle scandir)"]
     Agent <-->|"HMAC P2P Sync & Status"| Peer["Other Friends' mc_agent.py (:7842)"]
     Agent <-->|"Atomic Lock & Epoch"| CF["Cloudflare Worker + Durable Object"]
-    Agent <-->|"Verified Delta Blobs"| AZ["Azure Blob Storage"]
+    Agent <-->|"Verified Delta Blobs"| S3["Backblaze B2 / R2 (S3) / Azure Blob"]
 ```
 
 ### Two Sync & Hosting Modes
@@ -24,7 +24,7 @@ flowchart LR
 | Mode | Requirements | When Other PCs Are OFF | How World/Mod Changes Sync |
 |---|---|---|---|
 | **P2P Direct via Tailscale** | Tailscale on each host (free) | Current owner's PC must be online for handover | Direct encrypted delta transfer (`mc_agent` → `mc_agent`) |
-| **Always-On Cloud** | Tailscale + Cloudflare Worker + Azure Blob SAS | Any friend can host even if **all other PCs are OFF** | Delta blobs pushed on `mcserver off`, `sync-push`, or auto-synced in background |
+| **Always-On Cloud** | Tailscale + Cloudflare Worker + Backblaze B2 / R2 (S3) or Azure Blob | Any friend can host even if **all other PCs are OFF** | Delta blobs pushed on `mcserver off`, `sync-push`, pause expiry, or auto-synced in background |
 
 ---
 
@@ -91,14 +91,18 @@ flowchart LR
 ### A. Server Lifecycle
 | Command | Description |
 |---|---|
-| `mcserver setup` / `mcserver wizard` | Run interactive Setup Wizard (supports `--non-interactive`, `--role`, `--cluster`, `--my-name`, `--my-id`, `--server-path`, `--jar`, `--mc-port`, `--voicechat-port`, `--cloud-url`, `--cloud-sas`, `--token`, `--allow-friends-console`). |
-| `mcserver on` / `mcserver start` | Open interactive mode + provider selection UI and start server. |
+| `mcserver menu` | Interactive arrow-key launcher & dashboard (adaptive layout down to narrow terminals, `↑/↓`, `→/←`, `1–9`, `Enter`, dynamic options for Stopped / Running / Paused, plus Admin sub-menu). |
+| `mcserver setup` / `mcserver wizard` | Run interactive Setup Wizard (auto-falls back cleanly if piped without TTY; supports `--non-interactive`, `--role`, `--cluster`, `--my-name`, `--my-id`, `--server-path`, `--jar`, `--mc-port`, `--voicechat-port`, `--cloud-url`, `--cloud-storage`, `--s3-*`, `--cloud-sas`, `--duckdns-domain`, `--duckdns-token`, `--token`, `--allow-friends-console`). |
+| `mcserver on` / `mcserver start` | Open interactive mode + provider selection UI and start server (`server-ip` binds in `server.properties` are probed properly). |
 | `mcserver on local [--no-backup]` | Start locally (`localhost` + LAN IP only). |
 | `mcserver on crossplay [providers...]` | Start crossplay with `playit`, `tailscale`, `azure`/`relay`, or `full`. |
 | `mcserver on public [--no-backup]` | Start with `Playit.gg` + `Tailscale`. |
-| `mcserver off` / `stop` / `shutdown` | Gracefully stop server, clean up providers, optional backup prompt, and push delta to Cloud. |
+| `mcserver pause [--force]` | Stop Minecraft cleanly while keeping Tailscale / Playit.gg / Azure Relay running so backups, restores, or file edits work safely. Providers auto-stop & sync after 15 minutes (`MC_PAUSE_TIMEOUT_SECONDS`) unless `--force` is passed. |
+| `mcserver resume` | Resume a paused server preserving active providers and remaining lock ownership. |
+| `mcserver off` / `stop` / `shutdown` | Gracefully stop server (or clean up a paused session), stop providers, optional backup prompt, and push delta to Cloud. |
 | `mcserver restart` | Stop and restart Minecraft preserving current providers. |
 | `mcserver full restart` | Full stop + clean restart preserving current providers (skips backup prompt). |
+| `mcserver update [--force]` / `uninstall` | Update `passmyworld-cli` cleanly from GitHub (refusing when local MC is running/paused) or cleanly uninstall services/CLI while keeping worlds safe. |
 
 > Flag aliases: `--no-backup` and `--skip-backup` both skip creating a pre-sync backup during `on` / `pre-start`.
 >
@@ -123,8 +127,10 @@ flowchart LR
 ### D. Multi-Host Cluster & Background Agent
 | Command | Description |
 |---|---|
-| `mcserver pair-init [--invite \| --append]` | Generate an invite token to add friends (`--invite` / `--append` for multi-host expansion). |
-| `mcserver pair-join "<token>"` | Join a cluster using an invite token (auto-creates a new server profile if you already host another cluster!). |
+| `mcserver pair-init [--invite \| --append \| --reset]` | Generate an invite token to add friends (defaults to append mode if already paired; pass `--reset` only to reset cluster keys/peers). |
+| `mcserver pair-join "<token>"` | Join a cluster using an invite token (auto-creates a new isolated profile + `~/Games/minecraft/<slug>` folder if you already host another cluster, and refuses overlapping folders). |
+| `mcserver set-path <server_dir> [--yes]` | Safely relink `server_dir` / `backups_dir` if you moved/renamed your Minecraft folder (auto-detection also triggers on startup). |
+| `mcserver domain [set <name.duckdns.org> <token> \| off]` | Auto-update a custom DuckDNS hostname to your active Tailscale IPv4 when hosting crossplay. |
 | `mcserver servers` / `mcserver profiles` | List all configured server profiles on this PC, active marker, ports, MC & agent status. |
 | `mcserver use <profile>` / `mcserver switch <profile>` | Switch active default server profile cleanly (or run any command one-off with `--server <profile>` / `-s <profile>`). |
 | `mcserver server-remove <profile>` | Remove a saved server profile cleanly (never deletes Minecraft world/server files on disk). |
@@ -133,8 +139,9 @@ flowchart LR
 | `mcserver peer-remove <node_id>` | Remove a peer entry locally (without rotating the cluster secret). |
 | `mcserver kick <node_id> [--force]` | Permanently revoke a member's access, remove them from peer lists, **and rotate `cluster_secret`** across remaining online hosts. |
 | `mcserver leave [--force-abandon]` | Leave the cluster cleanly and notify online peers (`--force-abandon` cleans local cluster state even if unreachable/owner). |
-| `mcserver recover --confirm-peer-offline` | Break-glass ownership recovery when the previous owner suffered permanent hardware loss and is verified OFF. |
-| `mcserver agent [start\|status]` | Start or check whether `mc_agent.py` is running on port `7842` (or configured `agent_port`). |
+| `mcserver handover-abort [--force]` | Safely clear an interrupted `transferring` handover lock after checking Cloud & peer ownership. |
+| `mcserver recover --confirm-peer-offline` | Break-glass ownership recovery when the previous owner suffered permanent hardware loss and is verified OFF (syncs newer Cloud snapshot first if available). |
+| `mcserver agent [start\|stop\|status]` | Start, stop, or check whether `mc_agent.py` is running on port `7842` (or configured `agent_port`). |
 
 ---
 
@@ -207,17 +214,22 @@ Stored under `%LOCALAPPDATA%\mc-host-manager\` (Windows) or `~/.local/state/mc-h
 | `enabled` | `true` once joined/initialized as multi-host cluster |
 | `profile_name` | Profile slug name (when using multiple server profiles) |
 | `cluster_id` / `cluster_secret` | Unique cluster name and shared 256-bit hex HMAC secret |
-| `cloud_prefix` | Optional Azure Blob path prefix (`clusters/<id>`) auto-set if sharing one Azure container across servers |
-| `node_id` / `node_name` | Unique host ID (`shivam-fedora`) and display name |
+| `cloud_prefix` | Optional S3 / Azure Blob path prefix (`clusters/<id>`) auto-set if sharing one bucket/container across servers |
+| `cloud_storage_type` | `"s3"` (Backblaze B2 / Cloudflare R2) or `""` / `"azure"` |
+| `cloud_s3_endpoint` / `cloud_s3_bucket` / `cloud_s3_region` | S3-compatible endpoint, bucket name, and region |
+| `cloud_s3_access_key` / `cloud_s3_secret_key` | S3 access credentials (`MC_S3_ADMIN_KEY` / `MC_S3_ADMIN_SECRET` env vars supported for `cloud-cleanup`) |
+| `duckdns_domain` / `duckdns_token` | Optional custom DuckDNS hostname + token updated on Tailscale crossplay start |
+| `node_id` / `node_name` | Unique host ID (`<host>-<os>-<4hex>`) and display name |
 | `server_dir` / `backups_dir` | Local Minecraft server directory and `.tar.gz` backups directory |
 | `server_jar` | Startup server JAR filename (e.g. `fabric-server-launch.jar`) |
 | `mc_port` / `voicechat_port` | Game TCP port (`25565`) and Simple Voice Chat UDP port (`24454`) |
 | `agent_port` | Background `mc_agent.py` port (`7842`) |
 | `min_ram` / `max_ram` | JVM heap bounds (`-Xms` / `-Xmx`, e.g. `1536M` / `3584M`) |
+| `startup_timeout_seconds` | Max startup readiness wait (`180`, env `MC_STARTUP_TIMEOUT_SECONDS`, minimum `30`) |
 | `backup_retention` | Max verified archives kept per backup type (`10`) |
 | `pre_sync_backup` | `"delta"` (default — fast changes-only), `"full"`, or `"off"` |
 | `auto_sync_offline_changes` | `true` (default) — auto-push stopped offline mod/config edits to Cloud |
-| `allow_console` | `true` (Linux host default) / `false` (Windows & invited friends default) |
+| `allow_console` | `true` (creator host default) / `false` (invited friend default) |
 
 ---
 

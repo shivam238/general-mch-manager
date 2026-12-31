@@ -2,20 +2,24 @@
 
 ## 1. Install on Primary Host (Server Creator)
 
-### Linux
-```bash
-bash setup.sh
-```
+### Quickest (1-File Release Installer + Auto-Updater)
+- **Linux:**
+  ```bash
+  curl -fsSL https://github.com/shivam238/passmyworld-cli/releases/latest/download/passmyworld-linux.sh -o passmyworld-linux.sh
+  bash passmyworld-linux.sh
+  ```
+- **Windows 10 / 11:** Download **[`passmyworld-windows.bat`](https://github.com/shivam238/passmyworld-cli/releases/latest/download/passmyworld-windows.bat)** and double-click it *(no `git` required; run as administrator if you want automatic Windows Firewall rules for TCP `25565`, UDP `24454`, and agent TCP `7842`)*.
 
-### Windows 10 / 11
-Right-click **`setup.bat`** -> **Run as administrator** (allows automatic Windows Firewall rules for TCP `25565`, UDP `24454`, and agent TCP `7842`).
+### Manual Git Clone / Source Install
+- **Linux:** `bash setup.sh`
+- **Windows 10 / 11:** Right-click **`setup.bat`** -> **Run as administrator** (or double-click to install without modifying system firewall).
 
-At the end of installation, **`mcserver wizard`** launches automatically:
+At the end of installation, a **`PassMyWorld` Desktop / App Menu icon** is added (opens the interactive **`mcserver menu`** dashboard with built-in update check) and **`mcserver wizard`** launches automatically:
 1. Choose **`[1] Create a NEW shared Minecraft server cluster`**.
-2. Enter your SMP/cluster name, display name, and point to your existing Minecraft server folder (or a new folder path). The wizard detects `.jar` files (`server.jar`, `paper.jar`, `fabric-server-launch.jar`, `forge`, etc.) and `server.properties` ports automatically.
+2. Enter your SMP/cluster name, display name, and point to your existing Minecraft server folder (or a new folder path). The wizard detects `.jar` files (`server.jar`, `paper.jar`, `fabric-server-launch.jar`, `forge`, etc.), `server.properties` ports, updates PassMyWorld-managed `start.sh`/`start.bat` with your RAM/JAR choice, and asks to accept the Mojang EULA (`eula.txt`).
 3. Choose whether invited friends can access `mcserver console` (`y/N`).
 4. Choose coordination mode:
-   - **`[1] P2P Direct via Tailscale`** (100% free, no cloud setup needed; the current host PC stays online when another friend switches hosting).
+   - **`[1] P2P Direct via Tailscale`** (100% free, no cloud setup needed; the current host PC stays online when another friend switches hosting; optional custom hostname via `mcserver domain set <name>.duckdns.org <token>`).
    - **`[2] Always-On Cloud (Cloudflare Worker + Backblaze B2 / R2 / Azure Blob)`** (host even when friends' PCs are OFF).
 5. Copy the printed **`MCHOST-PAIR-v1:...`** invite token and share it **privately** (DM) with trusted friends.
 
@@ -25,11 +29,11 @@ At the end of installation, **`mcserver wizard`** launches automatically:
 
 ## 2. Install on Friends' PCs (2nd, 3rd, 4th+ Hosts)
 
-1. Share this repository (or the downloaded archive) + the private `MCHOST-PAIR-v1:...` invite token with your friend.
-2. Friend runs **`bash setup.sh`** (Linux) or **`setup.bat`** (Windows).
-3. In the wizard, choose **`[2] Join an EXISTING friend's cluster`**, paste the token, pick their local save path and RAM, and wait for setup completion.
+1. Send your friend the 1-file release link (`passmyworld-windows.bat` or `passmyworld-linux.sh`) + the private `MCHOST-PAIR-v1:...` invite token via DM.
+2. Friend runs the installer on their PC.
+3. In the wizard, choose **`[2] Join an EXISTING friend's cluster`**, paste the token, pick their local save path and RAM, and wait for setup completion. *(If joining via CLI with `mcserver pair-join "<token>"`, any additional cluster is automatically isolated into its own profile and `~/Games/minecraft/<slug>` folder.)*
 4. Ensure **Tailscale** is signed in and connected (if sharing across different Tailscale accounts, approve the Tailscale machine share and ensure Tailscale ACL allows TCP `7842`).
-5. When ready to play, run **`mcserver on crossplay`** (for public/Playit hosting, run `playit` once to claim their free Playit tunnel agent).
+5. Click the **`PassMyWorld`** shortcut (or run **`mcserver on crossplay`**) to start hosting; use **`mcserver pause`** / **`mcserver resume`** for quick maintenance breaks without dropping Tailscale/Playit.
 6. When finished playing, always run **`mcserver off`** and let it finish cleanly.
 
 ---
@@ -81,9 +85,9 @@ mcserver wizard --role join --token "MCHOST-PAIR-v1:..." --server-path ~/Games/m
 
 ---
 
-## 5. Uninstall
+## 5. Update & Uninstall
 
-- **Linux:** `bash uninstall.sh`
-- **Windows:** Double-click `uninstall.bat` (or Run as administrator to also remove Windows Firewall rules)
+- **Update:** Click the **`PassMyWorld`** Desktop/App shortcut (auto-prompts when updates exist) or run `mcserver update` / `bash update.sh` / `update.bat`. Updates preserve worlds, backups, and cluster configs cleanly.
+- **Uninstall:** Run `mcserver uninstall`, `bash uninstall.sh` (Linux), or `uninstall.bat` (Windows; run as administrator to also remove Windows Firewall rules).
 
 By default, your Minecraft world & backups folder is preserved unless you explicitly type `DELETE-WORLD`.
