@@ -259,7 +259,7 @@ def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int
                         continue
                     is_sym = de.is_symlink()
                     if is_sym:
-                        # Only follow valid world-directory symlinks; reject broken world symlinks & file symlinks.
+                        # Allow only top-level valid world-directory symlinks; fail closed on any other non-excluded symlink.
                         if not rel_parts and name in world_names:
                             if not de.is_dir(follow_symlinks=True):
                                 raise RuntimeError(f"World directory '{name}' is a broken symlink: {de.path}")
@@ -267,7 +267,11 @@ def _collect_server_entries(server_path: Path) -> list[tuple[Path, str, int, int
                             if real_d not in seen_dirs:
                                 seen_dirs.add(real_d)
                                 subdirs.append((name, Path(de.path), child_parts))
-                        continue
+                            continue
+                        raise RuntimeError(
+                            f"Unsupported symlink in backup server path '{'/'.join(child_parts)}'. "
+                            "Only top-level world directory symlinks are allowed."
+                        )
                     if de.is_dir(follow_symlinks=False):
                         real_d = os.path.normcase(os.path.realpath(de.path))
                         if real_d in seen_dirs:
@@ -1326,6 +1330,7 @@ def _extract_tar_to_stage(archive: Path, stage_dir: Path) -> None:
 
 
 def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Path) -> None:
+    symlink_worlds: list[tuple[str, str, Path, Path, Path]] = []
     if server_path.exists():
         # Keep machine-specific launch scripts if present
         for script_name in ("start.sh", "start.bat", "run.sh", "run.bat"):
@@ -1333,8 +1338,62 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
             staged_script = stage_dir / script_name
             if local_script.is_file() and not staged_script.exists():
                 shutil.copy2(local_script, staged_script)
+
+        # Preserve top-level world directory symlinks by swapping the symlink target directory directly.
+        stamp = f"{os.getpid()}-{int(time.time() * 1000)}"
+        for w in get_world_dirs(server_path):
+            link_p = server_path / w
+            staged_w = stage_dir / w
+            if link_p.is_symlink() and link_p.is_dir() and staged_w.is_dir():
+                link_raw = os.readlink(link_p)
+                real_target = link_p.resolve()
+                tmp_target = real_target.parent / f".mcserver-world-stage-{w}-{stamp}"
+                bak_target = real_target.parent / f".mcserver-world-bak-{w}-{stamp}"
+                shutil.move(str(staged_w), str(tmp_target))
+                symlink_worlds.append((w, link_raw, real_target, tmp_target, bak_target))
+
         shutil.move(str(server_path), str(rollback_dir))
-    shutil.move(str(stage_dir), str(server_path))
+
+    swapped_world_targets: list[tuple[Path, Path]] = []
+    try:
+        shutil.move(str(stage_dir), str(server_path))
+        for w, link_raw, real_target, tmp_target, bak_target in symlink_worlds:
+            if real_target.exists():
+                shutil.move(str(real_target), str(bak_target))
+                swapped_world_targets.append((real_target, bak_target))
+            shutil.move(str(tmp_target), str(real_target))
+            link_dst = server_path / w
+            if not link_dst.exists() and not link_dst.is_symlink():
+                link_dst.symlink_to(link_raw, target_is_directory=True)
+    except Exception:
+        for real_target, bak_target in reversed(swapped_world_targets):
+            if real_target.exists():
+                try:
+                    safe_rmtree(real_target)
+                except Exception:
+                    pass
+            if bak_target.exists() and not real_target.exists():
+                try:
+                    shutil.move(str(bak_target), str(real_target))
+                except Exception:
+                    pass
+        for _, _, _, tmp_target, _ in symlink_worlds:
+            if tmp_target.exists():
+                try:
+                    safe_rmtree(tmp_target)
+                except Exception:
+                    pass
+        if server_path.exists():
+            try:
+                safe_rmtree(server_path)
+            except Exception:
+                pass
+        raise
+
+    for _, _, _, _, bak_target in symlink_worlds:
+        if bak_target.exists():
+            safe_rmtree(bak_target)
+
     if rollback_dir.exists():
         # Reclaim excluded top-level runtime/install directories & local machine keys after successful swap.
         preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json"}

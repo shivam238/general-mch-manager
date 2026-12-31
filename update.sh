@@ -253,6 +253,22 @@ extract_archive_to() {
 
 STAGED_SRC=""
 COMMIT_LABEL=""
+GIT_FAST_FORWARD=0
+
+fetch_github_archive() {
+    local tar_url="https://github.com/${GITHUB_REPO}/archive/refs/heads/${BRANCH}.tar.gz"
+    echo "[FETCH] Downloading latest '$BRANCH' from GitHub..."
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$tar_url" -o "$TMP_STAGE/main.tar.gz"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$TMP_STAGE/main.tar.gz" "$tar_url"
+    else
+        echo "[FAIL] Need curl, wget, or git to fetch passmyworld-cli from GitHub." >&2
+        return 1
+    fi
+    extract_archive_to "$TMP_STAGE/main.tar.gz" "$TMP_STAGE/ext"
+    STAGED_SRC="$(find "$TMP_STAGE/ext" -mindepth 1 -maxdepth 2 -name mc_cli.py -exec dirname {} \; | head -n 1)"
+}
 
 if [[ -n "$SOURCE_OVERRIDE" ]]; then
     if [[ -d "$SOURCE_OVERRIDE" ]]; then
@@ -273,36 +289,21 @@ if [[ -n "$SOURCE_OVERRIDE" ]]; then
         exit 1
     fi
 elif (( ALREADY_INSTALLED == 1 )) && [[ -d "$REPO_INSTALL/.git" ]] && command -v git >/dev/null 2>&1; then
-    # Installed repo is git-managed; Step 3B backs it up and fast-forwards with rollback protection.
-    STAGED_SRC="$REPO_INSTALL"
+    # Installed repo is git-managed; Step 3B backs it up and fast-forwards (falling back to GitHub archive on error).
+    GIT_FAST_FORWARD=1
 elif [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/.git" && "$SCRIPT_DIR" == "$REPO_INSTALL" ]] && command -v git >/dev/null 2>&1; then
-    echo "[FETCH] Pulling latest '$BRANCH' in $SCRIPT_DIR..."
-    if git -C "$SCRIPT_DIR" pull --ff-only origin "$BRANCH"; then
-        COMMIT_LABEL="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
-        STAGED_SRC="$SCRIPT_DIR"
-    else
-        echo "[WARN ] git pull --ff-only failed in $SCRIPT_DIR; downloading fresh archive from GitHub..."
-    fi
+    GIT_FAST_FORWARD=1
 fi
 
-if [[ -z "$STAGED_SRC" ]]; then
-    TAR_URL="https://github.com/${GITHUB_REPO}/archive/refs/heads/${BRANCH}.tar.gz"
-    echo "[FETCH] Downloading latest '$BRANCH' from GitHub..."
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$TAR_URL" -o "$TMP_STAGE/main.tar.gz"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$TMP_STAGE/main.tar.gz" "$TAR_URL"
-    else
-        echo "[FAIL] Need curl, wget, or git to fetch passmyworld-cli from GitHub." >&2
+if (( GIT_FAST_FORWARD == 0 )) && [[ -z "$STAGED_SRC" ]]; then
+    fetch_github_archive
+fi
+
+if (( GIT_FAST_FORWARD == 0 )); then
+    if [[ -z "$STAGED_SRC" || ! -f "$STAGED_SRC/mc_cli.py" || ! -f "$STAGED_SRC/mc_agent.py" || ! -f "$STAGED_SRC/utils/cluster_state.py" ]]; then
+        echo "[FAIL] Package verification failed: staged files missing mc_cli.py / mc_agent.py / utils/." >&2
         exit 1
     fi
-    extract_archive_to "$TMP_STAGE/main.tar.gz" "$TMP_STAGE/ext"
-    STAGED_SRC="$(find "$TMP_STAGE/ext" -mindepth 1 -maxdepth 2 -name mc_cli.py -exec dirname {} \; | head -n 1)"
-fi
-
-if [[ -z "$STAGED_SRC" || ! -f "$STAGED_SRC/mc_cli.py" || ! -f "$STAGED_SRC/mc_agent.py" || ! -f "$STAGED_SRC/utils/cluster_state.py" ]]; then
-    echo "[FAIL] Package verification failed: staged files missing mc_cli.py / mc_agent.py / utils/." >&2
-    exit 1
 fi
 
 # 3A. Fresh install path: delegate to staged linux/install-linux.sh + wizard
@@ -358,10 +359,8 @@ fi
 mkdir -p "$SHARE_BASE" "$LOCAL_BIN"
 
 SAME_DIR=0
-if [[ -d "$REPO_INSTALL" ]] && [[ "$(cd "$STAGED_SRC" && pwd)" == "$(cd "$REPO_INSTALL" && pwd)" ]]; then
-    if ! [[ -d "$REPO_INSTALL/.git" && -z "$SOURCE_OVERRIDE" ]]; then
-        SAME_DIR=1
-    fi
+if (( GIT_FAST_FORWARD == 0 )) && [[ -n "$STAGED_SRC" && -d "$REPO_INSTALL" ]] && [[ "$(cd "$STAGED_SRC" && pwd)" == "$(cd "$REPO_INSTALL" && pwd)" ]]; then
+    SAME_DIR=1
 fi
 
 verify_staged_python() {
@@ -426,9 +425,15 @@ if (( SAME_DIR == 0 )); then
             fi
             [[ -z "$COMMIT_LABEL" ]] && COMMIT_LABEL="$(git -C "$REPO_INSTALL" rev-parse --short HEAD 2>/dev/null || true)"
         else
-            echo "[WARN ] Installed repo git pull skipped; replacing with clean staged snapshot..."
+            echo "[WARN ] git pull --ff-only failed in $REPO_INSTALL; restoring backup and fetching archive from GitHub..." >&2
+            rm -rf "$REPO_INSTALL" 2>/dev/null || true
+            mv "${REPO_INSTALL}.bak" "$REPO_INSTALL" 2>/dev/null || true
             SWAP_PENDING_BACKUP=0
-            rm -rf "${REPO_INSTALL}.bak" 2>/dev/null || true
+            fetch_github_archive
+            if [[ -z "$STAGED_SRC" || ! -f "$STAGED_SRC/mc_cli.py" || ! -f "$STAGED_SRC/mc_agent.py" || ! -f "$STAGED_SRC/utils/cluster_state.py" ]]; then
+                echo "[FAIL] Fallback download verification failed; existing install preserved." >&2
+                exit 1
+            fi
             atomic_swap_repo "$STAGED_SRC"
         fi
     else

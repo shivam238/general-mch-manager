@@ -213,17 +213,32 @@ def handle_handover_prepare(
                     pass
 
         cur_tstate = str(own.get("transfer_state") or "idle")
-        if cur_tstate != "idle":
-            return 409, {
-                "ok": False,
-                "msg": f"Handover already in progress ({cur_tstate} for '{own.get('pending_new_owner') or '?'}'). Wait for it to finish or abort.",
-                "ownership": own,
-            }
+        cur_pending = str(own.get("pending_new_owner") or "").strip()
+        if cur_tstate != "idle" and cur_pending != requester_id:
+            stale_prep = False
+            if cur_tstate == "preparing":
+                try:
+                    started_iso = str(own.get("transfer_started_at") or own.get("updated_at_utc") or "")
+                    if started_iso:
+                        from datetime import datetime, timezone
+                        dt = datetime.fromisoformat(started_iso.replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        stale_prep = (datetime.now(timezone.utc) - dt).total_seconds() > 300.0
+                except Exception:
+                    stale_prep = False
+            if not stale_prep:
+                return 409, {
+                    "ok": False,
+                    "msg": f"Handover already in progress ({cur_tstate} for '{cur_pending or '?'}'). Wait for it to finish or abort.",
+                    "ownership": own,
+                }
 
         transfer_id = requested_tid or f"xfer-{int(time.time())}-{uuid.uuid4().hex[:8]}"
         own["transfer_state"] = "preparing"
         own["transfer_id"] = transfer_id
         own["pending_new_owner"] = requester_id
+        own["transfer_started_at"] = utc_now_iso()
         append_history(own, "handover_prepare_start", f"to={requester_id} tid={transfer_id}")
         save_ownership(own)
 

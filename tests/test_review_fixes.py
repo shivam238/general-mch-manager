@@ -1515,6 +1515,197 @@ class SharmaAuditAndDuckDNSTests(unittest.TestCase):
                 else:
                     os.environ["MC_CLUSTER_STATE_DIR"] = old_env
 
+    @unittest.skipIf(os.name == "nt", "Linux bash updater tested on ubuntu-latest")
+    def test_update_sh_failed_git_pull_offline_preserves_git_and_fails_cleanly(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        up_sh = repo_root / "update.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            share = root / "share"
+            state = root / "state"
+            lbin = root / "bin"
+            utmp = root / "tmp"
+            lbin.mkdir(parents=True)
+            utmp.mkdir(parents=True)
+            # Shadow curl/wget so offline fallback download fails deterministically without hitting GitHub
+            for tool_name in ("curl", "wget"):
+                stub = lbin / tool_name
+                stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                stub.chmod(0o755)
+            (state / "mc-host-manager").mkdir(parents=True)
+            (state / "mc-host-manager" / "cluster_config.json").write_text('{"node_id":"g3"}', encoding="utf-8")
+
+            installed_repo = share / "mc-host-manager" / "repo"
+            installed_repo.mkdir(parents=True)
+            (installed_repo / "utils").mkdir()
+            (installed_repo / "linux").mkdir()
+            (installed_repo / "utils" / "cluster_state.py").write_text("OK = True\n", encoding="utf-8")
+            (installed_repo / "mc_cli.py").write_text("print('ok')\n", encoding="utf-8")
+            (installed_repo / "mc_agent.py").write_text("KEEP = 'v1'\n", encoding="utf-8")
+            (installed_repo / "linux" / "mcserver").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+            subprocess.run(["git", "-C", str(installed_repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(installed_repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(installed_repo), "config", "user.name", "T"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(installed_repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(installed_repo), "commit", "-m", "v1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(installed_repo), "remote", "add", "origin", str(root / "missing-remote.git")], check=True, capture_output=True)
+
+            env = {
+                "PATH": f"{lbin}:{os.environ.get('PATH', '')}",
+                "HOME": str(root / "home"),
+                "XDG_DATA_HOME": str(share),
+                "XDG_STATE_HOME": str(state),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "MCH_LOCAL_BIN": str(lbin),
+                "TMPDIR": str(utmp),
+            }
+            (root / "home").mkdir()
+            r = subprocess.run(["bash", str(up_sh), "--no-restart"], env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(r.returncode, 0, r.stdout + "\n" + r.stderr)
+            self.assertNotIn("updated successfully", (r.stdout + r.stderr).lower())
+            self.assertTrue((installed_repo / ".git").is_dir(), "Original .git must be preserved on failed update!")
+            self.assertEqual((installed_repo / "mc_agent.py").read_text(encoding="utf-8"), "KEEP = 'v1'\n")
+
+    def test_symlinked_world_sync_file_endpoint_restore_preservation_and_non_world_symlink_refusal(self):
+        from utils.cluster_state import sign_cluster_headers
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ssd_world = root / "ssd_world"
+            ssd_world.mkdir()
+            (ssd_world / "region.mca").write_bytes(b"SSD_WORLD_V1")
+
+            srv = root / "server"
+            bkp = root / "backups"
+            srv.mkdir()
+            bkp.mkdir()
+            try:
+                (srv / "world").symlink_to(ssd_world, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"Symlinks unavailable on this runner: {exc}")
+
+            # 1. Backup and overwrite -> restore MUST keep srv/world as symlink AND restore files into ssd_world!
+            arc = backup_manager.create_verified_tar_backup(srv, bkp, cluster_id="cid-sym2")
+            (ssd_world / "region.mca").write_bytes(b"SSD_WORLD_CORRUPT")
+            ok_rst, msg_rst = backup_manager.restore_tar_backup(arc, srv, cluster_id="cid-sym2")
+            self.assertTrue(ok_rst, msg_rst)
+            self.assertTrue((srv / "world").is_symlink(), "Restoring must preserve world directory symlink!")
+            self.assertEqual((ssd_world / "region.mca").read_bytes(), b"SSD_WORLD_V1")
+
+            # 2. /v1/cluster/sync/file serves world/region.mca from symlinked world, refuses file symlinks
+            secret_file = root / "outside_secret.txt"
+            secret_file.write_text("TOPSECRET", encoding="utf-8")
+            (ssd_world / "evil.txt").symlink_to(secret_file)
+
+            old_env = os.environ.get("MC_CLUSTER_STATE_DIR")
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(root / "state")
+            try:
+                secret = "k" * 64
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "cid-sym2",
+                    "cluster_secret": secret,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": str(srv),
+                    "backups_dir": str(bkp),
+                })
+
+                class DummyHandler:
+                    def __init__(self, body_bytes: bytes, headers: dict[str, str]):
+                        self.headers = {"Content-Length": str(len(body_bytes)), **headers}
+                        self.rfile = io.BytesIO(body_bytes)
+                        self.wfile = io.BytesIO()
+                        self.client_address = ("127.0.0.1", 55555)
+                        self.code = None
+                    def send_response(self, c): self.code = c
+                    def send_header(self, *_a): pass
+                    def end_headers(self): pass
+
+                class FakeMC:
+                    def is_running(self): return False
+
+                body_good = json.dumps({"path": "world/region.mca"}).encode("utf-8")
+                hdrs_good = sign_cluster_headers(secret, "POST", "/v1/cluster/sync/file", body_good, sender_id="host-b")
+                h_good = DummyHandler(body_good, hdrs_good)
+                with mock.patch.object(cluster_api, "inspect_minecraft_runtime", return_value={"running": False}):
+                    cluster_api.handle_cluster_post(h_good, "/v1/cluster/sync/file", FakeMC())
+                self.assertEqual(h_good.code, 200)
+                self.assertEqual(h_good.wfile.getvalue(), b"SSD_WORLD_V1")
+
+                # Wait: clear evil file symlink first before testing non-world symlink refusal cleanly
+                body_evil = json.dumps({"path": "world/evil.txt"}).encode("utf-8")
+                hdrs_evil = sign_cluster_headers(secret, "POST", "/v1/cluster/sync/file", body_evil, sender_id="host-b")
+                h_evil = DummyHandler(body_evil, hdrs_evil)
+                with mock.patch.object(cluster_api, "inspect_minecraft_runtime", return_value={"running": False}):
+                    cluster_api.handle_cluster_post(h_evil, "/v1/cluster/sync/file", FakeMC())
+                self.assertEqual(h_evil.code, 404)
+                (ssd_world / "evil.txt").unlink()
+            finally:
+                if old_env is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_env
+
+            # 3. Unsupported symlinks (e.g. mods/ or world/region/) MUST fail closed instead of deleting remote files
+            mods_ext = root / "ext_mods"
+            mods_ext.mkdir()
+            (srv / "mods").symlink_to(mods_ext, target_is_directory=True)
+            with self.assertRaises(RuntimeError):
+                sync_manifest.build_manifest(srv)
+            (srv / "mods").unlink()
+
+            nested_ext = root / "ext_region"
+            nested_ext.mkdir()
+            (ssd_world / "region").symlink_to(nested_ext, target_is_directory=True)
+            with self.assertRaises(RuntimeError):
+                sync_manifest.build_manifest(srv)
+
+    def test_handover_prepare_allows_same_requester_retry_but_blocks_third_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_state = os.environ.get("MC_CLUSTER_STATE_DIR")
+            os.environ["MC_CLUSTER_STATE_DIR"] = tmp
+            try:
+                cfg = {
+                    "enabled": True,
+                    "cluster_id": "cid-1",
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "server_dir": tmp,
+                    "backups_dir": tmp,
+                }
+                from datetime import datetime, timezone
+                save_ownership({
+                    "cluster_id": "cid-1",
+                    "owner_id": "host-a",
+                    "epoch": 2,
+                    "transfer_state": "preparing",
+                    "transfer_id": "tid-b",
+                    "pending_new_owner": "host-b",
+                    "transfer_started_at": datetime.now(timezone.utc).isoformat(),
+                })
+                code_c, _ = handover.handle_handover_prepare(cfg, {"requester_id": "host-c", "requester_name": "HostC"})
+                self.assertEqual(code_c, 409)
+
+                with mock.patch.object(handover, "_stop_local_minecraft_for_handover", return_value=(False, "stop-test")):
+                    code_b, resp_b = handover.handle_handover_prepare(cfg, {"requester_id": "host-b", "requester_name": "HostB"})
+                # Reaches stop step (not stuck on 409) cleanly for same requester retrying!
+                self.assertEqual(code_b, 500)
+                self.assertIn("stop-test", resp_b["msg"])
+            finally:
+                if old_state is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_state
+
+    def test_duckdns_error_redacts_secret_token(self):
+        from utils import providers_win
+        with mock.patch("requests.get", side_effect=RuntimeError("GET https://www.duckdns.org/update?domains=smp&token=SUPER_SECRET_TOK&ip=1.2.3.4 failed")):
+            ok, msg = providers_win.update_duckdns_record("smp.duckdns.org", "SUPER_SECRET_TOK", "1.2.3.4")
+        self.assertFalse(ok)
+        self.assertNotIn("SUPER_SECRET_TOK", msg)
+        self.assertIn("***", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

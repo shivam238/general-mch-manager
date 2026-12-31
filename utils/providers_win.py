@@ -63,7 +63,11 @@ def update_duckdns_record(domain: str, token: str, ip_addr: str, *, timeout: flo
                     else f"DuckDNS returned HTTP {resp.status}: {txt[:80]}"
                 )
     except Exception as exc:
-        return False, f"DuckDNS update failed: {exc}"
+        err_safe = str(exc)
+        if tok:
+            err_safe = err_safe.replace(tok, "***")
+        err_safe = re.sub(r"([?&]token=)[^&\s\"']+", r"\1***", err_safe, flags=re.IGNORECASE)
+        return False, f"DuckDNS update failed ({exc.__class__.__name__}): {err_safe}"
 
 
 def sync_duckdns_for_active_host(

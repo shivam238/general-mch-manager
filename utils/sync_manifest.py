@@ -122,7 +122,7 @@ def _scan_persistent_stats(root: Path) -> tuple[list[tuple[str, str, int, int]],
                 name = de.name
                 child_parts = rel_parts + (name,)
                 if de.is_symlink():
-                    # Follow valid symlinked world directories; reject broken world symlinks & ignore file symlinks.
+                    # Allow only top-level valid world-directory symlinks; fail closed on any other synced symlink.
                     if not rel_parts and name in world_names:
                         if not de.is_dir(follow_symlinks=True):
                             raise RuntimeError(f"World directory '{name}' is a broken symlink: {de.path}")
@@ -130,6 +130,12 @@ def _scan_persistent_stats(root: Path) -> tuple[list[tuple[str, str, int, int]],
                         if real_d not in seen_dirs:
                             seen_dirs.add(real_d)
                             subdirs.append((name, de.path, child_parts))
+                        continue
+                    if not is_excluded_rel(child_parts, is_dir=de.is_dir(follow_symlinks=True)):
+                        raise RuntimeError(
+                            f"Unsupported symlink in synced server path '{'/'.join(child_parts)}'. "
+                            "Only top-level world directory symlinks are allowed."
+                        )
                     continue
                 try:
                     if de.is_dir(follow_symlinks=False):

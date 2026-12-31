@@ -33,6 +33,7 @@ from utils.handover import (
 from utils.process_guard import inspect_minecraft_runtime, wait_for_minecraft_stopped
 from utils.providers_win import WindowsProviderManager
 from utils.sync_manifest import (
+    _world_dir_names,
     build_manifest,
     compute_local_stat_fingerprint,
     has_local_stat_changes,
@@ -542,9 +543,28 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 _send_json(handler, {"ok": False, "msg": "Refusing file sync while Minecraft is running"}, code=409)
                 return True
 
-            root = Path(cfg["server_dir"]).expanduser().resolve()
-            fp = (root / rel_p).resolve()
-            if root not in fp.parents or not fp.is_file() or fp.is_symlink():
+            root_raw = Path(cfg["server_dir"]).expanduser()
+            root = root_raw.resolve()
+            world_names = _world_dir_names(root_raw)
+            cur = root_raw
+            allowed_root = root
+            parts = rel_p.parts
+            unsafe = False
+            for idx, part in enumerate(parts):
+                cur = cur / part
+                if idx < len(parts) - 1:
+                    if cur.is_symlink():
+                        if idx == 0 and part in world_names and cur.is_dir():
+                            allowed_root = cur.resolve()
+                        else:
+                            unsafe = True
+                            break
+                else:
+                    if cur.is_symlink() or not cur.is_file():
+                        unsafe = True
+                        break
+            fp = cur.resolve() if not unsafe else None
+            if unsafe or fp is None or (allowed_root not in fp.parents) or not fp.is_file():
                 _send_json(handler, {"ok": False, "msg": f"File not found: {rel_posix}"}, code=404)
                 return True
 
