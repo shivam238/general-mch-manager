@@ -2267,39 +2267,43 @@ class BackupAndCaseRenameSafetyTests(unittest.TestCase):
 
             manifest = sync_manifest.build_manifest(src_srv)
 
-            # Simulate NTFS case-insensitive Path("mods/A.jar") resolving to existing "mods/a.jar"
-            orig_is_file = Path.is_file
-            orig_stat = Path.stat
-            orig_samefile = os.path.samefile
-            a_lower = (dst_srv / "mods" / "a.jar").resolve()
-            a_upper = (dst_srv / "mods" / "A.jar").resolve()
-
-            def _ntfs_is_file(self_p):
-                if self_p.resolve() == a_upper and a_lower.exists():
-                    return True
-                return orig_is_file(self_p)
-
-            def _ntfs_stat(self_p, *, follow_symlinks=True):
-                if self_p.resolve() == a_upper and a_lower.exists():
-                    return orig_stat(a_lower, follow_symlinks=follow_symlinks)
-                return orig_stat(self_p, follow_symlinks=follow_symlinks)
-
-            def _ntfs_sha(p):
-                if Path(p).resolve() == a_upper and a_lower.exists():
-                    return sync_manifest.sha256_file(a_lower)
-                return hashlib.sha256(Path(p).read_bytes()).hexdigest()
-
-            def _ntfs_samefile(p1, p2):
-                s = {Path(p1).resolve(), Path(p2).resolve()}
-                if s == {a_lower, a_upper} and a_lower.exists():
-                    return True
-                return orig_samefile(p1, p2)
-
-            with mock.patch.object(Path, "is_file", _ntfs_is_file), \
-                 mock.patch.object(Path, "stat", _ntfs_stat), \
-                 mock.patch.object(sync_manifest, "sha256_file", side_effect=_ntfs_sha), \
-                 mock.patch.object(sync_manifest.os.path, "samefile", side_effect=_ntfs_samefile):
+            if os.name == "nt":
                 plan = sync_manifest.compute_sync_plan(manifest, dst_srv)
+            else:
+                # On POSIX (case-sensitive FS), simulate NTFS Path("mods/A.jar") resolving to existing "mods/a.jar"
+                # using pure string abspath comparisons (no Path.resolve() inside Path.stat/is_file to avoid Python 3.12 recursion).
+                orig_is_file = Path.is_file
+                orig_stat = Path.stat
+                orig_samefile = os.path.samefile
+                a_lower_str = os.path.abspath(os.fspath(dst_srv / "mods" / "a.jar"))
+                a_upper_str = os.path.abspath(os.fspath(dst_srv / "mods" / "A.jar"))
+                a_lower = Path(a_lower_str)
+
+                def _ntfs_is_file(self_p):
+                    if os.path.abspath(os.fspath(self_p)) == a_upper_str and os.path.exists(a_lower_str):
+                        return True
+                    return orig_is_file(self_p)
+
+                def _ntfs_stat(self_p, *, follow_symlinks=True):
+                    if os.path.abspath(os.fspath(self_p)) == a_upper_str and os.path.exists(a_lower_str):
+                        return os.stat(a_lower_str, follow_symlinks=follow_symlinks)
+                    return orig_stat(self_p, follow_symlinks=follow_symlinks)
+
+                def _ntfs_sha(p):
+                    target = a_lower_str if (os.path.abspath(os.fspath(p)) == a_upper_str and os.path.exists(a_lower_str)) else p
+                    return hashlib.sha256(Path(target).read_bytes()).hexdigest()
+
+                def _ntfs_samefile(p1, p2):
+                    s = {os.path.abspath(os.fspath(p1)), os.path.abspath(os.fspath(p2))}
+                    if s == {a_lower_str, a_upper_str} and os.path.exists(a_lower_str):
+                        return True
+                    return orig_samefile(p1, p2)
+
+                with mock.patch.object(Path, "is_file", _ntfs_is_file), \
+                     mock.patch.object(Path, "stat", _ntfs_stat), \
+                     mock.patch.object(sync_manifest, "sha256_file", side_effect=_ntfs_sha), \
+                     mock.patch.object(sync_manifest.os.path, "samefile", side_effect=_ntfs_samefile):
+                    plan = sync_manifest.compute_sync_plan(manifest, dst_srv)
 
             self.assertEqual(plan["to_delete"], [])
             self.assertEqual(plan["to_rename"], [{"from": "mods/a.jar", "to": "mods/A.jar"}])
