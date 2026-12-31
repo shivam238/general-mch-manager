@@ -229,11 +229,13 @@ Name=PassMyWorld
 GenericName=Multi-Host Minecraft Server Manager
 Comment=Shared Multi-Host Minecraft Server Manager
 Exec=bash -lc "'$LOCAL_BIN/mcserver' status; echo; exec bash"
-Icon=passmyworld
+Icon=$ICON_DST_DIR/passmyworld.png
 Terminal=true
 Categories=Game;
 Keywords=Minecraft;Server;PassMyWorld;Hosting;
 DESKEOF
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$XDG_DATA_DIR/icons/hicolor" 2>/dev/null || true
+    command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$XDG_DATA_DIR/icons/hicolor" 2>/dev/null || true
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DST_DIR" 2>/dev/null || true
 fi
 
