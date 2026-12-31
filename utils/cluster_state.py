@@ -261,12 +261,18 @@ def allocate_next_mc_port(start_port: int = 25565, *, exclude_profile: str = "")
 
 
 def _is_udp_port_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        try:
-            s.bind(("0.0.0.0", int(port)))
-            return True
-        except OSError:
-            return False
+    for bind_host in ("0.0.0.0", "127.0.0.1"):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
+            try:
+                s.bind((bind_host, int(port)))
+            except OSError:
+                return False
+    return True
 
 
 def allocate_next_vc_port(start_port: int = 24454, *, exclude_profile: str = "") -> int:
