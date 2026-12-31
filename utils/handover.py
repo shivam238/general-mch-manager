@@ -803,12 +803,40 @@ def recover_ownership(
         owner_id = str(own.get("owner_id") or "")
 
         if owner_id == my_id:
-            had_pending = own.pop("pending_cloud_commit", None) is not None
+            from utils.cloud_sync import cloud_configured, recover_cloud_lock
+
+            needs_cloud = bool(own.get("pending_cloud_commit") or own.get("pending_cloud_recover"))
+            if needs_cloud and cloud_configured(cfg):
+                if not confirm_peer_offline:
+                    return (
+                        False,
+                        "Cloud ownership update is still pending. Run 'mcserver on' to retry safely, "
+                        "or run 'mcserver recover --confirm-peer-offline' if the previous host is confirmed OFF.",
+                        own,
+                    )
+                ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
+                if not ok_rc:
+                    return False, f"Cloud lock recovery failed: {msg_rc}", own
+                own.pop("pending_cloud_commit", None)
+                own.pop("pending_cloud_recover", None)
+                own["transfer_state"] = "idle"
+                own["pending_new_owner"] = ""
+                own["transfer_id"] = ""
+                if isinstance(rc_state, dict) and rc_state.get("epoch") is not None:
+                    own["epoch"] = int(rc_state["epoch"])
+                append_history(own, "break_glass_cloud_retry", f"finalized Cloud recovery at epoch {own.get('epoch')}")
+                save_ownership(own)
+                return True, f"Recovered pending Cloud lock ownership to '{my_id}' at epoch {own.get('epoch')}.", own
+
+            had_pending = (
+                own.pop("pending_cloud_commit", None) is not None
+                or own.pop("pending_cloud_recover", None) is not None
+            )
             if own.get("transfer_state") != "idle" or had_pending:
                 own["transfer_state"] = "idle"
                 own["pending_new_owner"] = ""
                 own["transfer_id"] = ""
-                append_history(own, "recover_local_transfer_reset", "cleared stuck transfer_state/pending_cloud_commit")
+                append_history(own, "recover_local_transfer_reset", "cleared stuck transfer_state")
                 save_ownership(own)
             return True, "Local ownership state cleaned.", own
 
@@ -844,20 +872,26 @@ def recover_ownership(
         own["transfer_state"] = "idle"
         own["transfer_id"] = ""
         own["pending_new_owner"] = ""
+        from utils.cloud_sync import cloud_configured, recover_cloud_lock
+        use_cloud = cloud_configured(cfg)
+        if use_cloud:
+            own["pending_cloud_recover"] = True
         append_history(own, "break_glass_recovery", f"claimed from unreachable {owner_id} at epoch {new_epoch}")
         save_ownership(own)
-        from utils.cloud_sync import cloud_configured, recover_cloud_lock
-        if cloud_configured(cfg):
+        if use_cloud:
             ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
             if not ok_rc:
                 return (
                     False,
-                    f"Local ownership recovered to '{my_id}' at epoch {new_epoch}, but Cloud lock recovery failed: {msg_rc}",
+                    f"Local ownership recovered to '{my_id}' at epoch {new_epoch}, but Cloud lock recovery failed: {msg_rc}. "
+                    "Re-run 'mcserver recover --confirm-peer-offline' to retry Cloud recovery.",
                     own,
                 )
+            own.pop("pending_cloud_commit", None)
+            own.pop("pending_cloud_recover", None)
             if isinstance(rc_state, dict) and rc_state.get("epoch") is not None:
                 own["epoch"] = int(rc_state["epoch"])
-                save_ownership(own)
+            save_ownership(own)
         return (
             True,
             f"Recovered ownership to '{my_id}' at epoch {new_epoch}. Note: any unsynced progress on '{owner_id}' since last handover is NOT present locally.",
