@@ -791,6 +791,32 @@ def perform_handover_to_me(
         return True, apply_msg, new_own
 
 
+def _refuse_if_peer_online_for_recovery(
+    cfg: dict[str, Any],
+    peer_id: str,
+    own: dict[str, Any],
+) -> tuple[bool, str, dict[str, Any]] | None:
+    """Return a fail-closed refusal tuple if peer_id is reachable, else None."""
+    pid = str(peer_id or "").strip()
+    if not pid or pid == str(cfg.get("node_id") or ""):
+        return None
+    ok_p, _, pdata = query_peer_status(cfg, pid, timeout=3.0)
+    if not ok_p:
+        return None
+    p_run = pdata.get("runtime") or {}
+    if p_run.get("running"):
+        return (
+            False,
+            f"REFUSED: Peer '{pid}' is ONLINE and running Minecraft! Use normal handover ('mcserver on') instead.",
+            own,
+        )
+    return (
+        False,
+        f"REFUSED: Peer '{pid}' is ONLINE. Use normal handover ('mcserver on') so world data is safely synced.",
+        own,
+    )
+
+
 def recover_ownership(
     cfg: dict[str, Any],
     *,
@@ -805,13 +831,30 @@ def recover_ownership(
         if owner_id == my_id:
             from utils.cloud_sync import cloud_configured, recover_cloud_lock
 
-            needs_cloud = bool(own.get("pending_cloud_commit") or own.get("pending_cloud_recover"))
+            pending_commit = own.get("pending_cloud_commit")
+            pending_recover = own.get("pending_cloud_recover")
+            needs_cloud = bool(pending_commit or pending_recover)
             if needs_cloud and cloud_configured(cfg):
+                prev_owner = ""
+                if isinstance(pending_commit, dict):
+                    prev_owner = str(pending_commit.get("from_owner_id") or "").strip()
+                if not prev_owner and isinstance(pending_recover, dict):
+                    prev_owner = str(pending_recover.get("from_owner_id") or "").strip()
+                refusal = _refuse_if_peer_online_for_recovery(cfg, prev_owner, own)
+                if refusal is not None:
+                    return refusal
                 if not confirm_peer_offline:
+                    if pending_commit:
+                        return (
+                            False,
+                            "Cloud ownership update is still pending. Run 'mcserver on' to retry safely, "
+                            "or run 'mcserver recover --confirm-peer-offline' if the previous host is confirmed OFF.",
+                            own,
+                        )
                     return (
                         False,
-                        "Cloud ownership update is still pending. Run 'mcserver on' to retry safely, "
-                        "or run 'mcserver recover --confirm-peer-offline' if the previous host is confirmed OFF.",
+                        "Cloud break-glass recovery is still pending. Run 'mcserver recover --confirm-peer-offline' "
+                        "only after verifying the previous host is powered OFF.",
                         own,
                     )
                 ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=str(own.get("last_manifest_sha256") or ""))
@@ -841,20 +884,9 @@ def recover_ownership(
             return True, "Local ownership state cleaned.", own
 
         # Always check if the peer is actually reachable first!
-        ok_p, _, pdata = query_peer_status(cfg, owner_id, timeout=3.0)
-        if ok_p:
-            p_run = pdata.get("runtime") or {}
-            if p_run.get("running"):
-                return (
-                    False,
-                    f"REFUSED: Peer '{owner_id}' is ONLINE and running Minecraft! Use normal handover ('mcserver on') instead.",
-                    own,
-                )
-            return (
-                False,
-                f"REFUSED: Peer '{owner_id}' is ONLINE. Use normal handover ('mcserver on') so world data is safely synced.",
-                own,
-            )
+        refusal = _refuse_if_peer_online_for_recovery(cfg, owner_id, own)
+        if refusal is not None:
+            return refusal
 
         if not confirm_peer_offline:
             return (
@@ -875,7 +907,7 @@ def recover_ownership(
         from utils.cloud_sync import cloud_configured, recover_cloud_lock
         use_cloud = cloud_configured(cfg)
         if use_cloud:
-            own["pending_cloud_recover"] = True
+            own["pending_cloud_recover"] = {"from_owner_id": owner_id}
         append_history(own, "break_glass_recovery", f"claimed from unreachable {owner_id} at epoch {new_epoch}")
         save_ownership(own)
         if use_cloud:

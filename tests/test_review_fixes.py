@@ -229,7 +229,20 @@ class PendingCloudCommitTests(unittest.TestCase):
                 ok_fail, msg_fail, out_fail = handover.recover_ownership(cfg_cloud, confirm_peer_offline=True)
                 self.assertFalse(ok_fail)
                 self.assertIn("Cloud lock recovery failed", msg_fail)
-                self.assertTrue(out_fail.get("pending_cloud_recover"))
+                self.assertEqual(out_fail.get("pending_cloud_recover"), {"from_owner_id": "old"})
+
+                # Without --confirm-peer-offline, pending_cloud_recover message MUST NOT suggest `mcserver on`
+                ok_rec_noflag, msg_rec_noflag, _ = handover.recover_ownership(cfg_cloud, confirm_peer_offline=False)
+                self.assertFalse(ok_rec_noflag)
+                self.assertNotIn("mcserver on", msg_rec_noflag)
+                self.assertIn("--confirm-peer-offline", msg_rec_noflag)
+
+                # If previous peer came back ONLINE before retry, retry MUST refuse without calling Cloud recover!
+                with mock.patch.object(handover, "query_peer_status", return_value=(True, "OK", {"runtime": {"running": True}})):
+                    ok_online_retry, msg_online_retry, _ = handover.recover_ownership(cfg_cloud, confirm_peer_offline=True)
+                self.assertFalse(ok_online_retry)
+                self.assertIn("ONLINE", msg_online_retry)
+                self.assertEqual(mock_rec2.call_count, 1)
 
                 ok_retry, msg_retry, out_retry = handover.recover_ownership(cfg_cloud, confirm_peer_offline=True)
                 self.assertTrue(ok_retry)
