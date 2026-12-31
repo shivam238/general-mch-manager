@@ -638,8 +638,11 @@ def sign_cluster_headers(
     ts = str(int(time.time()))
     nonce = secrets.token_hex(8)
     body_hash = hashlib.sha256(body_bytes).hexdigest()
-    canonical = f"{method.upper()}\n{path}\n{ts}\n{nonce}\n{body_hash}".encode("utf-8")
-    sig = hmac.new(cluster_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    canonical = f"{method.upper()}\n{path}\n{ts}\n{nonce}\n{body_hash}"
+    if sender_id:
+        canonical += f"\n{sender_id}"
+    canonical_bytes = canonical.encode("utf-8")
+    sig = hmac.new(cluster_secret.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
     return {
         "X-MC-Cluster-TS": ts,
         "X-MC-Cluster-Nonce": nonce,
@@ -671,8 +674,12 @@ def verify_cluster_headers(
         return False, "Cluster request timestamp outside allowed clock skew window"
 
     body_hash = hashlib.sha256(body_bytes).hexdigest()
-    canonical = f"{method.upper()}\n{path}\n{ts_raw}\n{nonce}\n{body_hash}".encode("utf-8")
-    expected = hmac.new(cluster_secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    canonical = f"{method.upper()}\n{path}\n{ts_raw}\n{nonce}\n{body_hash}"
+    sender = str(headers.get("X-MC-Cluster-Sender", "") or "").strip()
+    if sender:
+        canonical += f"\n{sender}"
+    canonical_bytes = canonical.encode("utf-8")
+    expected = hmac.new(cluster_secret.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig.lower(), expected.lower()):
         return False, "Invalid cluster HMAC signature"
 

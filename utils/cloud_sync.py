@@ -111,7 +111,7 @@ def _do_request(
 
     path = f"/v1/cluster/{cid}/{action}"
     body = b"" if method.upper() == "GET" else json.dumps(payload or {}, separators=(",", ":")).encode("utf-8")
-    headers = sign_cluster_headers(secret, method.upper(), path, body, sender_id=cfg.get("node_id", ""))
+    headers = sign_cluster_headers(secret, method.upper(), path, body)
     if method.upper() != "GET":
         headers["Content-Type"] = "application/json"
 

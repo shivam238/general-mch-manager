@@ -101,7 +101,7 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     try:
         poll_s = max(0.2, float(os.environ.get("MC_AUTO_SYNC_INTERVAL") or 30.0))
     except (TypeError, ValueError):
-        poll_s = 12.0
+        poll_s = 30.0
     watcher = OfflineAutoSyncWatcher(mc_agent_server)
 
     def _auto_sync_loop() -> None:

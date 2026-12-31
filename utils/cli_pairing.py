@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import getpass
+import ipaddress
 import json
 import os
 import socket
@@ -347,6 +348,19 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     return 0
 
 
+def _is_encrypted_endpoint(endpoint: str) -> bool:
+    """True for loopback or Tailscale addresses, where plain HTTP is not exposed to the LAN."""
+    host = str(endpoint).rsplit(":", 1)[0].strip("[]").lower()
+    if host == "localhost" or host.endswith(".ts.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    nets = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
+    return ip.is_loopback or any(ip in ipaddress.ip_network(n) for n in nets)
+
+
 def _post_signed_to_peer(cfg: dict[str, Any], secret: str, peer_id: str, path: str, payload: dict[str, Any], timeout: float = 5.0) -> tuple[bool, str]:
     c = _cli()
     if c.requests is None:
@@ -354,6 +368,10 @@ def _post_signed_to_peer(cfg: dict[str, Any], secret: str, peer_id: str, path: s
     eps = c.peer_endpoints(cfg, peer_id)
     if not eps:
         return False, "no endpoints"
+    if "new_secret" in payload and os.environ.get("MC_ALLOW_PLAINTEXT_ROTATE") != "1":
+        eps = [ep for ep in eps if _is_encrypted_endpoint(ep)]
+        if not eps:
+            return False, "no Tailscale endpoint; secret not sent over plain HTTP"
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     last_err = "unreachable"
     for ep in eps:

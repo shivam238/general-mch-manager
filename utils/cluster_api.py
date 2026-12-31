@@ -178,7 +178,10 @@ def _verify_cluster_auth(handler, method: str, path: str, body_bytes: bytes = b"
         _send_json(handler, {"ok": False, "msg": msg}, code=401)
         return False, cfg
     sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
-    if sender and sender in (cfg.get("revoked_peers") or []):
+    if not sender:
+        _send_json(handler, {"ok": False, "msg": "Missing X-MC-Cluster-Sender header"}, code=401)
+        return False, cfg
+    if sender in (cfg.get("revoked_peers") or []):
         _send_json(handler, {"ok": False, "msg": f"Peer '{sender}' has been revoked from this cluster"}, code=403)
         return False, cfg
     return True, cfg
@@ -428,7 +431,12 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
                 return True
             from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(path).query)
-            n = min(500, max(10, int((qs.get("n") or ["120"])[0])))
+            raw_n = (qs.get("n") or ["120"])[0]
+            try:
+                n_val = int(raw_n)
+            except (TypeError, ValueError):
+                n_val = 120
+            n = min(500, max(10, n_val))
             _send_json(handler, {
                 "ok": True,
                 "running": mc_server.is_running(),
@@ -574,49 +582,50 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         cfg = load_cluster_config()
 
         if path == "/v1/local/start":
-            with _local_op_lock, cluster_mutex(timeout_seconds=15.0):
-                own = load_ownership(cfg)
-                if cfg.get("enabled") and own.get("owner_id") != cfg["node_id"]:
-                    _send_json(handler, {"ok": False, "msg": f"Cannot start: owner is {own.get('owner_id')}"}, code=409)
-                    return True
-                rt = inspect_minecraft_runtime(
-                    cfg["server_dir"],
-                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
-                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
-                    mc_port=int(cfg.get("mc_port", 25565)),
-                )
-                if rt["running"] and mc_server.is_running():
-                    providers = list(body.get("providers") or [])
-                    prov_res = win_providers.apply_providers(cfg, providers)
-                    _send_json(handler, {
-                        "ok": True,
-                        "already_running": True,
-                        "pid": mc_server.get_pid(),
-                        "providers": prov_res,
-                    })
-                    return True
-                if rt["running"] and not mc_server.is_running():
-                    _send_json(handler, {"ok": False, "msg": f"Port {cfg['mc_port']} or Java already running outside agent."}, code=409)
-                    return True
+            with _local_op_lock:
+                providers = list(body.get("providers") or [])
+                with cluster_mutex(timeout_seconds=15.0):
+                    own = load_ownership(cfg)
+                    if cfg.get("enabled") and own.get("owner_id") != cfg["node_id"]:
+                        _send_json(handler, {"ok": False, "msg": f"Cannot start: owner is {own.get('owner_id')}"}, code=409)
+                        return True
+                    rt = inspect_minecraft_runtime(
+                        cfg["server_dir"],
+                        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                        mc_port=int(cfg.get("mc_port", 25565)),
+                    )
+                    if rt["running"] and mc_server.is_running():
+                        prov_res = win_providers.apply_providers(cfg, providers)
+                        _send_json(handler, {
+                            "ok": True,
+                            "already_running": True,
+                            "pid": mc_server.get_pid(),
+                            "providers": prov_res,
+                        })
+                        return True
+                    if rt["running"] and not mc_server.is_running():
+                        _send_json(handler, {"ok": False, "msg": f"Port {cfg['mc_port']} or Java already running outside agent."}, code=409)
+                        return True
 
-                server_dir = Path(cfg["server_dir"]).expanduser()
-                if not server_dir.is_dir():
-                    _send_json(handler, {"ok": False, "msg": f"Server directory missing: {server_dir}"}, code=400)
-                    return True
+                    server_dir = Path(cfg["server_dir"]).expanduser()
+                    if not server_dir.is_dir():
+                        _send_json(handler, {"ok": False, "msg": f"Server directory missing: {server_dir}"}, code=400)
+                        return True
 
-                sync_local_server_port_files(
-                    server_dir,
-                    int(cfg.get("mc_port") or 25565),
-                    int(cfg.get("voicechat_port") or 0),
-                )
-                # Apply optional local voice_host override if configured in machine-local providers
-                java_args = f"-Xms{cfg.get('min_ram', '1536M')} -Xmx{cfg.get('max_ram', '3584M')} -XX:+UseG1GC"
-                ok_s, msg_s = mc_server.start(server_dir, cfg.get("server_jar", "fabric-server-launch.jar"), java_args)
-                if not ok_s:
-                    _send_json(handler, {"ok": False, "msg": msg_s}, code=500)
-                    return True
+                    sync_local_server_port_files(
+                        server_dir,
+                        int(cfg.get("mc_port") or 25565),
+                        int(cfg.get("voicechat_port") or 0),
+                    )
+                    # Apply optional local voice_host override if configured in machine-local providers
+                    java_args = f"-Xms{cfg.get('min_ram', '1536M')} -Xmx{cfg.get('max_ram', '3584M')} -XX:+UseG1GC"
+                    ok_s, msg_s = mc_server.start(server_dir, cfg.get("server_jar", "fabric-server-launch.jar"), java_args)
+                    if not ok_s:
+                        _send_json(handler, {"ok": False, "msg": msg_s}, code=500)
+                        return True
 
-                # Wait for server readiness (Done / TCP port listening)
+                # Wait for server readiness outside cluster_mutex so cluster ops do not block for up to 180s
                 deadline = time.monotonic() + 180.0
                 ready = False
                 while time.monotonic() < deadline:
@@ -657,16 +666,23 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     _send_json(handler, {"ok": False, "msg": "Minecraft startup timed out waiting for TCP port; process stopped."}, code=504)
                     return True
 
-                providers = list(body.get("providers") or [])
-                prov_res = win_providers.apply_providers(cfg, providers)
-
-                own["mc_state"] = "running"
-                own["mc_pid"] = mc_server.get_pid()
-                own["active_providers"] = prov_res.get("active_providers", providers)
-                own["joining_addresses"] = prov_res.get("addresses", {})
-                append_history(own, "server_started", f"providers={','.join(providers) or 'local'}")
-                save_ownership(own)
-                set_active_operation(get_cluster_state_dir(), state="idle")
+                with cluster_mutex(timeout_seconds=15.0):
+                    own = load_ownership(cfg)
+                    if cfg.get("enabled") and own.get("owner_id") != cfg["node_id"]:
+                        try:
+                            mc_server.stop(timeout_seconds=20.0, force_kill_on_timeout=True)
+                        except Exception:
+                            pass
+                        _send_json(handler, {"ok": False, "msg": f"Ownership changed to {own.get('owner_id')} during startup."}, code=409)
+                        return True
+                    prov_res = win_providers.apply_providers(cfg, providers)
+                    own["mc_state"] = "running"
+                    own["mc_pid"] = mc_server.get_pid()
+                    own["active_providers"] = prov_res.get("active_providers", providers)
+                    own["joining_addresses"] = prov_res.get("addresses", {})
+                    append_history(own, "server_started", f"providers={','.join(providers) or 'local'}")
+                    save_ownership(own)
+                    set_active_operation(get_cluster_state_dir(), state="idle")
 
                 _send_json(handler, {
                     "ok": True,

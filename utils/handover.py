@@ -443,10 +443,64 @@ def _download_file_verified(
         )
 
 
+def _finalize_pending_cloud_commit_unlocked(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Internal helper assuming caller already holds cluster_mutex."""
+    from utils.cloud_sync import commit_cloud_p2p_transfer, fetch_cloud_state
+
+    own = load_ownership(cfg)
+    pending = own.get("pending_cloud_commit")
+    if not pending:
+        return True, "OK", own
+    my_id = cfg["node_id"]
+    if own.get("owner_id") != my_id:
+        own.pop("pending_cloud_commit", None)
+        return True, "OK", save_ownership(own)
+
+    ok, msg, cstate = fetch_cloud_state(cfg)
+    if not ok:
+        return False, msg, own
+    c_owner = str(cstate.get("owner_id") or "")
+    c_epoch = int(cstate.get("epoch") or 0)
+    if c_owner != my_id:
+        if c_owner not in ("", pending["from_owner_id"]):
+            return False, f"Cloud owner changed to '{c_owner}'; refusing to overwrite it.", own
+        if str(cstate.get("mc_state") or "stopped") == "running":
+            return False, f"Cloud shows '{c_owner}' is actively running Minecraft; refusing to overwrite it.", own
+        expected_cloud_ep = pending.get("expected_cloud_epoch")
+        if expected_cloud_ep is not None and c_epoch > int(expected_cloud_ep):
+            return (
+                False,
+                f"Cloud epoch advanced ({expected_cloud_ep} -> {c_epoch}) after handover; refusing stale overwrite.",
+                own,
+            )
+        ok, msg, cstate = commit_cloud_p2p_transfer(
+            cfg,
+            new_owner_id=my_id,
+            new_owner_name=cfg["node_name"],
+            expected_epoch=c_epoch,
+            manifest_sha256=pending["manifest_sha256"],
+            from_owner_id=pending["from_owner_id"],
+        )
+        if not ok:
+            return False, msg, own
+
+    own["epoch"] = int(cstate.get("epoch") or own["epoch"])
+    own["last_manifest_sha256"] = pending["manifest_sha256"]
+    own.pop("pending_cloud_commit", None)
+    return True, "OK", save_ownership(own)
+
+
+def finalize_pending_cloud_commit(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Publish a locally committed handover to the Cloud lock safely. Safe to call repeatedly."""
+    with cluster_mutex(timeout_seconds=10.0):
+        return _finalize_pending_cloud_commit_unlocked(cfg)
+
+
 def perform_handover_to_me(
     cfg: dict[str, Any],
     *,
     expected_owner_id: str = "",
+    expected_cloud_epoch: int | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
     backup_mode: str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
@@ -476,6 +530,7 @@ def perform_handover_to_me(
             return False, "Local Minecraft is already running on this PC.", own
 
         owner_id = str(expected_owner_id or own.get("owner_id") or "")
+        cloud_epoch_at_start = expected_cloud_epoch
         if not expected_owner_id:
             from utils.cloud_sync import cloud_configured, fetch_cloud_state
             if cloud_configured(cfg):
@@ -487,6 +542,7 @@ def perform_handover_to_me(
                     c_epoch = int(cstate.get("epoch") or 0)
                 except (TypeError, ValueError):
                     c_epoch = 0
+                cloud_epoch_at_start = c_epoch
                 if c_owner and (c_owner != owner_id or c_epoch > int(own.get("epoch") or 0)):
                     own["epoch"] = max(int(own.get("epoch") or 1), c_epoch)
                     own["owner_id"] = c_owner
@@ -715,24 +771,21 @@ def perform_handover_to_me(
             )
 
         new_own = dict(commit_resp["ownership"])
+        from utils.cloud_sync import cloud_configured
+        if cloud_configured(cfg):
+            # Saved together with ownership so a crash or network error can be retried safely.
+            pending_info: dict[str, Any] = {
+                "from_owner_id": owner_id,
+                "manifest_sha256": manifest["manifest_sha256"],
+            }
+            if cloud_epoch_at_start is not None:
+                pending_info["expected_cloud_epoch"] = int(cloud_epoch_at_start)
+            new_own["pending_cloud_commit"] = pending_info
         save_ownership(new_own)
 
-        from utils.cloud_sync import cloud_configured, commit_cloud_p2p_transfer
-        if cloud_configured(cfg):
-            ok_c, msg_c, c_state = commit_cloud_p2p_transfer(
-                cfg,
-                new_owner_id=my_id,
-                new_owner_name=cfg["node_name"],
-                expected_epoch=None,
-                manifest_sha256=manifest["manifest_sha256"],
-                from_owner_id=owner_id,
-            )
-            if ok_c and c_state:
-                new_own["epoch"] = int(c_state.get("epoch") or new_own["epoch"])
-                new_own["last_manifest_sha256"] = manifest["manifest_sha256"]
-                save_ownership(new_own)
-            elif not ok_c:
-                return False, f"Local handover succeeded, but Cloudflare DO sync update failed: {msg_c}", new_own
+        ok_c, msg_c, new_own = _finalize_pending_cloud_commit_unlocked(cfg)
+        if not ok_c:
+            return False, f"Local handover succeeded, but Cloud update failed: {msg_c}. Run 'mcserver on' to retry.", new_own
 
         progress(100, f"Handover complete: {apply_msg}")
         return True, apply_msg, new_own

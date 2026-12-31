@@ -72,6 +72,11 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
     )
 
     if c.cloud_configured(cfg):
+        from utils.handover import finalize_pending_cloud_commit
+        ok_pc, msg_pc, _ = finalize_pending_cloud_commit(cfg)
+        if not ok_pc:
+            print(f"[FAIL] Fail-closed: pending Cloud ownership update failed ({msg_pc})", file=sys.stderr)
+            return 1
         ok_cs, msg_cs, cstate = c.fetch_cloud_state(cfg)
         if not ok_cs:
             print(f"[FAIL] Fail-closed: cannot verify Cloudflare Durable Object lock ({msg_cs})", file=sys.stderr)
@@ -109,6 +114,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                     lambda cb: c.perform_handover_to_me(
                         cfg,
                         expected_owner_id=c_owner,
+                        expected_cloud_epoch=c_epoch,
                         progress_cb=cb,
                         backup_mode=("off" if skip_backup else None),
                     ),
@@ -138,6 +144,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                         lambda cb: c.perform_handover_to_me(
                             cfg,
                             expected_owner_id=c_owner,
+                            expected_cloud_epoch=c_epoch,
                             progress_cb=cb,
                             backup_mode=("off" if skip_backup else None),
                         ),

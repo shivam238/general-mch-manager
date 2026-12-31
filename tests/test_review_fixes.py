@@ -1,0 +1,301 @@
+import io
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import mc_cli
+from utils import cli_pairing, cloud_sync, cluster_api, handover
+from utils.cluster_state import (
+    cluster_mutex,
+    get_or_create_local_token,
+    save_cluster_config,
+    save_ownership,
+    sign_cluster_headers,
+    verify_cluster_headers,
+)
+
+
+class SenderSignatureTests(unittest.TestCase):
+    def test_sender_cannot_be_removed_or_changed(self):
+        for tamper in (None, "", "other"):
+            h = sign_cluster_headers("s" * 64, "GET", "/p", b"", sender_id="bad")
+            if tamper is None:
+                h.pop("X-MC-Cluster-Sender")
+            else:
+                h["X-MC-Cluster-Sender"] = tamper
+            self.assertFalse(verify_cluster_headers("s" * 64, "GET", "/p", h, b"")[0])
+
+    def test_verify_cluster_auth_requires_sender_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                sec = "c" * 64
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "test-smp",
+                    "cluster_secret": sec,
+                    "node_id": "host-a",
+                    "node_name": "HostA",
+                    "revoked_peers": ["bad"],
+                })
+                h = sign_cluster_headers(sec, "GET", "/v1/cluster/status", b"")
+                h.pop("X-MC-Cluster-Sender", None)
+
+                sent = {}
+
+                class DummyHandler:
+                    headers = h
+                    wfile = io.BytesIO()
+
+                    def send_response(self, code):
+                        sent["code"] = code
+
+                    def send_header(self, _k, _v):
+                        pass
+
+                    def end_headers(self):
+                        pass
+
+                ok, _ = cluster_api._verify_cluster_auth(DummyHandler(), "GET", "/v1/cluster/status", b"")
+                self.assertFalse(ok)
+                self.assertEqual(sent["code"], 401)
+
+
+class PlaintextRotateTests(unittest.TestCase):
+    def test_endpoint_classification(self):
+        for ep in ("127.0.0.1:1", "[::1]:7842", "localhost:7842", "100.100.1.2:7842", "pc.tail1.ts.net:7842"):
+            self.assertTrue(cli_pairing._is_encrypted_endpoint(ep), ep)
+        for ep in ("192.168.1.5:7842", "8.8.8.8:80", "example.com:80"):
+            self.assertFalse(cli_pairing._is_encrypted_endpoint(ep), ep)
+
+    def test_rotate_blocks_lan_only_peer_unless_overridden(self):
+        cfg = {
+            "node_id": "host-a",
+            "peers": {"lan-peer": {"endpoints": ["192.168.1.55:7842"], "port": 7842}},
+        }
+        with mock.patch.object(mc_cli.requests, "post") as post_mock:
+            ok, msg = cli_pairing._post_signed_to_peer(
+                cfg,
+                "s" * 64,
+                "lan-peer",
+                "/v1/cluster/rotate-secret",
+                {"new_secret": "n" * 64},
+            )
+            self.assertFalse(ok)
+            self.assertIn("plain HTTP", msg)
+            post_mock.assert_not_called()
+
+            post_mock.return_value = mock.Mock(status_code=200)
+            with mock.patch.dict(os.environ, {"MC_ALLOW_PLAINTEXT_ROTATE": "1"}):
+                ok_allow, ep_used = cli_pairing._post_signed_to_peer(
+                    cfg,
+                    "s" * 64,
+                    "lan-peer",
+                    "/v1/cluster/rotate-secret",
+                    {"new_secret": "n" * 64},
+                )
+                self.assertTrue(ok_allow)
+                self.assertEqual(ep_used, "192.168.1.55:7842")
+                post_mock.assert_called_once()
+
+
+class PendingCloudCommitTests(unittest.TestCase):
+    def run_finalize(
+        self,
+        cloud_owner,
+        *,
+        commit_ok=True,
+        cloud_mc_state="stopped",
+        cloud_epoch=7,
+        expected_cloud_epoch=None,
+    ):
+        pending = {"from_owner_id": "old", "manifest_sha256": "m"}
+        if expected_cloud_epoch is not None:
+            pending["expected_cloud_epoch"] = expected_cloud_epoch
+        own = {"owner_id": "me", "epoch": 2, "pending_cloud_commit": pending}
+        commit = mock.Mock(return_value=(commit_ok, "x", {"owner_id": "me", "epoch": cloud_epoch + 1}))
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}), \
+                 mock.patch.object(handover, "load_ownership", return_value=own), \
+                 mock.patch.object(handover, "save_ownership", side_effect=lambda o: o), \
+                 mock.patch(
+                     "utils.cloud_sync.fetch_cloud_state",
+                     return_value=(True, "OK", {"owner_id": cloud_owner, "epoch": cloud_epoch, "mc_state": cloud_mc_state}),
+                 ), \
+                 mock.patch("utils.cloud_sync.commit_cloud_p2p_transfer", commit):
+                ok, _, out = handover.finalize_pending_cloud_commit({"node_id": "me", "node_name": "Me"})
+        return ok, out, commit
+
+    def test_commits_with_cloud_epoch(self):
+        ok, out, commit = self.run_finalize("old")
+        self.assertTrue(ok)
+        self.assertEqual(commit.call_args.kwargs["expected_epoch"], 7)
+        self.assertNotIn("pending_cloud_commit", out)
+
+    def test_failure_keeps_pending(self):
+        ok, out, _ = self.run_finalize("old", commit_ok=False)
+        self.assertFalse(ok)
+        self.assertIn("pending_cloud_commit", out)
+
+    def test_refuses_third_owner(self):
+        ok, _, commit = self.run_finalize("third")
+        self.assertFalse(ok)
+        commit.assert_not_called()
+
+    def test_refuses_when_old_owner_actively_running_in_cloud(self):
+        ok, out, commit = self.run_finalize("old", cloud_mc_state="running")
+        self.assertFalse(ok)
+        commit.assert_not_called()
+        self.assertIn("pending_cloud_commit", out)
+
+    def test_refuses_when_cloud_epoch_advanced_since_handover(self):
+        ok, out, commit = self.run_finalize("old", cloud_epoch=9, expected_cloud_epoch=7)
+        self.assertFalse(ok)
+        commit.assert_not_called()
+        self.assertIn("pending_cloud_commit", out)
+
+    def test_already_committed(self):
+        ok, out, commit = self.run_finalize("me")
+        self.assertTrue(ok)
+        commit.assert_not_called()
+        self.assertNotIn("pending_cloud_commit", out)
+
+
+class RuntimeAndWorkerCompatTests(unittest.TestCase):
+    def test_cloud_do_request_omits_sender_for_worker_hmac(self):
+        cfg = {
+            "cluster_id": "smp",
+            "cluster_secret": "s" * 64,
+            "node_id": "host-a",
+            "cloud_coordinator_url": "https://worker.example",
+        }
+        seen_headers = {}
+
+        def fake_req(_method, _url, data=None, headers=None, timeout=10.0):
+            seen_headers.update(headers or {})
+            r = mock.Mock(status_code=200)
+            r.json.return_value = {"ok": True}
+            return r
+
+        with mock.patch("utils.cloud_sync.requests.request", side_effect=fake_req):
+            ok, code, _ = cloud_sync._do_request(cfg, "GET", "state")
+        self.assertTrue(ok)
+        self.assertEqual(code, 200)
+        self.assertEqual(seen_headers.get("X-MC-Cluster-Sender"), "")
+        self.assertTrue(
+            verify_cluster_headers("s" * 64, "GET", "/v1/cluster/smp/state", seen_headers, b"")[0]
+        )
+
+    def test_console_logs_invalid_n_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": tmp}):
+                tok = get_or_create_local_token(Path(tmp))
+                save_cluster_config({"enabled": True, "node_id": "h1", "allow_console": True})
+                out_buf = io.BytesIO()
+
+                class DummyHandler:
+                    client_address = ("127.0.0.1", 55555)
+                    headers = {"Host": "127.0.0.1:7842", "X-MC-Local-Token": tok}
+                    wfile = out_buf
+
+                    def send_response(self, code):
+                        self.code = code
+
+                    def send_header(self, _k, _v):
+                        pass
+
+                    def end_headers(self):
+                        pass
+
+                h = DummyHandler()
+                mc_srv = mock.Mock()
+                mc_srv.is_running.return_value = False
+                mc_srv.is_ready.return_value = False
+                mc_srv.get_logs.return_value = ["line1"]
+
+                handled = cluster_api.handle_cluster_get(h, "/v1/local/console/logs?n=abc", mc_srv)
+                self.assertTrue(handled)
+                self.assertEqual(h.code, 200)
+                mc_srv.get_logs.assert_called_once_with(120)
+
+    def test_local_start_releases_cluster_mutex_during_readiness_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = root / "state"
+            srv = root / "srv"
+            srv.mkdir()
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(st)}):
+                tok = get_or_create_local_token(st)
+                save_cluster_config({
+                    "enabled": True,
+                    "node_id": "h1",
+                    "server_dir": str(srv),
+                    "mc_port": 25565,
+                    "voicechat_port": 0,
+                })
+                save_ownership({"owner_id": "h1", "epoch": 1, "mc_state": "stopped"})
+
+                mutex_free_during_wait = {"ok": False}
+
+                calls = {"n": 0}
+
+                def fake_rt(*_a, **_kw):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return {"running": False, "tcp_port_open": False}
+                    # While readiness wait runs in another thread, cluster_mutex MUST be free!
+                    res = {"ok": False}
+
+                    def probe():
+                        with cluster_mutex(timeout_seconds=0.6):
+                            res["ok"] = True
+
+                    t = threading.Thread(target=probe)
+                    t.start()
+                    t.join(timeout=1.5)
+                    mutex_free_during_wait["ok"] = res["ok"]
+                    return {"running": False, "tcp_port_open": True}
+
+                mc_srv = mock.Mock()
+                mc_srv.is_running.return_value = True
+                mc_srv.is_ready.return_value = True
+                mc_srv.get_uptime_seconds.return_value = 11.0
+                mc_srv.get_pid.return_value = 4321
+                mc_srv.start.return_value = (True, "started")
+
+                body = b'{"providers":[]}'
+
+                class DummyHandler:
+                    client_address = ("127.0.0.1", 55555)
+                    headers = {
+                        "Host": "127.0.0.1:7842",
+                        "X-MC-Local-Token": tok,
+                        "Content-Length": str(len(body)),
+                    }
+                    rfile = io.BytesIO(body)
+                    wfile = io.BytesIO()
+
+                    def send_response(self, code):
+                        self.code = code
+
+                    def send_header(self, _k, _v):
+                        pass
+
+                    def end_headers(self):
+                        pass
+
+                h = DummyHandler()
+                with mock.patch("utils.cluster_api.inspect_minecraft_runtime", side_effect=fake_rt), \
+                     mock.patch("utils.cluster_api.win_providers.apply_providers", return_value={"active_providers": [], "addresses": {}}):
+                    handled = cluster_api.handle_cluster_post(h, "/v1/local/start", mc_srv)
+
+                self.assertTrue(handled)
+                self.assertEqual(h.code, 200)
+                self.assertTrue(mutex_free_during_wait["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
