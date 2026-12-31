@@ -47,9 +47,19 @@ class ServerController:
         if self.is_running(): return False, "Already running"
         
         server_path = Path(server_dir)
+        eula_file = server_path / "eula.txt"
+        if eula_file.is_file():
+            try:
+                for ln in eula_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    low = ln.strip().lower()
+                    if low.startswith("eula=") and low.split("=", 1)[1].strip() == "false":
+                        return False, "Minecraft EULA is set to false in eula.txt (review https://aka.ms/MinecraftEULA and set eula=true)."
+            except OSError:
+                pass
         try:
             server_path.mkdir(parents=True, exist_ok=True)
-            (server_path / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+            if not eula_file.is_file():
+                eula_file.write_text("eula=true\n", encoding="utf-8")
         except Exception:
             pass
 

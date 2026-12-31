@@ -2482,10 +2482,10 @@ assert.equal(corruptResp.status, 500);
                 self.assertTrue(sync_local_server_port_files(srv2, 25566, 24455))
                 self.assertIn("server-port=25566", (srv2 / "server.properties").read_text(encoding="utf-8"))
 
-                # 5. Shared systemd playit.service MUST stay running while another profile (smp1) is actively hosting with Playit
+                # 5. Shared systemd playit.service MUST stay running while another profile (smp1) is actively hosting or paused with Playit
                 p1_state = st_base / "profiles" / "smp1"
                 p2_state = st_base / "profiles" / "smp2"
-                _atomic_write_json(p1_state / "ownership.json", {"cluster_id": "smp1", "owner_id": "host-1", "mc_state": "running", "active_providers": ["playit", "tailscale"]})
+                _atomic_write_json(p1_state / "cluster_ownership.json", {"cluster_id": "smp1", "owner_id": "host-1", "mc_state": "running", "active_providers": ["playit", "tailscale"]})
                 with mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
                      mock.patch.object(providers_win, "_systemd_playit_active", return_value=True), \
                      mock.patch.object(providers_win, "inspect_minecraft_runtime", return_value={"running": True}), \
@@ -2497,7 +2497,21 @@ assert.equal(corruptResp.status, 500);
                 self.assertIn("kept active", msg_sp.lower())
                 mock_sub.assert_not_called()
 
+                # Paused smp1 with Playit kept active ALSO protects playit.service even when Java process is stopped
+                _atomic_write_json(p1_state / "cluster_ownership.json", {"cluster_id": "smp1", "owner_id": "host-1", "mc_state": "paused", "active_providers": ["playit", "tailscale"]})
+                with mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
+                     mock.patch.object(providers_win, "_systemd_playit_active", return_value=True), \
+                     mock.patch.object(providers_win, "inspect_minecraft_runtime", return_value={"running": False}), \
+                     mock.patch.object(providers_win, "get_cluster_state_dir", return_value=p2_state), \
+                     mock.patch.object(providers_win.subprocess, "run") as mock_sub_p:
+                    mgr = providers_win.WindowsProviderManager()
+                    ok_sp_p, msg_sp_p = mgr.stop_playit()
+                self.assertTrue(ok_sp_p)
+                self.assertIn("kept active", msg_sp_p.lower())
+                mock_sub_p.assert_not_called()
+
                 # When smp1 is stopped, stop_playit actually stops playit.service cleanly
+                _atomic_write_json(p1_state / "cluster_ownership.json", {"cluster_id": "smp1", "owner_id": "host-1", "mc_state": "stopped", "active_providers": []})
                 with mock.patch.object(providers_win, "has_systemd_playit", return_value=True), \
                      mock.patch.object(providers_win, "_systemd_playit_active", return_value=True), \
                      mock.patch.object(providers_win, "inspect_minecraft_runtime", return_value={"running": False}), \

@@ -4001,6 +4001,69 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 else:
                     os.environ["MC_CLUSTER_STATE_DIR"] = old_sd
 
+        # setup_wizard re-run on already-enabled Cloud cluster MUST preserve cloud config & owner_id
+        with tempfile.TemporaryDirectory() as tmp_wiz:
+            st_wiz = Path(tmp_wiz) / "state"
+            srv_wiz = Path(tmp_wiz) / "smp" / "server"
+            srv_wiz.mkdir(parents=True)
+            (srv_wiz / "server.jar").write_bytes(b"JAR")
+            old_w = os.environ.get("MC_CLUSTER_STATE_DIR")
+            try:
+                os.environ["MC_CLUSTER_STATE_DIR"] = str(st_wiz)
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "cloud-smp",
+                    "node_id": "friend-linux-1234",
+                    "node_name": "Friend",
+                    "cluster_secret": "c" * 64,
+                    "cloud_coordinator_url": "https://coord.example",
+                    "cloud_storage_type": "s3",
+                    "cloud_s3_endpoint": "https://s3.us-west-004.backblazeb2.com",
+                    "cloud_s3_bucket": "my-bkt",
+                    "cloud_s3_region": "us-west-004",
+                    "cloud_s3_access_key": "AK1",
+                    "cloud_s3_secret_key": "SK1",
+                    "smp_root": str(Path(tmp_wiz) / "smp"),
+                    "server_dir": str(srv_wiz),
+                    "backups_dir": str(Path(tmp_wiz) / "smp" / "backups"),
+                    "server_jar": "server.jar",
+                    "allow_console": False,
+                    "peers": {"boss-linux-9999": {"name": "Boss"}},
+                })
+                save_ownership({
+                    "cluster_id": "cloud-smp",
+                    "owner_id": "boss-linux-9999",
+                    "owner_name": "Boss",
+                    "epoch": 7,
+                    "mc_state": "stopped",
+                    "transfer_state": "idle",
+                })
+                with mock.patch("setup_wizard.register_cloud_peer"):
+                    rc_w = setup_wizard.run_setup_wizard(non_interactive=True)
+                self.assertEqual(rc_w, 0)
+                cfg_after = load_cluster_config()
+                self.assertEqual(cfg_after["cloud_coordinator_url"], "https://coord.example")
+                self.assertEqual(cfg_after["cloud_storage_type"], "s3")
+                self.assertEqual(cfg_after["cloud_s3_bucket"], "my-bkt")
+                self.assertEqual(cfg_after["node_id"], "friend-linux-1234")
+                self.assertFalse(cfg_after["allow_console"])
+                own_after = mc_cli.load_ownership(cfg_after)
+                self.assertEqual(own_after["owner_id"], "boss-linux-9999")
+                self.assertEqual(own_after["epoch"], 7)
+
+                # ServerController.start MUST refuse explicit eula=false without silently overwriting
+                (srv_wiz / "eula.txt").write_text("eula=false\n", encoding="utf-8")
+                from utils.server_controller import ServerController
+                sc = ServerController()
+                ok_eula, msg_eula = sc.start(str(srv_wiz), "server.jar", "-Xmx1G")
+                self.assertFalse(ok_eula)
+                self.assertIn("EULA", msg_eula)
+            finally:
+                if old_w is None:
+                    os.environ.pop("MC_CLUSTER_STATE_DIR", None)
+                else:
+                    os.environ["MC_CLUSTER_STATE_DIR"] = old_w
+
 
 if __name__ == "__main__":
     unittest.main()

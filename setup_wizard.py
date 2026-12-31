@@ -147,6 +147,33 @@ def resolve_server_layout(raw_path: str | Path, *, cluster_slug: str = "my_mc_se
     return smp_root, smp_root / DEFAULT_SERVER_SUBDIR, smp_root / DEFAULT_BACKUPS_SUBDIR
 
 
+def _eula_is_accepted(server_dir: Path) -> bool:
+    ep = server_dir / "eula.txt"
+    if not ep.is_file():
+        return False
+    try:
+        for ln in ep.read_text(encoding="utf-8", errors="replace").splitlines():
+            low = ln.strip().lower()
+            if low.startswith("eula=") and low.split("=", 1)[1].strip() == "true":
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _prompt_eula_if_needed(server_dir: Path, *, non_interactive: bool) -> None:
+    if non_interactive or not sys.stdin.isatty() or _eula_is_accepted(server_dir):
+        return
+    if _prompt_yes_no("Do you accept the Minecraft Server EULA (https://aka.ms/MinecraftEULA)?", default_yes=False):
+        try:
+            (server_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+            print("[ OK ] Accepted Mojang EULA in eula.txt.")
+        except OSError:
+            pass
+    else:
+        print("[WARN] Skipping eula.txt; Minecraft requires 'eula=true' before starting.")
+
+
 def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram: str) -> None:
     server_dir.mkdir(parents=True, exist_ok=True)
     if platform.system() == "Windows":
@@ -498,6 +525,7 @@ def run_setup_wizard(
         own["mc_state"] = "stopped"
         own["transfer_state"] = "idle"
         save_ownership(own)
+        _prompt_eula_if_needed(server_dir, non_interactive=non_interactive)
 
         if ensure_agent_cb:
             ensure_agent_cb(cfg)
@@ -535,14 +563,17 @@ def run_setup_wizard(
             if old_id and not node_id:
                 cfg["node_id"] = old_id
 
+    was_enabled = bool(cfg.get("enabled"))
+    old_cid = str(cfg.get("cluster_id") or "")
     d_name = node_name or (cfg.get("node_name") if cfg.get("node_name") else default_user)
     if not non_interactive:
         d_name = _prompt("Your display name", d_name)
-    d_id = node_id or generate_default_node_id(d_name)
+    d_id = node_id or (cfg.get("node_id") if was_enabled else "") or generate_default_node_id(d_name)
     if not non_interactive:
         d_id = slugify_id(_prompt("Your unique host ID", d_id), d_id)
 
-    default_srv_root = str(Path.home() / "Games" / "minecraft" / slugify_id(cid, "my_mc_server"))
+    already_enabled_same_cluster = bool(was_enabled and old_cid == cid)
+    default_srv_root = str((cfg.get("smp_root") or cfg.get("server_dir")) if already_enabled_same_cluster else "") or str(Path.home() / "Games" / "minecraft" / slugify_id(cid, "my_mc_server"))
     chosen_path = server_path or (default_srv_root if non_interactive else _prompt("Path to your existing Minecraft server folder (or new folder path)", default_srv_root))
     smp_root, server_dir, backups_dir = resolve_server_layout(chosen_path, cluster_slug=slugify_id(cid))
     server_dir.mkdir(parents=True, exist_ok=True)
@@ -552,20 +583,29 @@ def run_setup_wizard(
     jars = _discover_server_jars(server_dir)
     chosen_jar = server_jar
     if not chosen_jar:
-        if jars:
+        if already_enabled_same_cluster and cfg.get("server_jar") and non_interactive:
+            chosen_jar = str(cfg["server_jar"])
+        elif jars:
+            def_jar_idx = "1"
+            if already_enabled_same_cluster and cfg.get("server_jar"):
+                for idx_j, j_it in enumerate(jars[:10], 1):
+                    if j_it.name == cfg["server_jar"]:
+                        def_jar_idx = str(idx_j)
+                        break
             if non_interactive or len(jars) == 1:
-                chosen_jar = jars[0].name
+                chosen_jar = jars[int(def_jar_idx) - 1].name if def_jar_idx != "1" else jars[0].name
             else:
                 print(f"\nFound server JAR file(s) in '{server_dir}':")
                 for i, j in enumerate(jars[:10], 1):
                     print(f"  [{i}] {j.name}")
-                pick = _prompt(f"Pick server JAR [1-{min(10, len(jars))}] or type filename", "1")
+                pick = _prompt(f"Pick server JAR [1-{min(10, len(jars))}] or type filename", def_jar_idx)
                 if pick.isdigit() and 1 <= int(pick) <= len(jars):
                     chosen_jar = jars[int(pick) - 1].name
                 else:
                     chosen_jar = pick
         else:
-            chosen_jar = "server.jar" if non_interactive else _prompt("Server JAR filename (e.g. server.jar, paper.jar, fabric-server-launch.jar)", "server.jar")
+            def_jar_txt = str(cfg.get("server_jar") or "server.jar") if already_enabled_same_cluster else "server.jar"
+            chosen_jar = def_jar_txt if non_interactive else _prompt("Server JAR filename (e.g. server.jar, paper.jar, fabric-server-launch.jar)", def_jar_txt)
 
     det_mc, det_vc = _read_server_properties_ports(server_dir)
     prof_slug_preview = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or cid)
@@ -577,51 +617,69 @@ def run_setup_wizard(
         print(f"[INFO] VoiceChat port {det_vc} already used by another server profile; suggesting free UDP port {free_vc}.")
     chosen_mc_port = mc_port if mc_port is not None else (free_mc if non_interactive else int(_prompt("Minecraft TCP port", str(free_mc))))
     chosen_vc_port = voicechat_port if voicechat_port is not None else (free_vc if non_interactive else int(_prompt("Simple Voice Chat UDP port (0 if unused)", str(free_vc))))
-    chosen_min = min_ram or ("2G" if non_interactive else _prompt("Minimum RAM (-Xms)", "2G"))
-    chosen_max = max_ram or ("4G" if non_interactive else _prompt("Maximum RAM (-Xmx)", "4G"))
+    def_min = str(cfg.get("min_ram") or "2G") if already_enabled_same_cluster else "2G"
+    def_max = str(cfg.get("max_ram") or "4G") if already_enabled_same_cluster else "4G"
+    chosen_min = min_ram or (def_min if non_interactive else _prompt("Minimum RAM (-Xms)", def_min))
+    chosen_max = max_ram or (def_max if non_interactive else _prompt("Maximum RAM (-Xmx)", def_max))
     sync_local_server_port_files(server_dir, chosen_mc_port, chosen_vc_port)
     _ensure_launch_script(server_dir, chosen_jar, chosen_min, chosen_max)
+    _prompt_eula_if_needed(server_dir, non_interactive=non_interactive)
 
     if allow_console_friends is not None:
         invite_console = bool(allow_console_friends)
     elif non_interactive:
-        invite_console = False
+        invite_console = bool(cfg.get("invite_allow_console", False)) if already_enabled_same_cluster else False
     else:
-        invite_console = _prompt_yes_no("Allow invited friends to run 'mcserver console' (admin server commands) on their PC?", default_yes=False)
+        invite_console = _prompt_yes_no(
+            "Allow invited friends to run 'mcserver console' (admin server commands) on their PC?",
+            default_yes=bool(cfg.get("invite_allow_console", False)) if already_enabled_same_cluster else False,
+        )
 
-    # Coordination Mode
-    c_url = cloud_url.strip()
-    c_store = str(cloud_storage or "").strip().lower()
-    c_sas = cloud_sas.strip()
-    c_s3_ep = s3_endpoint.strip().rstrip("/")
-    c_s3_bk = s3_bucket.strip().strip("/")
-    c_s3_rg = s3_region.strip()
-    c_s3_ak = s3_access_key.strip()
-    c_s3_sk = s3_secret_key.strip()
-    if not non_interactive and not (c_url or c_sas or c_s3_ep):
+    # Coordination Mode — default from existing cfg so re-running setup preserves Cloud settings cleanly.
+    c_url = str(cloud_url or cfg.get("cloud_coordinator_url") or "").strip()
+    c_store = str(cloud_storage or cfg.get("cloud_storage_type") or "").strip().lower()
+    c_sas = str(cloud_sas or cfg.get("cloud_blob_sas_url") or "").strip()
+    c_s3_ep = str(s3_endpoint or cfg.get("cloud_s3_endpoint") or "").strip().rstrip("/")
+    c_s3_bk = str(s3_bucket or cfg.get("cloud_s3_bucket") or "").strip().strip("/")
+    c_s3_rg = str(s3_region or cfg.get("cloud_s3_region") or "").strip()
+    c_s3_ak = str(s3_access_key or cfg.get("cloud_s3_access_key") or "").strip()
+    c_s3_sk = str(s3_secret_key or cfg.get("cloud_s3_secret_key") or "").strip()
+    has_explicit_cloud_args = bool(cloud_url.strip() or cloud_sas.strip() or s3_endpoint.strip())
+    if not non_interactive and not has_explicit_cloud_args:
+        has_existing_cloud = bool(c_url and (c_sas or (c_s3_ep and c_s3_bk)))
         print("\nCoordination / Sync Mode:")
         print("  [1] P2P Direct via Tailscale (100% Free, zero cloud accounts — current host stays online during handover)")
         print("  [2] Always-On Cloud (Cloudflare Worker + Free S3 B2/R2 or Azure Blob — host even when friends' PCs are OFF!)")
-        m_ch = _prompt("Select [1/2]", "1")
+        m_ch = _prompt("Select [1/2]", "2" if has_existing_cloud else "1")
         if m_ch == "2":
             print("\nDeploy 'cloudflare_worker/' with `npx wrangler deploy` & `npx wrangler secret put CLUSTER_SECRET`.")
-            c_url = _prompt("Cloudflare Worker URL (e.g. https://mc-host-coordinator.yourname.workers.dev)", "")
+            c_url = _prompt("Cloudflare Worker URL (e.g. https://mc-host-coordinator.yourname.workers.dev)", c_url)
             print("\nCloud File Storage Backend:")
             print("  [1] Azure Blob Container SAS URL")
             print("  [2] Free S3 Storage — Backblaze B2 (10 GB Free, No Card) / Cloudflare R2 (10 GB Free)")
-            st_ch = _prompt("Select storage [1/2]", "1")
+            def_st_ch = "2" if (c_store == "s3" or (c_s3_ep and not c_sas)) else "1"
+            st_ch = _prompt("Select storage [1/2]", def_st_ch)
             if st_ch == "2":
                 from utils.s3_client import infer_s3_region
                 c_store = "s3"
-                c_s3_ep = _prompt("S3 Endpoint URL (e.g. https://s3.us-west-004.backblazeb2.com or https://<id>.r2.cloudflarestorage.com)", "").rstrip("/")
-                c_s3_bk = _prompt("S3 Bucket Name", "").strip("/")
-                def_rg = infer_s3_region(c_s3_ep, "")
+                c_s3_ep = _prompt("S3 Endpoint URL (e.g. https://s3.us-west-004.backblazeb2.com or https://<id>.r2.cloudflarestorage.com)", c_s3_ep).rstrip("/")
+                c_s3_bk = _prompt("S3 Bucket Name", c_s3_bk).strip("/")
+                def_rg = infer_s3_region(c_s3_ep, c_s3_rg)
                 c_s3_rg = _prompt("S3 Region", def_rg)
-                c_s3_ak = _prompt("S3 Access Key ID", "")
-                c_s3_sk = _prompt("S3 Secret Access Key", "")
+                c_s3_ak = _prompt("S3 Access Key ID", c_s3_ak)
+                c_s3_sk = _prompt("S3 Secret Access Key", c_s3_sk)
             else:
                 c_store = "azure"
-                c_sas = _prompt("Azure Blob Container SAS URL (rcwl permissions)", "")
+                c_sas = _prompt("Azure Blob Container SAS URL (rcwl permissions)", c_sas)
+        elif m_ch == "1":
+            c_url = ""
+            c_store = ""
+            c_sas = ""
+            c_s3_ep = ""
+            c_s3_bk = ""
+            c_s3_rg = ""
+            c_s3_ak = ""
+            c_s3_sk = ""
     elif c_s3_ep and not c_store:
         c_store = "s3"
     elif c_sas and not c_store:
@@ -671,7 +729,10 @@ def run_setup_wizard(
     cfg["voicechat_port"] = chosen_vc_port
     cfg["min_ram"] = chosen_min
     cfg["max_ram"] = chosen_max
-    cfg["allow_console"] = True  # Primary host keeps console enabled
+    if already_enabled_same_cluster:
+        cfg["allow_console"] = bool(cfg.get("allow_console", False))
+    else:
+        cfg["allow_console"] = True  # Primary host keeps console enabled
     cfg["invite_allow_console"] = invite_console
     cfg["portable_cli"] = True
     cfg["peers"] = dict(cfg.get("peers") or {})
@@ -684,11 +745,16 @@ def run_setup_wizard(
 
     own = load_ownership(cfg)
     own["cluster_id"] = cid
-    own["owner_id"] = d_id
-    own["owner_name"] = d_name
-    own["mc_state"] = "stopped"
-    own["transfer_state"] = "idle"
-    save_ownership(own)
+    if not already_enabled_same_cluster:
+        own["owner_id"] = d_id
+        own["owner_name"] = d_name
+        own["mc_state"] = "stopped"
+        own["transfer_state"] = "idle"
+        save_ownership(own)
+    elif not own.get("owner_id"):
+        own["owner_id"] = d_id
+        own["owner_name"] = d_name
+        save_ownership(own)
 
     if ensure_agent_cb:
         ensure_agent_cb(cfg)

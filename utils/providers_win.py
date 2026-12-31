@@ -505,10 +505,13 @@ def other_profiles_using_playit(exclude_state_dir: str | Path | None = None) -> 
         if excl is not None and sdir == excl:
             continue
         pcfg = item.get("config") or {}
-        own = _read_json(sdir / "ownership.json")
+        own = _read_json(sdir / "cluster_ownership.json")
         provs = [str(p).lower() for p in (own.get("active_providers") or [])]
-        if "playit" not in provs or str(own.get("mc_state") or "") != "running":
+        st_mc = str(own.get("mc_state") or "")
+        if "playit" not in provs or st_mc not in ("running", "paused"):
             continue
+        if st_mc == "paused":
+            return True
         rt = inspect_minecraft_runtime(
             str(pcfg.get("server_dir") or ""),
             server_jar=str(pcfg.get("server_jar") or "fabric-server-launch.jar"),
