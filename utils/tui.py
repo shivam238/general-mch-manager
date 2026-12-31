@@ -345,13 +345,13 @@ def _clear_drawn_lines(prev_count: int) -> None:
         sys.stdout.flush()
 
 
-def prompt_mode_tui() -> str | None:
+def prompt_mode_tui(default_mode: str = "local") -> str | None:
     """Interactive arrow-key / 1-2 menu returning 'local', 'crossplay', or None on cancel."""
     options = [
         ("local", "Local", "LAN / localhost only"),
         ("crossplay", "Crossplay", "Tailscale / Playit.gg / Azure Relay"),
     ]
-    cursor = 0
+    cursor = 1 if default_mode == "crossplay" else 0
     ch = _box_chars()
     lines_drawn = 0
     with _hidden_cursor(), _terminal_cbreak():
@@ -368,7 +368,7 @@ def prompt_mode_tui() -> str | None:
                 rows.append(f"    {ptr} {lbl}")
             rows.extend([
                 "",
-                f"  {DIM}Up/Down or 1/2 Select   Enter Confirm   Esc/← Back{RESET}",
+                f"  {DIM}Up/Down or 1/2 Select   Enter/→ Next   Esc/← Back{RESET}",
             ])
             lines = box_lines("MC SERVER • HOSTING MODE", rows, width=68)
             lines_drawn = _redraw_lines(lines_drawn, lines)
@@ -380,7 +380,7 @@ def prompt_mode_tui() -> str | None:
                 cursor = 0
             elif key == "2":
                 cursor = 1
-            elif key == "ENTER":
+            elif key in ("ENTER", "RIGHT"):
                 _clear_drawn_lines(lines_drawn)
                 return options[cursor][0]
             elif key in ("ESC", "LEFT", "BACKSPACE", "Q", "CTRL_C", "EOF"):
@@ -422,7 +422,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
                 rows.append("")
             rows.extend([
                 f"  {DIM}Up/Down Navigate   Space Toggle   A Select All{RESET}",
-                f"  {DIM}N Clear All        Enter Confirm  Esc/← Back{RESET}",
+                f"  {DIM}N Clear All        Enter/→ Confirm  Esc/← Back{RESET}",
             ])
             lines = box_lines("MC SERVER • CROSSPLAY", rows, width=68)
             lines_drawn = _redraw_lines(lines_drawn, lines)
@@ -443,7 +443,7 @@ def prompt_providers_tui(default_providers: tuple[str, ...] = ("tailscale",)) ->
                 i = int(key) - 1
                 cursor = i
                 selected[i] = not selected[i]
-            elif key == "ENTER":
+            elif key in ("ENTER", "RIGHT"):
                 picked = [items[i][0] for i in range(len(items)) if selected[i]]
                 if not picked:
                     warn_msg = "Select at least one provider"
@@ -464,19 +464,25 @@ def prompt_menu_tui(
     default_key: str = "",
     poll_seconds: float | None = None,
     allow_back: bool = False,
+    allow_forward: bool = True,
 ) -> str | None:
     """Render an interactive arrow-key / number menu and return the chosen key or None on cancel."""
     if not options:
         return None
-    eff_footer = (
-        footer
-        if footer is not None
-        else (
-            "Up/Down Navigate   1-9 Select   Enter Confirm   Esc/← Back"
-            if allow_back
+    if footer is not None:
+        eff_footer = footer
+    elif allow_back:
+        eff_footer = (
+            "Up/Down Navigate   1-9 Select   Enter/→ Open   Esc/← Back"
+            if allow_forward
+            else "Up/Down Navigate   1-9 Select   Enter Confirm   Esc/← Back"
+        )
+    else:
+        eff_footer = (
+            "Up/Down Navigate   1-9 Select   Enter/→ Open   Esc Quit"
+            if allow_forward
             else "Up/Down Navigate   1-9 Select   Enter Confirm   Esc Quit"
         )
-    )
     back_keys = ("ESC", "LEFT", "BACKSPACE", "Q", "CTRL_C", "EOF") if allow_back else ("ESC", "Q", "CTRL_C", "EOF")
     cursor = 0
     if default_key:
@@ -514,7 +520,7 @@ def prompt_menu_tui(
                 idx_pick = int(key) - 1
                 if idx_pick < len(options):
                     cursor = idx_pick
-            elif key == "ENTER":
+            elif key == "ENTER" or (allow_forward and key == "RIGHT" and options[cursor][0] not in ("__back__", "quit")):
                 _clear_drawn_lines(lines_drawn)
                 return options[cursor][0]
             elif key in back_keys:

@@ -70,16 +70,18 @@ def _prompt_providers() -> list[str] | None:
 def _prompt_mode_and_providers() -> tuple[str, list[str]] | None:
     c = _cli()
     if c.ui_is_live():
+        default_mode = "local"
         while True:
-            mode = c.prompt_mode_tui()
+            mode = c.prompt_mode_tui() if default_mode == "local" else c.prompt_mode_tui(default_mode=default_mode)
             if mode is None:
                 return None
+            default_mode = mode
             if mode == "local":
                 return "local", []
             provs = c.prompt_providers_tui()
             if provs is not None:
                 return "crossplay", provs
-            # Esc/Left/Backspace from Crossplay returns 1 step back to Hosting Mode.
+            # Esc/Left/Backspace from Crossplay returns 1 step back to Hosting Mode (keeping Crossplay highlighted for → redo).
     print("\nSelect hosting mode:")
     print("  [1] Local (LAN / localhost)")
     print("  [2] Crossplay (Public / Tailscale / Playit)")
@@ -1445,9 +1447,10 @@ def _menu_prompt_line(prompt: str) -> str | None:
         return None
 
 
-def _menu_run_advanced(cur_cfg: dict[str, Any]) -> None:
+def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = None) -> None:
     """Sub-menu for cluster/peer admin, folder re-link, agent control, and leave actions."""
     c = _cli()
+    nav = nav_state if nav_state is not None else {}
     while True:
         cur_cfg = c.load_cluster_config()
         opts = [
@@ -1461,9 +1464,15 @@ def _menu_run_advanced(cur_cfg: dict[str, Any]) -> None:
             ("leave", "Leave Cluster", "Unlink this PC from shared cluster (leave)"),
             ("__back__", "Back", "Return to Cluster & Tools"),
         ]
-        choice = c.prompt_menu_tui("PASSMYWORLD • ADVANCED & ADMIN", opts, allow_back=True)
+        choice = c.prompt_menu_tui(
+            "PASSMYWORLD • ADVANCED & ADMIN",
+            opts,
+            default_key=nav.get("adv", ""),
+            allow_back=True,
+        )
         if not choice or choice == "__back__":
             return
+        nav["adv"] = choice
 
         if choice == "invite":
             pick_inv = c.prompt_menu_tui(
@@ -1473,10 +1482,12 @@ def _menu_run_advanced(cur_cfg: dict[str, Any]) -> None:
                     ("manual", "Add Peer Manually", "Add known friend by Node ID & Tailscale IP (peer-add)"),
                     ("__back__", "Back", "Cancel"),
                 ],
+                default_key=nav.get("invite", ""),
                 allow_back=True,
             )
             if not pick_inv or pick_inv == "__back__":
                 continue
+            nav["invite"] = pick_inv
             if pick_inv == "universal":
                 c.main(["pair-init", "--invite", "--append"])
                 _pause_before_menu()
@@ -1516,10 +1527,12 @@ def _menu_run_advanced(cur_cfg: dict[str, Any]) -> None:
                     ("stop", "Stop Agent", "Stop background MC Host Agent service"),
                     ("__back__", "Back", "Cancel"),
                 ],
+                default_key=nav.get("agent", ""),
                 allow_back=True,
             )
             if not act or act == "__back__":
                 continue
+            nav["agent"] = act
             c.main(["agent", act])
             _pause_before_menu()
             continue
@@ -1609,9 +1622,10 @@ def _menu_run_advanced(cur_cfg: dict[str, Any]) -> None:
             continue
 
 
-def _menu_run_tools(cur_cfg: dict[str, Any]) -> str:
+def _menu_run_tools(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = None) -> str:
     """Sub-menu for cluster & maintenance actions. Returns '', 'reloaded', or 'uninstalled'."""
     c = _cli()
+    nav = nav_state if nav_state is not None else {}
     while True:
         cur_cfg = c.load_cluster_config()
         opts = [
@@ -1625,9 +1639,15 @@ def _menu_run_tools(cur_cfg: dict[str, Any]) -> str:
             ("uninstall", "Uninstall Tool", "Remove PassMyWorld (worlds safe by default)"),
             ("__back__", "Back", "Return to main menu"),
         ]
-        choice = c.prompt_menu_tui("PASSMYWORLD • CLUSTER & TOOLS", opts, allow_back=True)
+        choice = c.prompt_menu_tui(
+            "PASSMYWORLD • CLUSTER & TOOLS",
+            opts,
+            default_key=nav.get("tools", ""),
+            allow_back=True,
+        )
         if not choice or choice == "__back__":
             return ""
+        nav["tools"] = choice
         if choice == "update":
             rc = c.cmd_self_update(cur_cfg, [], replace_process=False)
             _pause_before_menu()
@@ -1639,7 +1659,7 @@ def _menu_run_tools(cur_cfg: dict[str, Any]) -> str:
                 return "uninstalled"
             _pause_before_menu()
         elif choice == "advanced":
-            _menu_run_advanced(cur_cfg)
+            _menu_run_advanced(cur_cfg, nav_state=nav)
         elif choice == "setup":
             from setup_wizard import run_setup_wizard
             run_setup_wizard(ensure_agent_cb=c.ensure_local_agent)
@@ -1700,6 +1720,7 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
         return 1
 
     last_choice = ""
+    nav_state: dict[str, str] = {}
     while True:
         cur_cfg, own, rt = _menu_snapshot(cfg)
         state_kind, options = _build_menu_options(cur_cfg, own, rt)
@@ -1799,7 +1820,7 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
                     cfg = c.load_cluster_config()
                     _pause_before_menu()
             elif choice == "tools":
-                res_t = _menu_run_tools(cur_cfg)
+                res_t = _menu_run_tools(cur_cfg, nav_state=nav_state)
                 if res_t == "uninstalled":
                     return 0
                 if res_t == "reloaded":

@@ -3538,8 +3538,8 @@ class PauseAndResumeTests(unittest.TestCase):
         prov_seq = iter([None])
         with (
             mock.patch("mc_cli.ui_is_live", return_value=True),
-            mock.patch("mc_cli.prompt_mode_tui", side_effect=lambda: next(mode_seq)) as m_mode,
-            mock.patch("mc_cli.prompt_providers_tui", side_effect=lambda: next(prov_seq)) as m_prov,
+            mock.patch("mc_cli.prompt_mode_tui", side_effect=lambda *_a, **_kw: next(mode_seq)) as m_mode,
+            mock.patch("mc_cli.prompt_providers_tui", side_effect=lambda *_a, **_kw: next(prov_seq)) as m_prov,
         ):
             picked_mp = cli_lifecycle._prompt_mode_and_providers()
         self.assertEqual(picked_mp, ("local", []))
@@ -3579,6 +3579,43 @@ class PauseAndResumeTests(unittest.TestCase):
         self.assertEqual(res_tools, "")
         m_adv_main.assert_has_calls([mock.call(["sync-push"]), mock.call(["agent", "status"])])
         self.assertGreaterEqual(m_adv_tui.call_count, 5)
+
+        # RIGHT arrow acts as forward/redo (and skips __back__/quit), while default_mode preserves Undo->Redo position
+        keys_right_open = iter(["RIGHT"])
+        with (
+            mock.patch("utils.tui.ui_is_live", return_value=True),
+            mock.patch("utils.tui.read_key", side_effect=lambda timeout=None: next(keys_right_open)),
+            mock.patch("utils.tui._terminal_cbreak"),
+            mock.patch("utils.tui._hidden_cursor"),
+            mock.patch("utils.tui._redraw_lines", return_value=3),
+            mock.patch("utils.tui._clear_drawn_lines"),
+        ):
+            self.assertEqual(tui.prompt_menu_tui("SUB", [("a", "Alpha", "d"), ("__back__", "Back", "b")], allow_back=True), "a")
+
+        keys_right_skip_exit = iter(["DOWN", "RIGHT", "ENTER"])
+        with (
+            mock.patch("utils.tui.ui_is_live", return_value=True),
+            mock.patch("utils.tui.read_key", side_effect=lambda timeout=None: next(keys_right_skip_exit)),
+            mock.patch("utils.tui._terminal_cbreak"),
+            mock.patch("utils.tui._hidden_cursor"),
+            mock.patch("utils.tui._redraw_lines", return_value=3),
+            mock.patch("utils.tui._clear_drawn_lines"),
+        ):
+            self.assertEqual(tui.prompt_menu_tui("TOP", [("a", "Alpha", "d"), ("quit", "Quit", "q")]), "quit")
+
+        # Undo (<-) from Crossplay preserves 'crossplay' highlight, then Redo (->) re-enters Crossplay
+        combined_keys = iter(["DOWN", "RIGHT", "LEFT", "RIGHT", "RIGHT"])
+        with (
+            mock.patch("mc_cli.ui_is_live", return_value=True),
+            mock.patch("utils.tui.read_key", side_effect=lambda timeout=None: next(combined_keys)),
+            mock.patch("utils.tui._terminal_cbreak"),
+            mock.patch("utils.tui._hidden_cursor"),
+            mock.patch("utils.tui._redraw_lines", return_value=3),
+            mock.patch("utils.tui._clear_drawn_lines"),
+            mock.patch("mc_cli.prompt_mode_tui", side_effect=tui.prompt_mode_tui),
+            mock.patch("mc_cli.prompt_providers_tui", side_effect=tui.prompt_providers_tui),
+        ):
+            self.assertEqual(cli_lifecycle._prompt_mode_and_providers(), ("crossplay", ["tailscale"]))
 
 
 if __name__ == "__main__":
