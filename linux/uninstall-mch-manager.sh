@@ -186,13 +186,17 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload 2>/dev/null || true
 fi
 pkill -f "$SHARE_BASE/repo/mc_agent\.py" 2>/dev/null || true
+RESOLVED_REPO_INSTALL="$(realpath -m "$SHARE_BASE/repo" 2>/dev/null || readlink -f "$SHARE_BASE/repo" 2>/dev/null || printf '%s' "$SHARE_BASE/repo")"
+if [[ -n "$RESOLVED_REPO_INSTALL" && "$RESOLVED_REPO_INSTALL" != "$SHARE_BASE/repo" ]]; then
+    pkill -f "$RESOLVED_REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
+fi
 
 echo "[2/4] Removing mcserver CLI & state/data directories..."
 rm -f "$LOCAL_BIN/mcserver"
 rm -rf "$SHARE_BASE" "$STATE_BASE"
 
 echo "[3/4] Cleaning temp files..."
-rm -rf /tmp/mch-* /tmp/mc-host-manager* 2>/dev/null || true
+rm -rf "${TMPDIR:-/tmp}/mch-"* "${TMPDIR:-/tmp}/mc-host-manager"* 2>/dev/null || true
 
 SAFE_SERVER_DIRS=()
 SAFE_BACKUP_DIRS=()

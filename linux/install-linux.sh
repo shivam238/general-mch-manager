@@ -116,8 +116,8 @@ if [[ -z "$JAVA_BIN" ]]; then
     api_arch="x64"
     [[ "$arch" == "aarch64" || "$arch" == "arm64" ]] && api_arch="aarch64"
     if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-        tmp_tar="/tmp/mch-temurin25-$$.tar.gz"
-        tmp_ext="/tmp/mch-temurin25-ext-$$"
+        tmp_tar="${TMPDIR:-/tmp}/mch-temurin25-$$.tar.gz"
+        tmp_ext="${TMPDIR:-/tmp}/mch-temurin25-ext-$$"
         rm -rf "$tmp_ext" "$tmp_tar"
         mkdir -p "$tmp_ext"
         if curl -fsSL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/${api_arch}/jdk/hotspot/normal/eclipse" -o "$tmp_tar"; then
@@ -207,6 +207,10 @@ mkdir -p "$SERVER_DIR" "$BACKUPS_DIR"
 # 5. Copy portable repo & install mcserver wrapper
 echo "[SETUP] Installing portable mcserver CLI to '$LOCAL_BIN/mcserver'..."
 pkill -f "$REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
+RESOLVED_REPO_INSTALL="$(realpath -m "$REPO_INSTALL" 2>/dev/null || readlink -f "$REPO_INSTALL" 2>/dev/null || printf '%s' "$REPO_INSTALL")"
+if [[ -n "$RESOLVED_REPO_INSTALL" && "$RESOLVED_REPO_INSTALL" != "$REPO_INSTALL" ]]; then
+    pkill -f "$RESOLVED_REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
+fi
 rm -rf "$REPO_INSTALL"
 mkdir -p "$REPO_INSTALL"
 cp -a "$REPO_ROOT/." "$REPO_INSTALL/"

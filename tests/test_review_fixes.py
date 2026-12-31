@@ -5,6 +5,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -598,6 +599,8 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            utmp = root / "tmp"
+            utmp.mkdir(parents=True, exist_ok=True)
             env = {
                 "PATH": os.environ.get("PATH", ""),
                 "HOME": str(fake_home),
@@ -605,6 +608,7 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
                 "XDG_STATE_HOME": str(root / "state"),
                 "XDG_CONFIG_HOME": str(root / "config"),
                 "MCH_LOCAL_BIN": str(lbin),
+                "TMPDIR": str(utmp),
             }
 
             # 1. While custom_mc_port is open, uninstaller MUST refuse BEFORE deleting anything
@@ -686,6 +690,8 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(work_src), "commit", "-am", "broken"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(work_src), "push", "origin", "main"], check=True, capture_output=True)
 
+            utmp = root / "tmp"
+            utmp.mkdir(parents=True, exist_ok=True)
             env = {
                 "PATH": os.environ.get("PATH", ""),
                 "HOME": str(root / "home"),
@@ -693,6 +699,7 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
                 "XDG_STATE_HOME": str(state),
                 "XDG_CONFIG_HOME": str(root / "config"),
                 "MCH_LOCAL_BIN": str(lbin),
+                "TMPDIR": str(utmp),
             }
             (root / "home").mkdir()
             r_fail = subprocess.run(
@@ -881,6 +888,79 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
                     rc_force = cli_lifecycle.cmd_win_restore(cfg, [legacy_arc.name, "--force"])
                 self.assertEqual(rc_force, 0)
                 self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "LEGACY_RESTORE")
+
+    @unittest.skipIf(os.name == "nt", "Linux bash updater tested on ubuntu-latest")
+    def test_update_sh_stops_symlinked_agent_process(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        up_sh = repo_root / "update.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_home = root / "var" / "home" / "u"
+            link_home_parent = root / "home"
+            link_home = link_home_parent / "u"
+            real_home.mkdir(parents=True)
+            link_home_parent.mkdir(parents=True)
+            link_home.symlink_to(real_home)
+
+            share = link_home / "share"
+            state = link_home / "state"
+            lbin = link_home / "bin"
+            lbin.mkdir(parents=True)
+            # Shadow systemctl so tests never touch the host's user systemd session.
+            fake_systemctl = lbin / "systemctl"
+            fake_systemctl.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_systemctl.chmod(0o755)
+
+            installed_repo = share / "mc-host-manager" / "repo"
+            installed_repo.mkdir(parents=True)
+            (installed_repo / "utils").mkdir()
+            (installed_repo / "linux").mkdir()
+            (installed_repo / "utils" / "cluster_state.py").write_text("OK = True\n", encoding="utf-8")
+            (installed_repo / "mc_cli.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            (installed_repo / "mc_agent.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            (installed_repo / "linux" / "mcserver").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+            src_dir = root / "src"
+            src_dir.mkdir()
+            (src_dir / "utils").mkdir()
+            (src_dir / "linux").mkdir()
+            (src_dir / "utils" / "cluster_state.py").write_text("OK = True\n", encoding="utf-8")
+            (src_dir / "mc_cli.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            (src_dir / "mc_agent.py").write_text("UPDATED = True\n", encoding="utf-8")
+            (src_dir / "linux" / "mcserver").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+            (state / "mc-host-manager").mkdir(parents=True)
+            (state / "mc-host-manager" / "cluster_config.json").write_text('{"node_id":"s1"}', encoding="utf-8")
+
+            # Spawn dummy agent via canonical resolved path, just like mc_cli.py Path(__file__).resolve() does
+            resolved_agent = installed_repo.resolve() / "mc_agent.py"
+            proc = subprocess.Popen([sys.executable, str(resolved_agent)])
+            try:
+                utmp = root / "tmp"
+                utmp.mkdir(parents=True, exist_ok=True)
+                env = {
+                    "PATH": f"{lbin}:{os.environ.get('PATH', '')}",
+                    "HOME": str(link_home),
+                    "XDG_DATA_HOME": str(share),
+                    "XDG_STATE_HOME": str(state),
+                    "XDG_CONFIG_HOME": str(link_home / "config"),
+                    "MCH_LOCAL_BIN": str(lbin),
+                    "TMPDIR": str(utmp),
+                }
+                res = subprocess.run(
+                    ["bash", str(up_sh), "--source", str(src_dir)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+                rc_proc = proc.wait(timeout=5)
+                self.assertIsNotNone(rc_proc, "Resolved symlink agent process was not stopped by update.sh")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -205,7 +205,7 @@ restart_extra_profiles() {
 }
 
 # 2. Fetch or locate latest source into verified staging directory
-TMP_STAGE="$(mktemp -d /tmp/mch-update-XXXXXX)"
+TMP_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/mch-update-XXXXXX")"
 AGENT_STOPPED_FOR_UPDATE=0
 SWAP_PENDING_BACKUP=0
 RUNNING_EXTRA_PROFILES=()
@@ -346,6 +346,10 @@ PY
         systemctl --user stop mc-host-agent.service 2>/dev/null || true
     fi
     pkill -f "$REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
+    RESOLVED_REPO_INSTALL="$(realpath -m "$REPO_INSTALL" 2>/dev/null || readlink -f "$REPO_INSTALL" 2>/dev/null || printf '%s' "$REPO_INSTALL")"
+    if [[ -n "$RESOLVED_REPO_INSTALL" && "$RESOLVED_REPO_INSTALL" != "$REPO_INSTALL" ]]; then
+        pkill -f "$RESOLVED_REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
+    fi
 fi
 
 mkdir -p "$SHARE_BASE" "$LOCAL_BIN"
