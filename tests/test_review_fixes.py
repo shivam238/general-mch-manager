@@ -4502,6 +4502,21 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                     else:
                         os.environ[k] = v
 
+    def test_tui_box_width_fits_narrow_40_col_terminal(self):
+        from utils import tui
+
+        narrow_sz = os.terminal_size((40, 24))
+        with mock.patch("utils.tui.shutil.get_terminal_size", return_value=narrow_sz):
+            self.assertLessEqual(tui._box_width(88), 38)
+            lines = tui.box_lines(
+                "VERY LONG MENU TITLE THAT EXCEEDS 40 COLS",
+                ["  [1] Very long option row that should clip instead of overflowing 40 columns"],
+                width=88,
+            )
+            for ln in lines:
+                plain = tui._ANSI_RE.sub("", ln)
+                self.assertLessEqual(len(plain), 38)
+
 
 if __name__ == "__main__":
     unittest.main()

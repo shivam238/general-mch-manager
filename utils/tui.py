@@ -118,7 +118,7 @@ def _box_width(preferred: int = 68) -> int:
         cols = shutil.get_terminal_size((80, 24)).columns
     except Exception:
         cols = 80
-    return max(54, min(preferred, cols - 2))
+    return min(preferred, max(24, cols - 2))
 
 
 def _fit_line_for_box(line: str, inner: int) -> tuple[str, int]:
@@ -1136,7 +1136,7 @@ def print_help_box(os_label: str, *, allow_console: bool = True) -> None:
             cols = shutil.get_terminal_size((100, 24)).columns
         except Exception:
             cols = 100
-        plain_w = max(54, cols)
+        plain_w = max(24, cols)
         print(title_text)
         print()
         cmd_col = max_cmd + 2
@@ -1159,8 +1159,8 @@ def print_help_box(os_label: str, *, allow_console: bool = True) -> None:
 
     w = _box_width(98)
     inner = w - 2
-    cmd_col = min(max_cmd + 2, max(28, inner // 2))
-    desc_col = max(20, inner - 4 - cmd_col)
+    cmd_col = min(max_cmd + 2, max(12, min(28, inner // 2)))
+    desc_col = max(12, inner - 4 - cmd_col)
 
     sections: list[list[str]] = []
     for sec_title, items in groups:
