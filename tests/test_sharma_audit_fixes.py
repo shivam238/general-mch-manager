@@ -471,6 +471,351 @@ class SharmaAuditFixesTests(unittest.TestCase):
                 fake_stat.write_text("99999 (java (mc)) S 1 99999 99999 0 -1\n", encoding="utf-8")
                 self.assertTrue(process_guard.pid_alive(99999))
 
+    def test_cloud_pull_retries_transient_503_and_caches_uptodate_fast_path(self):
+        import hashlib
+        from utils import cloud_sync
+        from utils.cluster_state import save_cluster_config
+        from utils.sync_manifest import build_manifest, load_manifest_cache, manifest_stat_cache_path
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv = tmp / "srv"
+            srv.mkdir()
+            (srv / "world").mkdir()
+            payload = b"region-bytes-123"
+            (srv / "world" / "level.dat").write_bytes(payload)
+            (srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(tmp / "state")}):
+                os.environ.pop("MC_BASE_STATE_DIR", None)
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "c-retry",
+                    "cluster_secret": "s" * 32,
+                    "node_id": "node-b",
+                    "node_name": "Node B",
+                    "server_dir": str(srv),
+                    "backups_dir": str(tmp / "bkp"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_storage_type": "azure",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/cont?sv=1",
+                })
+                manifest = build_manifest(srv)
+                msha = manifest["manifest_sha256"]
+
+                # 1. Fast path when local already matches Cloud manifest still writes stat cache
+                fake_manifest_resp = mock.MagicMock(status_code=200)
+                fake_manifest_resp.json.return_value = manifest
+                fake_sess = mock.MagicMock()
+                fake_sess.get.return_value = fake_manifest_resp
+                with mock.patch.object(cloud_sync, "_http_session", return_value=fake_sess):
+                    ok, _msg = cloud_sync.pull_server_from_cloud(cfg, manifest_sha256=msha)
+                self.assertTrue(ok)
+                cached = load_manifest_cache(manifest_stat_cache_path(cfg))
+                self.assertIsNotNone(cached)
+                self.assertEqual(cached.get("manifest_sha256"), msha)
+
+                # 2. Transient 503 on object download retries cleanly and succeeds
+                (srv / "world" / "level.dat").write_bytes(b"stale-local-bytes")
+                cache_p = manifest_stat_cache_path(cfg)
+                if cache_p.exists():
+                    cache_p.unlink()
+
+                calls = {"obj": 0}
+
+                class _FakeResp:
+                    def __init__(self, status_code, body=b"", json_data=None):
+                        self.status_code = status_code
+                        self._body = body
+                        self._json = json_data
+
+                    def json(self):
+                        return self._json
+
+                    def iter_content(self, chunk_size=65536):
+                        if self._body:
+                            yield self._body
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                def fake_get(url, headers=None, stream=False, timeout=30.0):
+                    if "manifests/" in url:
+                        return _FakeResp(200, json_data=manifest)
+                    calls["obj"] += 1
+                    if calls["obj"] == 1:
+                        return _FakeResp(503)
+                    path_part = url.split("?", 1)[0]
+                    if hashlib.sha256(b"server-port=25565\n").hexdigest() in path_part:
+                        return _FakeResp(200, body=b"server-port=25565\n")
+                    return _FakeResp(200, body=payload)
+
+                fake_sess2 = mock.MagicMock()
+                fake_sess2.get.side_effect = fake_get
+                with mock.patch.object(cloud_sync, "_http_session", return_value=fake_sess2), \
+                     mock.patch.object(cloud_sync.time, "sleep"):
+                    ok2, msg2 = cloud_sync.pull_server_from_cloud(cfg, manifest_sha256=msha, backup_mode="off")
+                self.assertTrue(ok2, msg2)
+                self.assertGreaterEqual(calls["obj"], 2)
+                self.assertEqual((srv / "world" / "level.dat").read_bytes(), payload)
+
+    def test_handover_plan_error_aborts_peer_and_cloud_status_redacts_secrets(self):
+        from utils import handover
+        from utils.cluster_api import handle_cluster_get
+        from utils.cluster_state import get_or_create_local_token, save_cluster_config
+        from utils.sync_manifest import build_manifest
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv = tmp / "srv"
+            srv.mkdir()
+            (srv / "world").mkdir()
+            (srv / "world" / "level.dat").write_bytes(b"w")
+            (srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(tmp / "state")}):
+                os.environ.pop("MC_BASE_STATE_DIR", None)
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "c-ho-abort",
+                    "cluster_secret": "sec-" + "a" * 32,
+                    "node_id": "node-b",
+                    "node_name": "Node B",
+                    "server_dir": str(srv),
+                    "backups_dir": str(tmp / "bkp"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_storage_type": "s3",
+                    "cloud_s3_endpoint": "https://s3.example",
+                    "cloud_s3_bucket": "bkt",
+                    "cloud_s3_access_key": "SUPERSECRET_AK",
+                    "cloud_s3_secret_key": "SUPERSECRET_SK",
+                    "cloud_blob_sas_url": "https://acct.blob/?sig=SECRET",
+                    "duckdns_token": "DUCK_SECRET",
+                })
+                manifest = build_manifest(srv)
+                with mock.patch("utils.cloud_sync.fetch_cloud_state", return_value=(True, "ok", {"owner_id": "node-a", "epoch": 1, "mc_state": "running"})), \
+                     mock.patch("utils.handover.query_peers_parallel", return_value=[]), \
+                     mock.patch("utils.handover.query_peer_status", return_value=(True, "ok", {"_endpoint": "100.1.2.3:7842", "ownership": {"owner_id": "node-a", "epoch": 1}})), \
+                     mock.patch("utils.handover._signed_post", return_value=(200, {"ok": True, "transfer_id": "tid-bad", "manifest": manifest})), \
+                     mock.patch("utils.handover.compute_sync_plan", side_effect=ValueError("incompatible Windows filename")), \
+                     mock.patch("utils.handover._abort_peer_handover") as m_abort:
+                    ok_h, msg_h, _ = handover.perform_handover_to_me(cfg)
+                self.assertFalse(ok_h)
+                self.assertIn("incompatible Windows filename", msg_h)
+                m_abort.assert_called_once_with(cfg, "100.1.2.3:7842", "tid-bad")
+
+                # Verify /v1/local/status redacts secrets cleanly
+                tok = get_or_create_local_token()
+                written = io.BytesIO()
+                fake_handler = mock.MagicMock()
+                fake_handler.client_address = ("127.0.0.1", 55555)
+                fake_handler.headers = {"Host": "127.0.0.1:7842", "X-MC-Local-Token": tok}
+                fake_handler.wfile = written
+                fake_mc = mock.MagicMock()
+                fake_mc.is_running.return_value = False
+                fake_mc.is_ready.return_value = False
+                fake_mc.get_uptime_seconds.return_value = 0
+                with mock.patch("utils.providers_win.WindowsProviderManager.status_snapshot", return_value={}):
+                    handled = handle_cluster_get(fake_handler, "/v1/local/status", fake_mc)
+                self.assertTrue(handled)
+                payload = json.loads(written.getvalue().decode("utf-8"))
+                cfg_out = payload["config"]
+                for k in ("cluster_secret", "cloud_blob_sas_url", "cloud_s3_access_key", "cloud_s3_secret_key", "duckdns_token"):
+                    self.assertNotIn(k, cfg_out)
+
+    def test_push_fails_fast_when_azure_listing_errors(self):
+        import utils.cloud_sync as cloud_sync
+        from utils.cluster_state import save_cluster_config
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv = tmp / "srv"
+            srv.mkdir()
+            (srv / "world").mkdir()
+            (srv / "world" / "level.dat").write_bytes(b"world-data")
+            (srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+            (srv / "server.jar").write_bytes(b"jar-bytes")
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(tmp / "state")}):
+                os.environ.pop("MC_BASE_STATE_DIR", None)
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "c-azure-list-err",
+                    "cluster_secret": "sec-" + "a" * 32,
+                    "node_id": "node-a",
+                    "node_name": "Node A",
+                    "server_dir": str(srv),
+                    "backups_dir": str(tmp / "bkp"),
+                    "server_jar": "server.jar",
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_storage_type": "azure",
+                    "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sig=FAKE",
+                })
+                fake_resp = mock.MagicMock()
+                fake_resp.status_code = 403
+                fake_resp.text = "AuthorizationPermissionMismatch"
+                fake_sess = mock.MagicMock()
+                fake_sess.get.return_value = fake_resp
+
+                with mock.patch("utils.cloud_sync._http_session", return_value=fake_sess), \
+                     mock.patch("utils.cloud_sync.reserve_cloud_start", return_value=(True, "ok", {"lease_id": "l-1"})), \
+                     mock.patch("utils.cloud_sync.release_cloud_reservation"), \
+                     mock.patch("utils.cloud_sync.time.sleep"):
+                    ok, msg, _ = cloud_sync.push_server_to_cloud(cfg)
+
+                self.assertFalse(ok)
+                self.assertIn("Failed to list existing Cloud objects before push", msg)
+                self.assertFalse(fake_sess.put.called)
+
+    def test_s3_client_retries_transient_503_on_list_and_upload_bytes(self):
+        import utils.s3_client as s3_client
+
+        cfg = {
+            "cloud_s3_endpoint": "https://s3.example",
+            "cloud_s3_bucket": "bkt",
+            "cloud_s3_region": "us-east-1",
+            "cloud_s3_access_key": "AK",
+            "cloud_s3_secret_key": "SK",
+        }
+        r_503 = mock.MagicMock()
+        r_503.status_code = 503
+        r_503.text = "SlowDown"
+        r_list_ok = mock.MagicMock()
+        r_list_ok.status_code = 200
+        r_list_ok.content = (
+            b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+            b"<Contents><Key>objects/abc</Key><Size>3</Size></Contents></ListBucketResult>"
+        )
+        r_put_ok = mock.MagicMock()
+        r_put_ok.status_code = 200
+
+        fake_sess = mock.MagicMock()
+        fake_sess.get.side_effect = [r_503, r_list_ok]
+        fake_sess.put.side_effect = [r_503, r_put_ok]
+
+        with mock.patch("utils.s3_client.time.sleep"):
+            listed = s3_client.list_objects(fake_sess, cfg, prefix="objects/")
+            s3_client.upload_bytes(fake_sess, cfg, "objects/abc", b"xyz")
+
+        self.assertIn("objects/abc", listed)
+        self.assertEqual(listed["objects/abc"]["size"], 3)
+        self.assertEqual(fake_sess.get.call_count, 2)
+        self.assertEqual(fake_sess.put.call_count, 2)
+
+    def test_backup_restore_allows_moved_server_when_cluster_id_matches_and_api_tags_cluster_id(self):
+        import utils.backup_manager as backup_manager
+        from utils.cluster_api import handle_cluster_post
+        from utils.cluster_state import get_or_create_local_token, save_cluster_config
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv1 = tmp / "smp-old" / "server"
+            bkp = tmp / "smp-old" / "backups"
+            (srv1 / "world").mkdir(parents=True)
+            (srv1 / "world" / "level.dat").write_bytes(b"original-world")
+            (srv1 / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(tmp / "state")}):
+                os.environ.pop("MC_BASE_STATE_DIR", None)
+                save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "cid-move-test",
+                    "cluster_secret": "sec-" + "a" * 32,
+                    "node_id": "node-a",
+                    "node_name": "Node A",
+                    "server_dir": str(srv1),
+                    "backups_dir": str(bkp),
+                })
+                tok = get_or_create_local_token()
+                req_body = json.dumps({"mode": "full"}).encode("utf-8")
+                written = io.BytesIO()
+                fake_handler = mock.MagicMock()
+                fake_handler.client_address = ("127.0.0.1", 55556)
+                fake_handler.headers = {
+                    "Host": "127.0.0.1:7842",
+                    "X-MC-Local-Token": tok,
+                    "Content-Length": str(len(req_body)),
+                }
+                fake_handler.rfile = io.BytesIO(req_body)
+                fake_handler.wfile = written
+                fake_mc = mock.MagicMock()
+
+                with mock.patch("utils.cluster_api.inspect_minecraft_runtime", return_value={"running": False}):
+                    handled = handle_cluster_post(fake_handler, "/v1/local/backup", fake_mc)
+                self.assertTrue(handled)
+                resp = json.loads(written.getvalue().decode("utf-8"))
+                self.assertTrue(resp["ok"], resp)
+                arc = Path(resp["archive"])
+                self.assertTrue(arc.is_file())
+
+                # Simulate renamed/moved server directory with stale world contents
+                srv2 = tmp / "smp-renamed" / "server"
+                (srv2 / "world").mkdir(parents=True)
+                (srv2 / "world" / "level.dat").write_bytes(b"stale-world")
+                (srv2 / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+
+                ok_wrong, msg_wrong = backup_manager.restore_tar_backup(arc, srv2, cluster_id="cid-OTHER")
+                self.assertFalse(ok_wrong)
+                self.assertIn("belongs to cluster 'cid-move-test'", msg_wrong)
+                self.assertIn("Refusing cross-server restore", msg_wrong)
+
+                ok_moved, msg_moved = backup_manager.restore_tar_backup(arc, srv2, cluster_id="cid-move-test")
+                self.assertTrue(ok_moved, msg_moved)
+                self.assertEqual((srv2 / "world" / "level.dat").read_bytes(), b"original-world")
+
+    def test_cli_handover_marks_cloud_stopped_synced_when_left_running(self):
+        import mc_cli
+        from utils.cluster_state import load_ownership, save_cluster_config, save_ownership
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv = tmp / "srv"
+            (srv / "world").mkdir(parents=True)
+            (srv / "world" / "level.dat").write_bytes(b"w")
+            (srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"MC_CLUSTER_STATE_DIR": str(tmp / "state")}):
+                os.environ.pop("MC_BASE_STATE_DIR", None)
+                cfg = save_cluster_config({
+                    "enabled": True,
+                    "cluster_id": "cid-ho-cli",
+                    "cluster_secret": "sec-" + "a" * 32,
+                    "node_id": "node-b",
+                    "node_name": "Node B",
+                    "server_dir": str(srv),
+                    "backups_dir": str(tmp / "bkp"),
+                    "cloud_coordinator_url": "https://worker.example",
+                    "cloud_storage_type": "s3",
+                    "cloud_s3_endpoint": "https://s3.example",
+                    "cloud_s3_bucket": "bkt",
+                    "cloud_s3_access_key": "AK",
+                    "cloud_s3_secret_key": "SK",
+                })
+                save_ownership({
+                    "cluster_id": "cid-ho-cli",
+                    "owner_id": "node-a",
+                    "epoch": 4,
+                    "mc_state": "stopped",
+                })
+                sha = "a" * 64
+                with mock.patch("mc_cli.ensure_local_agent", return_value=True), \
+                     mock.patch("mc_cli.perform_handover_to_me", return_value=(True, "Handover complete", {"last_manifest_sha256": sha, "last_backup_file": ""})), \
+                     mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}), \
+                     mock.patch("mc_cli.fetch_cloud_state", return_value=(True, "ok", {"owner_id": "node-b", "mc_state": "running"})), \
+                     mock.patch("mc_cli.mark_cloud_stopped", return_value=(True, "ok", {"epoch": 5})) as m_stop, \
+                     mock.patch("mc_cli.mark_cloud_synced", return_value=(True, "ok", {"epoch": 6})) as m_sync:
+                    rc = mc_cli.main(["handover"])
+
+                self.assertEqual(rc, 0)
+                m_stop.assert_called_once_with(cfg)
+                m_sync.assert_called_once_with(cfg, manifest_sha256=sha, backup_file="", expected_epoch=5)
+                own_after = load_ownership(cfg)
+                self.assertEqual(own_after["mc_state"], "stopped")
+                self.assertEqual(own_after["epoch"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()

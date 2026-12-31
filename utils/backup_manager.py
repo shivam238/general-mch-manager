@@ -832,12 +832,15 @@ def _check_backup_belongs_to_server(
     m_cid = om.get("cluster_id") or ""
     m_srv = om.get("server_dir") or ""
     cid_clean = str(cluster_id or "").strip()
-    if m_cid and cid_clean and m_cid != cid_clean:
-        return (
-            False,
-            f"Backup '{archive.name}' belongs to cluster '{m_cid}', not '{cid_clean}'. "
-            "Refusing cross-server restore (use --force to override).",
-        )
+    if m_cid and cid_clean:
+        if m_cid != cid_clean:
+            return (
+                False,
+                f"Backup '{archive.name}' belongs to cluster '{m_cid}', not '{cid_clean}'. "
+                "Refusing cross-server restore (use --force to override).",
+            )
+        # Same verified cluster_id matches even if the user renamed/moved their local server folder.
+        return True, ""
     if m_srv:
         norm_meta_srv = os.path.normcase(os.path.realpath(m_srv))
         norm_cur_srv = os.path.normcase(str(server_path))
@@ -1570,7 +1573,7 @@ def restore_diff_backup(
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-restore-", dir=str(server_path.parent)))
     diff_stage = Path(tempfile.mkdtemp(prefix=".mcserver-diff-extract-", dir=str(server_path.parent)))
-    rollback_dir = server_path.parent / f".mcserver-rollback-{int(time.time())}"
+    rollback_dir = server_path.parent / f".mcserver-rollback-{os.getpid()}-{int(time.time() * 1000)}"
     try:
         if progress_cb is not None:
             progress_cb(15, f"Extracting base backup {base_path.name}...")
@@ -1654,7 +1657,7 @@ def restore_tar_backup(
         return False, msg_own
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-restore-", dir=str(server_path.parent)))
-    rollback_dir = server_path.parent / f".mcserver-rollback-{int(time.time())}"
+    rollback_dir = server_path.parent / f".mcserver-rollback-{os.getpid()}-{int(time.time() * 1000)}"
     try:
         if progress_cb is not None:
             progress_cb(20, "Extracting verified backup into staging...")

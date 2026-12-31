@@ -43,6 +43,7 @@ from utils.sync_manifest import (
 AZURE_API_VERSION = "2023-11-03"
 BLOCK_THRESHOLD_BYTES = 16 * 1024 * 1024
 BLOCK_CHUNK_BYTES = 8 * 1024 * 1024
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _THREAD_LOCAL = threading.local()
 
 
@@ -524,18 +525,24 @@ def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: 
     if sess is None:
         raise RuntimeError("requests missing")
     url = _blob_url(sas_url, blob_name)
-    r = sess.put(
-        url,
-        data=data,
-        headers={
-            "x-ms-version": AZURE_API_VERSION,
-            "x-ms-blob-type": "BlockBlob",
-            "Content-Type": content_type,
-        },
-        timeout=120.0,
-    )
-    if r.status_code not in (200, 201):
-        raise RuntimeError(f"Blob upload failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+    headers = {
+        "x-ms-version": AZURE_API_VERSION,
+        "x-ms-blob-type": "BlockBlob",
+        "Content-Type": content_type,
+    }
+    for attempt in range(3):
+        try:
+            r = sess.put(url, data=data, headers=headers, timeout=120.0)
+            if r.status_code in (200, 201):
+                return
+            if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                raise RuntimeError(f"Blob upload failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and "Blob upload failed" in str(exc):
+                raise
+            if attempt == 2:
+                raise RuntimeError(f"Blob upload failed for {blob_name}: {_short_network_error(exc)}") from exc
+        time.sleep(0.4 * (attempt + 1))
 
 
 def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int) -> None:
@@ -594,6 +601,7 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
     if requests is None:
         return {}
     import xml.etree.ElementTree as ET
+    sess = _http_session() or requests
     existing: dict[str, dict[str, Any]] = {}
     marker = ""
     while True:
@@ -602,9 +610,20 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
             q += f"&marker={requests.utils.quote(marker, safe='')}"
         parsed = urlparse(str(sas_url).strip())
         url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", f"{parsed.query}&{q}" if parsed.query else q, ""))
-        r = requests.get(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=20.0)
-        if r.status_code != 200:
-            raise RuntimeError(f"Azure Blob list ({prefix}) failed (HTTP {r.status_code}): {r.text[:200]}")
+        r = None
+        for attempt in range(3):
+            try:
+                r = sess.get(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=20.0)
+                if r.status_code == 200:
+                    break
+                if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                    raise RuntimeError(f"Azure Blob list ({prefix}) failed (HTTP {r.status_code}): {r.text[:200]}")
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and f"Azure Blob list ({prefix}) failed" in str(exc):
+                    raise
+                if attempt == 2:
+                    raise RuntimeError(f"Azure Blob list ({prefix}) failed: {_short_network_error(exc)}") from exc
+            time.sleep(0.4 * (attempt + 1))
         root = ET.fromstring(r.content)
         for blob in root.findall("./Blobs/Blob"):
             name_el = blob.find("Name")
@@ -634,6 +653,8 @@ def _list_existing_object_blobs(sas_url: str, *, prefix: str = "objects/") -> di
         raw = _list_container_blobs(sas_url, prefix=prefix)
         return {k: int(v.get("size", -1)) for k, v in raw.items()}
     except Exception:
+        if getattr(_THREAD_LOCAL, "strict_list_errors", False):
+            raise
         return {}
 
 
@@ -906,6 +927,8 @@ def cleanup_cloud_storage(
 
             def _del_one(item: tuple[str, int]) -> None:
                 nonlocal done_del, last_pct
+                if lease.lost_error:
+                    raise RuntimeError(f"lost Cloud lease ({lease.lost_error})")
                 _do_delete(item[0])
                 with lock:
                     done_del += 1
@@ -1025,10 +1048,18 @@ def push_server_to_cloud(
                 return False, f"Failed to list existing S3 objects before push: {exc}", {}
             existing = {k: int(v.get("size", -1)) for k, v in raw_s3.items()}
         else:
+            prev_strict = getattr(_THREAD_LOCAL, "strict_list_errors", False)
+            _THREAD_LOCAL.strict_list_errors = True
             try:
-                existing = _list_existing_object_blobs(sas_url, prefix=obj_prefix) if has_pref else _list_existing_object_blobs(sas_url)
+                existing = (
+                    _list_existing_object_blobs(sas_url, prefix=obj_prefix)
+                    if has_pref
+                    else _list_existing_object_blobs(sas_url)
+                )
             except Exception as exc:
                 return False, f"Failed to list existing Cloud objects before push: {exc}", {}
+            finally:
+                _THREAD_LOCAL.strict_list_errors = prev_strict
 
         to_upload: list[tuple[str, Path, int, str]] = []
         upload_bytes = 0
@@ -1053,6 +1084,8 @@ def push_server_to_cloud(
         def _upload_one(item: tuple[str, Path, int, str]) -> None:
             nonlocal done_bytes, done_count, last_reported_pct
             sha, fp, sz, rel_posix = item
+            if lease.lost_error:
+                raise RuntimeError(f"lost upload lease ({lease.lost_error})")
             bname = f"{obj_prefix}{sha}"
             try:
                 if storage_kind == "s3":
@@ -1136,24 +1169,35 @@ def pull_server_from_cloud(
 
     progress(10, "Downloading cloud manifest...")
     manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha256}.json")
-    try:
-        if storage_kind == "s3":
-            r_m = s3_client.get_object_response(_http_session(), cfg, manifest_key, timeout=30.0)
-        else:
-            m_url = _blob_url(sas_url, manifest_key)
-            r_m = requests.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
-        if r_m.status_code != 200:
-            return False, f"Could not download cloud manifest {manifest_sha256} (HTTP {r_m.status_code})"
-        manifest = r_m.json()
-    except Exception as exc:
-        return False, f"Cloud manifest download failed: {_short_network_error(exc)}. Check your internet connection and retry."
+    manifest = None
+    sess_m = _http_session() or requests
+    for attempt in range(3):
+        try:
+            if storage_kind == "s3":
+                r_m = s3_client.get_object_response(sess_m, cfg, manifest_key, timeout=30.0)
+            else:
+                m_url = _blob_url(sas_url, manifest_key)
+                r_m = sess_m.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+            if r_m.status_code == 200:
+                manifest = r_m.json()
+                break
+            if r_m.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                return False, f"Could not download cloud manifest {manifest_sha256} (HTTP {r_m.status_code})"
+        except Exception as exc:
+            if attempt == 2:
+                return False, f"Cloud manifest download failed: {_short_network_error(exc)}. Check your internet connection and retry."
+        time.sleep(0.4 * (attempt + 1))
     if not verify_manifest_digest(manifest) or manifest.get("manifest_sha256") != manifest_sha256:
         return False, "Cloud manifest checksum mismatch!"
 
     progress(20, "Computing incremental local delta...")
-    plan = compute_sync_plan(manifest, server_dir, cached_manifest=load_manifest_cache(manifest_stat_cache_path(cfg)))
+    try:
+        plan = compute_sync_plan(manifest, server_dir, cached_manifest=load_manifest_cache(manifest_stat_cache_path(cfg)))
+    except Exception as exc:
+        return False, f"Cannot plan cloud sync for {server_dir}: {exc}"
     to_dl = plan["to_download"]
     if not to_dl and not plan["to_delete"] and not plan.get("to_rename"):
+        record_applied_manifest_cache(server_dir, manifest_stat_cache_path(cfg), manifest)
         progress(100, "Local server already matches cloud manifest.")
         return True, "Local server already up-to-date with cloud."
 
@@ -1180,21 +1224,32 @@ def pull_server_from_cloud(
         sess = _http_session()
         if not stage_has_verified_file(stage_root, rel_posix, sz, sha):
             obj_key = _scoped_blob(cfg, f"objects/{sha}")
-            if storage_kind == "s3":
-                cm = s3_client.get_object_response(sess, cfg, obj_key, stream=True, timeout=300.0)
-            else:
-                b_url = _blob_url(sas_url, obj_key)
-                cm = sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0)
-            with cm as r:
-                if r.status_code != 200:
-                    raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code})")
-                write_staged_file_from_stream(
-                    stage_root,
-                    rel_posix,
-                    sz,
-                    sha,
-                    r.iter_content(chunk_size=1024 * 256),
-                )
+            for attempt in range(3):
+                try:
+                    if storage_kind == "s3":
+                        cm = s3_client.get_object_response(sess, cfg, obj_key, stream=True, timeout=300.0)
+                    else:
+                        b_url = _blob_url(sas_url, obj_key)
+                        cm = sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0)
+                    with cm as r:
+                        if r.status_code != 200:
+                            if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                                raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code})")
+                        else:
+                            write_staged_file_from_stream(
+                                stage_root,
+                                rel_posix,
+                                sz,
+                                sha,
+                                r.iter_content(chunk_size=1024 * 256),
+                            )
+                            break
+                except Exception as exc:
+                    if isinstance(exc, RuntimeError) and f"Failed downloading {rel_posix}" in str(exc):
+                        raise
+                    if attempt == 2:
+                        raise
+                time.sleep(0.4 * (attempt + 1))
         with lock:
             done_bytes += sz
             done_count += 1

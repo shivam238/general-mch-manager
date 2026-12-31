@@ -16,6 +16,7 @@ from urllib.parse import quote, urlparse, urlunparse
 BLOCK_THRESHOLD_BYTES = 16 * 1024 * 1024
 BLOCK_CHUNK_BYTES = 8 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_TRANSIENT_S3_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 
 def infer_s3_region(endpoint: str, explicit_region: str = "") -> str:
@@ -158,10 +159,21 @@ def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> di
         qp: dict[str, str] = {"list-type": "2", "prefix": prefix}
         if token:
             qp["continuation-token"] = token
-        url, hdrs = _sign_s3_headers(s3, "GET", "", query_params=qp)
-        r = sess.get(url, headers=hdrs, timeout=20.0)
-        if r.status_code != 200:
-            raise RuntimeError(f"S3 list ({prefix}) failed (HTTP {r.status_code}): {r.text[:200]}")
+        r = None
+        for attempt in range(3):
+            url, hdrs = _sign_s3_headers(s3, "GET", "", query_params=qp)
+            try:
+                r = sess.get(url, headers=hdrs, timeout=20.0)
+                if r.status_code == 200:
+                    break
+                if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
+                    raise RuntimeError(f"S3 list ({prefix}) failed (HTTP {r.status_code}): {r.text[:200]}")
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and f"S3 list ({prefix}) failed" in str(exc):
+                    raise
+                if attempt == 2:
+                    raise RuntimeError(f"S3 list ({prefix}) failed: {exc}") from exc
+            time.sleep(0.4 * (attempt + 1))
         root = ET.fromstring(r.content)
         next_tok = ""
         is_trunc = False
@@ -205,16 +217,26 @@ def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> di
 def upload_bytes(sess: Any, cfg: dict[str, Any], key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
     s3 = normalize_s3_config(cfg)
     payload_sha = hashlib.sha256(data).hexdigest()
-    url, hdrs = _sign_s3_headers(
-        s3,
-        "PUT",
-        key,
-        payload_sha256=payload_sha,
-        extra_headers={"Content-Type": content_type},
-    )
-    r = sess.put(url, data=data, headers=hdrs, timeout=120.0)
-    if r.status_code not in (200, 201):
-        raise RuntimeError(f"S3 upload failed for {key} (HTTP {r.status_code}): {r.text[:200]}")
+    for attempt in range(3):
+        url, hdrs = _sign_s3_headers(
+            s3,
+            "PUT",
+            key,
+            payload_sha256=payload_sha,
+            extra_headers={"Content-Type": content_type},
+        )
+        try:
+            r = sess.put(url, data=data, headers=hdrs, timeout=120.0)
+            if r.status_code in (200, 201):
+                return
+            if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
+                raise RuntimeError(f"S3 upload failed for {key} (HTTP {r.status_code}): {r.text[:200]}")
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and f"S3 upload failed for {key}" in str(exc):
+                raise
+            if attempt == 2:
+                raise RuntimeError(f"S3 upload failed for {key}: {exc}") from exc
+        time.sleep(0.4 * (attempt + 1))
 
 
 def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_size: int) -> None:
@@ -324,7 +346,17 @@ def get_object_response(sess: Any, cfg: dict[str, Any], key: str, *, stream: boo
 
 def delete_object(sess: Any, cfg: dict[str, Any], key: str) -> None:
     s3 = normalize_s3_config(cfg)
-    url, hdrs = _sign_s3_headers(s3, "DELETE", key)
-    r = sess.delete(url, headers=hdrs, timeout=30.0)
-    if r.status_code not in (200, 202, 204, 404):
-        raise RuntimeError(f"S3 delete failed for {key} (HTTP {r.status_code}): {r.text[:200]}")
+    for attempt in range(3):
+        url, hdrs = _sign_s3_headers(s3, "DELETE", key)
+        try:
+            r = sess.delete(url, headers=hdrs, timeout=30.0)
+            if r.status_code in (200, 202, 204, 404):
+                return
+            if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
+                raise RuntimeError(f"S3 delete failed for {key} (HTTP {r.status_code}): {r.text[:200]}")
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and f"S3 delete failed for {key}" in str(exc):
+                raise
+            if attempt == 2:
+                raise RuntimeError(f"S3 delete failed for {key}: {exc}") from exc
+        time.sleep(0.4 * (attempt + 1))

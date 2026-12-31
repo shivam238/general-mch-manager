@@ -575,19 +575,30 @@ def _download_file_verified(
         return
     path = "/v1/cluster/sync/file"
     body = json.dumps({"path": rel_posix}, separators=(",", ":")).encode("utf-8")
-    headers = sign_cluster_headers(cfg["cluster_secret"], "POST", path, body, sender_id=cfg["node_id"])
-    headers["Content-Type"] = "application/json"
     client = _get_download_client()
-    with client.post(f"http://{endpoint}{path}", data=body, headers=headers, stream=True, timeout=timeout) as r:
-        if r.status_code != 200:
-            raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code}): {r.text[:200]}")
-        write_staged_file_from_stream(
-            stage_root,
-            rel_posix,
-            expected_size,
-            expected_sha,
-            r.iter_content(chunk_size=1024 * 256),
-        )
+    for attempt in range(3):
+        headers = sign_cluster_headers(cfg["cluster_secret"], "POST", path, body, sender_id=cfg["node_id"])
+        headers["Content-Type"] = "application/json"
+        try:
+            with client.post(f"http://{endpoint}{path}", data=body, headers=headers, stream=True, timeout=timeout) as r:
+                if r.status_code != 200:
+                    if r.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                        raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code}): {r.text[:200]}")
+                else:
+                    write_staged_file_from_stream(
+                        stage_root,
+                        rel_posix,
+                        expected_size,
+                        expected_sha,
+                        r.iter_content(chunk_size=1024 * 256),
+                    )
+                    return
+        except Exception as exc:
+            if isinstance(exc, RuntimeError) and f"Failed downloading {rel_posix}" in str(exc):
+                raise
+            if attempt == 2:
+                raise
+        time.sleep(0.4 * (attempt + 1))
 
 
 def _finalize_pending_cloud_commit_unlocked(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -889,11 +900,15 @@ def perform_handover_to_me(
 
         # Step 6: Compute incremental delta & download missing/changed files into staging
         progress(35, "Computing incremental file delta...")
-        plan = compute_sync_plan(
-            manifest,
-            cfg["server_dir"],
-            cached_manifest=load_manifest_cache(manifest_stat_cache_path(cfg)),
-        )
+        try:
+            plan = compute_sync_plan(
+                manifest,
+                cfg["server_dir"],
+                cached_manifest=load_manifest_cache(manifest_stat_cache_path(cfg)),
+            )
+        except Exception as exc:
+            _abort_peer_handover(cfg, endpoint, transfer_id)
+            return False, f"Cannot plan handover sync for '{cfg['server_dir']}': {exc}", own
         stage_root = staging_dir_for(cfg["server_dir"], transfer_id)
         stage_root.mkdir(parents=True, exist_ok=True)
 

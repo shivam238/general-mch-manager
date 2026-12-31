@@ -611,9 +611,16 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
                 vc_port=int(cfg.get("voicechat_port", 24454)),
             )
             prov = win_providers.status_snapshot(cfg)
+            _secret_cfg_keys = {
+                "cluster_secret",
+                "cloud_blob_sas_url",
+                "cloud_s3_access_key",
+                "cloud_s3_secret_key",
+                "duckdns_token",
+            }
             _send_json(handler, {
                 "ok": True,
-                "config": {k: v for k, v in cfg.items() if k != "cluster_secret"},
+                "config": {k: v for k, v in cfg.items() if k not in _secret_cfg_keys},
                 "ownership": own,
                 "runtime": rt,
                 "active_operation": get_active_operation(get_cluster_state_dir()),
@@ -1169,6 +1176,7 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     cfg["backups_dir"],
                     mode=b_mode,
                     keep=int(cfg.get("backup_retention", 10)),
+                    cluster_id=str(cfg.get("cluster_id") or ""),
                 )
                 arc_p = res.get("archive")
                 _send_json(handler, {
