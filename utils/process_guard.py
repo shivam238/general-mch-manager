@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import socket
 import subprocess
 import time
@@ -110,6 +111,17 @@ def tmux_session_exists(session_name: str = "mc-cardboard") -> bool:
         return False
 
 
+def _cmdline_matches_server_dir(cmd_lower: str, server_str: str) -> bool:
+    """True when `server_str` appears as a full path/token boundary inside a command line."""
+    if not server_str or not cmd_lower:
+        return False
+    norm_cmd = cmd_lower.replace("\\", "/")
+    norm_srv = server_str.replace("\\", "/").rstrip("/")
+    if not norm_srv:
+        return False
+    return bool(re.search(rf'(?:^|[\s"\'=]){re.escape(norm_srv)}(?:$|[/\s"\'])', norm_cmd))
+
+
 def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-server-launch.jar") -> list[int]:
     """Detect any live Java processes associated with server_dir or server_jar."""
     server_str = str(Path(server_dir).expanduser().resolve()).lower()
@@ -125,7 +137,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                     continue
                 cwd = str(proc.cwd() or "").lower()
                 cmd = " ".join(proc.cmdline() or []).lower()
-                if server_str and (cwd == server_str or server_str in cmd):
+                if server_str and (cwd == server_str or _cmdline_matches_server_dir(cmd, server_str)):
                     pids.append(int(proc.info["pid"]))
                 elif not cwd and jar_low and jar_low in cmd:
                     pids.append(int(proc.info["pid"]))
@@ -153,7 +165,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                         cwd = os.readlink(entry / "cwd").lower()
                     except OSError:
                         pass
-                    if (server_str and (cwd == server_str or server_str in cmdline)) or (not cwd and jar_low and jar_low in cmdline):
+                    if (server_str and (cwd == server_str or _cmdline_matches_server_dir(cmdline, server_str))) or (not cwd and jar_low and jar_low in cmdline):
                         pids.append(pid)
                 except OSError:
                     continue
@@ -205,7 +217,7 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                     rows = [rows]
                 for row in rows:
                     cmd = str(row.get("CommandLine") or "").lower()
-                    if (server_str and server_str in cmd) or (jar_low and jar_low in cmd):
+                    if (server_str and _cmdline_matches_server_dir(cmd, server_str)) or (jar_low and jar_low in cmd):
                         pids.append(int(row["ProcessId"]))
         except Exception:
             pass

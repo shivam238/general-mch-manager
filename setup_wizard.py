@@ -130,7 +130,8 @@ def resolve_server_layout(raw_path: str | Path, *, cluster_slug: str = "my_mc_se
     if (p / "server.properties").is_file() or any(p.glob("*.jar")):
         server_dir = p
         smp_root = p.parent
-        backups_dir = smp_root / DEFAULT_BACKUPS_SUBDIR
+        bkp_name = DEFAULT_BACKUPS_SUBDIR if p.name == DEFAULT_SERVER_SUBDIR else f"{p.name}-{DEFAULT_BACKUPS_SUBDIR}"
+        backups_dir = smp_root / bkp_name
         return smp_root, server_dir, backups_dir
 
     # Check common server subdirectories inside smp_root

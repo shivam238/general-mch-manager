@@ -72,7 +72,8 @@ $cfgJson = $null
 $mcPorts = New-Object System.Collections.Generic.HashSet[int]
 [void]$mcPorts.Add(25565)
 $extraJarPatterns = New-Object System.Collections.Generic.List[string]
-$rawDeleteCandidates = New-Object System.Collections.Generic.List[string]
+$rawServerCandidates = New-Object System.Collections.Generic.List[string]
+$rawBackupCandidates = New-Object System.Collections.Generic.List[string]
 
 foreach ($cf in $cfgFiles) {
     try {
@@ -88,31 +89,40 @@ foreach ($cf in $cfgFiles) {
                 if (-not $extraJarPatterns.Contains($esc)) { $extraJarPatterns.Add($esc) }
             }
         }
-        foreach ($prop in @('server_dir', 'backups_dir')) {
-            if ($obj.$prop) {
-                $rawDeleteCandidates.Add([string]$obj.$prop)
-            }
-        }
+        if ($obj.server_dir) { $rawServerCandidates.Add([string]$obj.server_dir) }
+        if ($obj.backups_dir) { $rawBackupCandidates.Add([string]$obj.backups_dir) }
     } catch {}
 }
 
-if ($rawDeleteCandidates.Count -eq 0) {
+if ($rawServerCandidates.Count -eq 0 -and $rawBackupCandidates.Count -eq 0) {
     $defaultSmpRoot = Join-Path $env:USERPROFILE 'Games\minecraft\my_mc_server'
-    $rawDeleteCandidates.Add((Join-Path $defaultSmpRoot 'server'))
-    $rawDeleteCandidates.Add((Join-Path $defaultSmpRoot 'backups'))
+    $rawServerCandidates.Add((Join-Path $defaultSmpRoot 'server'))
+    $rawBackupCandidates.Add((Join-Path $defaultSmpRoot 'backups'))
 }
 
-$safeDeleteDirs = New-Object System.Collections.Generic.List[string]
+$safeServerDirs = New-Object System.Collections.Generic.List[string]
+$safeBackupDirs = New-Object System.Collections.Generic.List[string]
 $unsafeSkipped = New-Object System.Collections.Generic.List[string]
-$seenDelete = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($cand in $rawDeleteCandidates) {
+$seenSrv = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$seenBkp = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($cand in $rawServerCandidates) {
     $safe = Test-SafeDeleteDir -CandidatePath $cand
     if ($null -eq $safe) {
         if (-not [string]::IsNullOrWhiteSpace($cand)) { $unsafeSkipped.Add($cand) }
         continue
     }
-    if ((Test-Path -LiteralPath $safe) -and $seenDelete.Add($safe)) {
-        $safeDeleteDirs.Add($safe)
+    if ((Test-Path -LiteralPath $safe) -and $seenSrv.Add($safe)) {
+        $safeServerDirs.Add($safe)
+    }
+}
+foreach ($cand in $rawBackupCandidates) {
+    $safe = Test-SafeDeleteDir -CandidatePath $cand
+    if ($null -eq $safe) {
+        if (-not [string]::IsNullOrWhiteSpace($cand)) { $unsafeSkipped.Add($cand) }
+        continue
+    }
+    if ((Test-Path -LiteralPath $safe) -and $seenBkp.Add($safe)) {
+        $safeBackupDirs.Add($safe)
     }
 }
 
@@ -248,19 +258,48 @@ foreach ($u in $unsafeSkipped) {
     Write-Host "[WARN ] Refusing unsafe DELETE-WORLD target (parent/system dir protected): $u" -ForegroundColor Yellow
 }
 Write-Host '[5/5] Local Minecraft server & backup directories check:' -ForegroundColor Cyan
-if ($safeDeleteDirs.Count -gt 0) {
-    foreach ($d in $safeDeleteDirs) {
-        Write-Host "  - $d"
+if ($safeServerDirs.Count -gt 0 -or $safeBackupDirs.Count -gt 0) {
+    foreach ($d in $safeServerDirs) {
+        Write-Host "  - Server folder: $d"
     }
-    Write-Host 'Press Enter to keep your world/backups, or type DELETE-WORLD to permanently delete ONLY the listed folder(s).' -ForegroundColor Gray
-    $delWorld = Read-Host 'Delete ONLY the listed Minecraft server & backups folder(s)? Type DELETE-WORLD (or Enter to keep)'
+    foreach ($d in $safeBackupDirs) {
+        Write-Host "  - Backup archives in: $d (unrelated files preserved)"
+    }
+    Write-Host 'Press Enter to keep your world/backups, or type DELETE-WORLD to permanently delete ONLY the listed server folder(s) and passmyworld-cli backup archives.' -ForegroundColor Gray
+    $delWorld = Read-Host 'Delete ONLY the listed server folder(s) & tool backup archives? Type DELETE-WORLD (or Enter to keep)'
     if ($delWorld -eq 'DELETE-WORLD') {
-        foreach ($d in $safeDeleteDirs) {
+        foreach ($d in $safeServerDirs) {
             Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
             if (-not (Test-Path -LiteralPath $d)) {
-                Write-Host "[ OK  ] Deleted folder: $d" -ForegroundColor Green
+                Write-Host "[ OK  ] Deleted server folder: $d" -ForegroundColor Green
             } else {
                 Write-Host "[WARN ] Could not delete all files in $d." -ForegroundColor Yellow
+            }
+        }
+        $archivePatterns = @(
+            'minecraft-server-*.tar.gz', 'minecraft-server-*.tar.gz.sha256',
+            'diff-backup-*.tar.gz', 'diff-backup-*.tar.gz.sha256',
+            'pre-sync-delta-*.tar.gz', 'pre-sync-delta-*.tar.gz.sha256',
+            'backup_*.zip', 'backup_*.zip.sha256',
+            '.minecraft-server-*.index.json'
+        )
+        foreach ($d in $safeBackupDirs) {
+            if (Test-Path -LiteralPath $d) {
+                foreach ($pat in $archivePatterns) {
+                    Get-ChildItem -LiteralPath $d -Filter $pat -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                Get-ChildItem -LiteralPath $d -Filter '.mcserver-*' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+                $remaining = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue)
+                if ($remaining.Count -eq 0) {
+                    Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue
+                    Write-Host "[ OK  ] Deleted backup folder: $d" -ForegroundColor Green
+                } else {
+                    Write-Host "[ OK  ] Deleted passmyworld-cli archives in $d (unrelated files preserved)." -ForegroundColor Green
+                }
             }
         }
     } else {

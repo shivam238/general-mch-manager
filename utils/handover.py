@@ -243,6 +243,7 @@ def handle_handover_prepare(
                 cfg["server_dir"],
                 cfg["backups_dir"],
                 keep=int(cfg.get("backup_retention", 10)),
+                cluster_id=str(cfg.get("cluster_id") or ""),
             )
         except Exception as e:
             own["transfer_state"] = "idle"

@@ -14,7 +14,8 @@ from pathlib import Path
 from unittest import mock
 
 import mc_cli
-from utils import backup_manager, cli_pairing, cloud_sync, cluster_api, handover, sync_manifest
+import setup_wizard
+from utils import backup_manager, cli_pairing, cloud_sync, cluster_api, handover, process_guard, sync_manifest
 from utils.cluster_state import (
     cluster_mutex,
     get_or_create_local_token,
@@ -559,7 +560,9 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
             srv_dir.mkdir()
             bkp_dir.mkdir()
             (srv_dir / "server.jar").write_bytes(b"jar")
-            (bkp_dir / "b1.tar.gz").write_bytes(b"bkp")
+            (bkp_dir / "minecraft-server-2026-01-01_00-00-00.tar.gz").write_bytes(b"bkp")
+            unrelated_bkp_file = bkp_dir / "my_manual_save.zip"
+            unrelated_bkp_file.write_bytes(b"KEEP_MANUAL_BACKUP")
 
             share = root / "share" / "mc-host-manager"
             state = root / "state" / "mc-host-manager"
@@ -633,7 +636,9 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + "\n" + r_ok.stderr)
             self.assertIn("Refusing unsafe DELETE-WORLD target", r_ok.stdout + r_ok.stderr)
             self.assertFalse(srv_dir.exists())
-            self.assertFalse(bkp_dir.exists())
+            self.assertFalse((bkp_dir / "minecraft-server-2026-01-01_00-00-00.tar.gz").exists())
+            self.assertTrue(unrelated_bkp_file.is_file(), "Unrelated user file inside backups_dir MUST be preserved!")
+            self.assertTrue(bkp_dir.is_dir(), "Non-empty backups_dir containing unrelated user files MUST stay intact!")
             self.assertTrue(docs.is_dir(), "Parent smp_root (Documents) MUST NOT be deleted!")
             self.assertTrue(keep_note.is_file(), "Unrelated user file in Documents MUST be preserved!")
 
@@ -731,6 +736,61 @@ class UninstallerAndGitPullUpdaterTests(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stdout + "\n" + r.stderr)
         self.assertIn("WIN_GUARD_OK", r.stdout)
+
+
+class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
+    def test_existing_servers_in_same_parent_get_separate_backup_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            servers_root = Path(tmp) / "servers"
+            srv_a = servers_root / "a"
+            srv_b = servers_root / "b"
+            srv_a.mkdir(parents=True)
+            srv_b.mkdir(parents=True)
+            (srv_a / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+            (srv_b / "server.properties").write_text("server-port=25566\n", encoding="utf-8")
+
+            root_a, res_srv_a, bkp_a = setup_wizard.resolve_server_layout(srv_a)
+            root_b, res_srv_b, bkp_b = setup_wizard.resolve_server_layout(srv_b)
+            self.assertEqual(root_a, servers_root.resolve())
+            self.assertEqual(root_b, servers_root.resolve())
+            self.assertEqual(res_srv_a, srv_a.resolve())
+            self.assertEqual(res_srv_b, srv_b.resolve())
+            self.assertEqual(bkp_a.name, "a-backups")
+            self.assertEqual(bkp_b.name, "b-backups")
+            self.assertNotEqual(bkp_a, bkp_b)
+
+    def test_cross_server_restore_refused_unless_forced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv_a = root / "a"
+            srv_b = root / "b"
+            shared_bkp = root / "shared-backups"
+            srv_a.mkdir()
+            srv_b.mkdir()
+            (srv_a / "level.txt").write_text("WORLD_A", encoding="utf-8")
+            (srv_b / "level.txt").write_text("WORLD_B", encoding="utf-8")
+
+            arc_b = backup_manager.create_verified_tar_backup(srv_b, shared_bkp, cluster_id="cluster-b")
+            # Differential backup for A must NOT diff against B's full baseline in shared folder!
+            res_a = backup_manager.create_differential_tar_backup(srv_a, shared_bkp, cluster_id="cluster-a")
+            self.assertEqual(res_a["kind"], "full")
+
+            # Attempting to restore B's archive into A MUST refuse and preserve WORLD_A
+            ok_cross, msg_cross = backup_manager.restore_tar_backup(arc_b, srv_a, cluster_id="cluster-a")
+            self.assertFalse(ok_cross)
+            self.assertIn("cluster-b", msg_cross)
+            self.assertEqual((srv_a / "level.txt").read_text(encoding="utf-8"), "WORLD_A")
+
+            # Explicit force=True overrides intentionally
+            ok_force, msg_force = backup_manager.restore_tar_backup(arc_b, srv_a, cluster_id="cluster-a", force=True)
+            self.assertTrue(ok_force, msg_force)
+            self.assertEqual((srv_a / "level.txt").read_text(encoding="utf-8"), "WORLD_B")
+
+    def test_process_guard_exact_server_dir_boundary_prevents_prefix_collision(self):
+        self.assertTrue(process_guard._cmdline_matches_server_dir("java -jar /srv/smp/server.jar nogui", "/srv/smp"))
+        self.assertTrue(process_guard._cmdline_matches_server_dir('java -Ddir="/srv/smp" -jar server.jar', "/srv/smp"))
+        self.assertFalse(process_guard._cmdline_matches_server_dir("java -jar /srv/smp2/server.jar nogui", "/srv/smp"))
+        self.assertFalse(process_guard._cmdline_matches_server_dir(r"C:\mc\smp2\server.jar", r"C:\mc\smp"))
 
 
 if __name__ == "__main__":

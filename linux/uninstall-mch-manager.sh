@@ -58,8 +58,10 @@ cfg_files = [state_base / "cluster_config.json"]
 if (state_base / "profiles").is_dir():
     cfg_files.extend(sorted((state_base / "profiles").glob("*/cluster_config.json")))
 
-seen = set()
-raw_candidates = []
+seen_srv = set()
+seen_bkp = set()
+raw_srv = []
+raw_bkp = []
 for cf in cfg_files:
     if not cf.is_file():
         continue
@@ -67,24 +69,31 @@ for cf in cfg_files:
         data = json.loads(cf.read_text(encoding="utf-8"))
     except Exception:
         continue
-    for key in ("server_dir", "backups_dir"):
-        val = str(data.get(key) or "").strip()
-        if val:
-            raw_candidates.append(val)
+    sv = str(data.get("server_dir") or "").strip()
+    bk = str(data.get("backups_dir") or "").strip()
+    if sv:
+        raw_srv.append(sv)
+    if bk:
+        raw_bkp.append(bk)
 
-if not raw_candidates:
+if not raw_srv and not raw_bkp:
     default_root = home_dir / "Games" / "minecraft" / "my_mc_server"
-    raw_candidates = [str(default_root / "server"), str(default_root / "backups")]
+    raw_srv = [str(default_root / "server")]
+    raw_bkp = [str(default_root / "backups")]
 
-for cand in raw_candidates:
-    safe_p = is_safe_delete_dir(cand)
-    if safe_p is None:
-        print(f"SKIP_UNSAFE:{cand}")
-        continue
-    key = str(safe_p)
-    if key not in seen and safe_p.exists():
-        seen.add(key)
-        print(f"DEL:{key}")
+for kind_tag, raw_list, seen_set in (
+    ("DEL_SRV", raw_srv, seen_srv),
+    ("DEL_BKP", raw_bkp, seen_bkp),
+):
+    for cand in raw_list:
+        safe_p = is_safe_delete_dir(cand)
+        if safe_p is None:
+            print(f"SKIP_UNSAFE:{cand}")
+            continue
+        key = str(safe_p)
+        if key not in seen_set and safe_p.exists():
+            seen_set.add(key)
+            print(f"{kind_tag}:{key}")
 PY
 )
 fi
@@ -185,26 +194,54 @@ rm -rf "$SHARE_BASE" "$STATE_BASE"
 echo "[3/4] Cleaning temp files..."
 rm -rf /tmp/mch-* /tmp/mc-host-manager* 2>/dev/null || true
 
-SAFE_DELETE_DIRS=()
+SAFE_SERVER_DIRS=()
+SAFE_BACKUP_DIRS=()
 for entry in "${DELETE_TARGETS[@]:-}"; do
     [[ -n "$entry" ]] || continue
     if [[ "$entry" == SKIP_UNSAFE:* ]]; then
         echo "[WARN ] Refusing unsafe DELETE-WORLD target (parent/system dir protected): ${entry#SKIP_UNSAFE:}"
-    elif [[ "$entry" == DEL:* ]]; then
-        SAFE_DELETE_DIRS+=("${entry#DEL:}")
+    elif [[ "$entry" == DEL_SRV:* ]]; then
+        SAFE_SERVER_DIRS+=("${entry#DEL_SRV:}")
+    elif [[ "$entry" == DEL_BKP:* ]]; then
+        SAFE_BACKUP_DIRS+=("${entry#DEL_BKP:}")
     fi
 done
 
 echo "[4/4] Local Minecraft server & backup directories check:"
-if (( ${#SAFE_DELETE_DIRS[@]} > 0 )); then
-    for d in "${SAFE_DELETE_DIRS[@]}"; do
-        echo "  - $d"
+if (( ${#SAFE_SERVER_DIRS[@]} > 0 || ${#SAFE_BACKUP_DIRS[@]} > 0 )); then
+    for d in "${SAFE_SERVER_DIRS[@]:-}"; do
+        [[ -n "$d" ]] && echo "  - Server folder: $d"
     done
-    read -r -p "Delete ONLY the listed Minecraft server & backups folder(s)? Type DELETE-WORLD (or Enter to keep): " del_world || true
+    for d in "${SAFE_BACKUP_DIRS[@]:-}"; do
+        [[ -n "$d" ]] && echo "  - Backup archives in: $d (unrelated files preserved)"
+    done
+    read -r -p "Delete ONLY the listed Minecraft server folder(s) and passmyworld-cli backup archives? Type DELETE-WORLD (or Enter to keep): " del_world || true
     if [[ "$del_world" == "DELETE-WORLD" ]]; then
-        for d in "${SAFE_DELETE_DIRS[@]}"; do
+        for d in "${SAFE_SERVER_DIRS[@]:-}"; do
+            [[ -n "$d" ]] || continue
             rm -rf "$d"
-            echo "[ OK  ] Deleted folder: $d"
+            echo "[ OK  ] Deleted server folder: $d"
+        done
+        for d in "${SAFE_BACKUP_DIRS[@]:-}"; do
+            [[ -n "$d" && -d "$d" ]] || continue
+            shopt -s nullglob
+            for bf in "$d"/minecraft-server-*.tar.gz "$d"/minecraft-server-*.tar.gz.sha256 \
+                      "$d"/diff-backup-*.tar.gz "$d"/diff-backup-*.tar.gz.sha256 \
+                      "$d"/pre-sync-delta-*.tar.gz "$d"/pre-sync-delta-*.tar.gz.sha256 \
+                      "$d"/backup_*.zip "$d"/backup_*.zip.sha256 \
+                      "$d"/.minecraft-server-*.index.json; do
+                rm -f "$bf"
+            done
+            for btmp in "$d"/.mcserver-*; do
+                rm -rf "$btmp"
+            done
+            shopt -u nullglob
+            rmdir "$d" 2>/dev/null || true
+            if [[ -d "$d" ]]; then
+                echo "[ OK  ] Deleted passmyworld-cli archives in $d (unrelated files preserved)."
+            else
+                echo "[ OK  ] Deleted backup folder: $d"
+            fi
         done
     else
         echo "[ OK  ] Kept all local Minecraft server & backups folders."

@@ -457,6 +457,7 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
             mode=mode,
             keep=int(cfg.get("backup_retention", 10)),
             progress_cb=cb,
+            cluster_id=str(cfg.get("cluster_id") or ""),
         ),
         label="Full Archive" if mode == "full" else "Diff Archive",
     )
@@ -489,9 +490,17 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
         print(f"[FAIL] No verified backups found in {cfg['backups_dir']}", file=sys.stderr)
         return 1
 
+    force_restore = False
+    pos_args = []
+    for tok in rest:
+        if tok.strip() in ("--force", "-f"):
+            force_restore = True
+        else:
+            pos_args.append(tok)
+
     target: Path | None = None
-    if rest:
-        sel = rest[0].strip()
+    if pos_args:
+        sel = pos_args[0].strip()
         if sel.isdigit() and 1 <= int(sel) <= len(archives):
             target = Path(archives[int(sel) - 1]["path"])
         else:
@@ -499,7 +508,7 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
             target = cand if cand.is_file() else (Path(cfg["backups_dir"]).expanduser() / sel)
     else:
         if not c.sys.stdin.isatty():
-            print("Usage: mcserver restore <backup.tar.gz | index>", file=sys.stderr)
+            print("Usage: mcserver restore <backup.tar.gz | index> [--force]", file=sys.stderr)
             return 2
         print("\n========== AVAILABLE BACKUPS ==========")
         for idx, arc in enumerate(archives[:15], 1):
@@ -515,7 +524,8 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
             else:
                 kind_lbl = "Full"
                 extra = ""
-            print(f"  [{idx:2d}] [{kind_lbl}] {arc['name']} ({arc['size_mb']} MB, {badge}{extra})")
+            cid_tag = f", cluster={arc['cluster_id']}" if arc.get("cluster_id") else ", legacy-untagged"
+            print(f"  [{idx:2d}] [{kind_lbl}] {arc['name']} ({arc['size_mb']} MB, {badge}{cid_tag}{extra})")
         pick = input("Choose backup number to restore (or Enter to cancel): ").strip()
         if not pick:
             print("Restore cancelled.")
@@ -529,12 +539,25 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
         print(f"[FAIL] Backup file not found: {target}", file=sys.stderr)
         return 1
 
+    om = c.backup_manager.read_backup_owner_meta(target)
+    if not om.get("cluster_id") and not om.get("server_dir"):
+        print(
+            f"[WARN ] Backup '{target.name}' has no server/cluster ID tag (legacy archive); "
+            f"verify it matches '{cfg['server_dir']}'.",
+        )
+
     if not c.ui_is_live():
         print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
     try:
         (ok_res, res_msg), rst_s = c.run_with_progress_box(
             "MC SERVER • RESTORE",
-            lambda cb: c.backup_manager.restore_tar_backup(target, cfg["server_dir"], progress_cb=cb),
+            lambda cb: c.backup_manager.restore_tar_backup(
+                target,
+                cfg["server_dir"],
+                progress_cb=cb,
+                cluster_id=str(cfg.get("cluster_id") or ""),
+                force=force_restore,
+            ),
             label="Verify & Restore",
         )
     except Exception as e:

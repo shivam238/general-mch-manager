@@ -75,7 +75,13 @@ def run_pre_sync_backup(
     if mode == "full":
         if progress_cb is not None:
             progress_cb(0, "Creating full pre-sync backup...")
-        return create_verified_tar_backup(server_path, cfg["backups_dir"], keep=keep, progress_cb=progress_cb)
+        return create_verified_tar_backup(
+            server_path,
+            cfg["backups_dir"],
+            keep=keep,
+            progress_cb=progress_cb,
+            cluster_id=str(cfg.get("cluster_id") or ""),
+        )
     if progress_cb is not None:
         progress_cb(0, "Creating delta pre-sync backup...")
     return create_delta_pre_sync_backup(
@@ -85,6 +91,7 @@ def run_pre_sync_backup(
         transfer_id=transfer_id,
         keep=keep,
         progress_cb=progress_cb,
+        cluster_id=str(cfg.get("cluster_id") or ""),
     )
 
 
@@ -305,6 +312,8 @@ def create_verified_tar_backup(
     backup_dir: str | Path,
     keep: int = 10,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    cluster_id: str = "",
 ) -> Path:
     """Create a verified minecraft-server-YYYY-MM-DD_HH-MM-SS.tar.gz + .sha256 backup."""
     server_path = Path(server_dir).expanduser().resolve()
@@ -336,6 +345,9 @@ def create_verified_tar_backup(
             "type": "full_backup",
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "cluster_id": str(cluster_id or ""),
+            "server_dir": str(server_path),
+            "server_name": server_path.name,
             "files": file_meta,
         }
         manifest_stage.write_text(json.dumps(manifest_obj, separators=(",", ":")), encoding="utf-8")
@@ -372,6 +384,7 @@ def create_delta_pre_sync_backup(
     transfer_id: str = "",
     keep: int = 10,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cluster_id: str = "",
 ) -> Optional[Path]:
     """Create a fast, verified delta backup of only files overwritten or deleted by an incoming sync plan."""
     server_path = Path(server_dir).expanduser().resolve()
@@ -439,6 +452,9 @@ def create_delta_pre_sync_backup(
             "type": "pre_sync_delta",
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "cluster_id": str(cluster_id or ""),
+            "server_dir": str(server_path),
+            "server_name": server_path.name,
             "transfer_id": str(transfer_id or ""),
             "backed_up_files": [rel for rel in backed_up_rel if rel in file_hashes],
             "newly_added": newly_added_rel,
@@ -629,7 +645,61 @@ def get_tar_backup_kind(archive_path: str | Path) -> str:
     return "full"
 
 
-def _find_latest_verified_full(backup_path: Path) -> Path | None:
+def read_backup_owner_meta(archive_path: str | Path) -> dict[str, str]:
+    """Read cluster_id and server_dir owner metadata stored in a verified tar archive."""
+    archive = Path(archive_path)
+    kind = get_tar_backup_kind(archive)
+    manifest_name = {
+        "diff": DIFF_MANIFEST_NAME,
+        "delta": DELTA_MANIFEST_NAME,
+    }.get(kind, BACKUP_MANIFEST_NAME)
+    meta = _read_tar_manifest(archive, manifest_name)
+    if not isinstance(meta, dict):
+        return {}
+    return {
+        "cluster_id": str(meta.get("cluster_id") or "").strip(),
+        "server_dir": str(meta.get("server_dir") or "").strip(),
+        "server_name": str(meta.get("server_name") or "").strip(),
+    }
+
+
+def _check_backup_belongs_to_server(
+    archive: Path,
+    server_path: Path,
+    *,
+    cluster_id: str = "",
+    force: bool = False,
+) -> tuple[bool, str]:
+    if force:
+        return True, ""
+    om = read_backup_owner_meta(archive)
+    m_cid = om.get("cluster_id") or ""
+    m_srv = om.get("server_dir") or ""
+    cid_clean = str(cluster_id or "").strip()
+    if m_cid and cid_clean and m_cid != cid_clean:
+        return (
+            False,
+            f"Backup '{archive.name}' belongs to cluster '{m_cid}', not '{cid_clean}'. "
+            "Refusing cross-server restore (use --force to override).",
+        )
+    if m_srv:
+        norm_meta_srv = os.path.normcase(os.path.realpath(m_srv))
+        norm_cur_srv = os.path.normcase(str(server_path))
+        if norm_meta_srv != norm_cur_srv:
+            return (
+                False,
+                f"Backup '{archive.name}' was created for '{m_srv}', not '{server_path}'. "
+                "Refusing cross-server restore (use --force to override).",
+            )
+    return True, ""
+
+
+def _find_latest_verified_full(
+    backup_path: Path,
+    *,
+    server_path: Path | None = None,
+    cluster_id: str = "",
+) -> Path | None:
     fulls = sorted(
         (p for p in backup_path.glob(f"{TAR_BACKUP_PREFIX}*{TAR_BACKUP_SUFFIX}") if p.is_file()),
         key=lambda x: x.stat().st_mtime,
@@ -637,8 +707,13 @@ def _find_latest_verified_full(backup_path: Path) -> Path | None:
     )
     for cand in fulls:
         ok, _ = verify_tar_backup(cand, deep=False)
-        if ok:
-            return cand
+        if not ok:
+            continue
+        if server_path is not None:
+            ok_own, _ = _check_backup_belongs_to_server(cand, server_path, cluster_id=cluster_id)
+            if not ok_own:
+                continue
+        return cand
     return None
 
 
@@ -648,6 +723,7 @@ def create_differential_tar_backup(
     *,
     keep: int = 10,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cluster_id: str = "",
 ) -> Dict[str, Any]:
     """Create a verified differential backup (changes/deletions since the latest Full backup).
 
@@ -660,11 +736,17 @@ def create_differential_tar_backup(
         raise RuntimeError(f"Server directory not found: {server_path}")
     backup_path.mkdir(parents=True, exist_ok=True)
 
-    base_full = _find_latest_verified_full(backup_path)
+    base_full = _find_latest_verified_full(backup_path, server_path=server_path, cluster_id=cluster_id)
     if base_full is None:
         if progress_cb is not None:
             progress_cb(0, "No full base backup yet — creating Full baseline...")
-        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+        arc = create_verified_tar_backup(
+            server_path,
+            backup_path,
+            keep=keep,
+            progress_cb=progress_cb,
+            cluster_id=cluster_id,
+        )
         return {
             "archive": arc,
             "kind": "full",
@@ -722,6 +804,9 @@ def create_differential_tar_backup(
             "type": "diff_backup",
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "cluster_id": str(cluster_id or ""),
+            "server_dir": str(server_path),
+            "server_name": server_path.name,
             "base_archive": base_full.name,
             "base_sha256": sha256_file(base_full).lower(),
             "changed_files": changed_hashes,
@@ -770,11 +855,18 @@ def create_smart_backup(
     mode: str = "diff",
     keep: int = 10,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cluster_id: str = "",
 ) -> Dict[str, Any]:
     """Create either a 'diff' (changes-only) or 'full' ('all') verified server backup."""
     norm_mode = str(mode or "diff").strip().lower()
     if norm_mode in ("all", "full"):
-        arc = create_verified_tar_backup(server_dir, backup_dir, keep=keep, progress_cb=progress_cb)
+        arc = create_verified_tar_backup(
+            server_dir,
+            backup_dir,
+            keep=keep,
+            progress_cb=progress_cb,
+            cluster_id=cluster_id,
+        )
         return {
             "archive": arc,
             "kind": "full",
@@ -783,7 +875,13 @@ def create_smart_backup(
             "deleted_count": 0,
             "msg": f"Full backup created: {arc.name}",
         }
-    return create_differential_tar_backup(server_dir, backup_dir, keep=keep, progress_cb=progress_cb)
+    return create_differential_tar_backup(
+        server_dir,
+        backup_dir,
+        keep=keep,
+        progress_cb=progress_cb,
+        cluster_id=cluster_id,
+    )
 
 
 HANDOVER_FULL_FALLBACK_BYTES = 256 * 1024 * 1024
@@ -810,6 +908,7 @@ def _create_world_config_delta_snapshot(
     *,
     keep: int = 10,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cluster_id: str = "",
 ) -> Dict[str, Any]:
     """Create a fast verified delta snapshot of only world directories & small config files."""
     world_exact = {w.strip() for w in get_world_dirs(server_path) if w.strip()}
@@ -820,7 +919,7 @@ def _create_world_config_delta_snapshot(
         or item[1].split("/", 1)[0].lower() in world_lower
     ]
     if not selected:
-        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb, cluster_id=cluster_id)
         return {
             "archive": arc,
             "kind": "full",
@@ -850,6 +949,9 @@ def _create_world_config_delta_snapshot(
             "subtype": "handover_world_snapshot",
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "cluster_id": str(cluster_id or ""),
+            "server_dir": str(server_path),
+            "server_name": server_path.name,
             "transfer_id": "handover",
             "backed_up_files": backed_up_rel,
             "newly_added": [],
@@ -897,6 +999,7 @@ def create_handover_safety_backup(
     keep: int = 10,
     full_threshold_bytes: int = HANDOVER_FULL_FALLBACK_BYTES,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    cluster_id: str = "",
 ) -> Dict[str, Any]:
     """Create a fast pre-handover safety snapshot without re-archiving GBs of unchanged mods/jars."""
     server_path = Path(server_dir).expanduser().resolve()
@@ -905,15 +1008,15 @@ def create_handover_safety_backup(
         raise RuntimeError(f"Server directory not found: {server_path}")
     backup_path.mkdir(parents=True, exist_ok=True)
 
-    if _find_latest_verified_full(backup_path) is not None:
-        return create_differential_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+    if _find_latest_verified_full(backup_path, server_path=server_path, cluster_id=cluster_id) is not None:
+        return create_differential_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb, cluster_id=cluster_id)
 
     entries = _collect_server_entries(server_path)
     if not entries:
         raise RuntimeError(f"No server files found to back up in {server_path}")
     total_bytes = sum(sz for _, _, sz, _ in entries)
     if total_bytes <= int(full_threshold_bytes):
-        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb)
+        arc = create_verified_tar_backup(server_path, backup_path, keep=keep, progress_cb=progress_cb, cluster_id=cluster_id)
         return {
             "archive": arc,
             "kind": "full",
@@ -929,6 +1032,7 @@ def create_handover_safety_backup(
         entries,
         keep=keep,
         progress_cb=progress_cb,
+        cluster_id=cluster_id,
     )
 
 
@@ -965,6 +1069,9 @@ def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> 
             row["base_archive"] = base_name
             b_ok = verified_cache.setdefault(base_name, verify_tar_backup(p / base_name, deep=False))[0] if base_name else False
             row["base_verified"] = bool(b_ok)
+        om = read_backup_owner_meta(a)
+        row["cluster_id"] = om.get("cluster_id", "")
+        row["server_dir"] = om.get("server_dir", "")
         out.append(row)
     return out
 
@@ -973,6 +1080,9 @@ def restore_delta_backup(
     archive_path: str | Path,
     server_dir: str | Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    cluster_id: str = "",
+    force: bool = False,
 ) -> tuple[bool, str]:
     """Restore only the overwritten/deleted/newly-added files recorded by a pre-sync delta backup."""
     archive = Path(archive_path).expanduser().resolve()
@@ -980,6 +1090,9 @@ def restore_delta_backup(
     ok, msg = verify_tar_backup(archive)
     if not ok:
         return False, msg
+    ok_own, msg_own = _check_backup_belongs_to_server(archive, server_path, cluster_id=cluster_id, force=force)
+    if not ok_own:
+        return False, msg_own
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-delta-restore-", dir=str(server_path.parent)))
     rollback_dir = server_path.parent / f".mcserver-delta-rollback-{int(time.time() * 1000)}"
@@ -1152,6 +1265,9 @@ def restore_diff_backup(
     archive_path: str | Path,
     server_dir: str | Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    cluster_id: str = "",
+    force: bool = False,
 ) -> tuple[bool, str]:
     """Restore a differential backup by verifying and combining its Base Full archive + diff overlay."""
     archive = Path(archive_path).expanduser().resolve()
@@ -1159,6 +1275,9 @@ def restore_diff_backup(
     ok, msg = verify_tar_backup(archive)
     if not ok:
         return False, msg
+    ok_own, msg_own = _check_backup_belongs_to_server(archive, server_path, cluster_id=cluster_id, force=force)
+    if not ok_own:
+        return False, msg_own
 
     meta = _read_tar_manifest(archive, DIFF_MANIFEST_NAME)
     if not isinstance(meta, dict) or meta.get("type") != "diff_backup":
@@ -1243,17 +1362,23 @@ def restore_tar_backup(
     archive_path: str | Path,
     server_dir: str | Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    cluster_id: str = "",
+    force: bool = False,
 ) -> tuple[bool, str]:
     archive = Path(archive_path).expanduser().resolve()
     kind = get_tar_backup_kind(archive)
     if kind == "diff":
-        return restore_diff_backup(archive, server_dir, progress_cb=progress_cb)
+        return restore_diff_backup(archive, server_dir, progress_cb=progress_cb, cluster_id=cluster_id, force=force)
     if kind == "delta":
-        return restore_delta_backup(archive, server_dir, progress_cb=progress_cb)
+        return restore_delta_backup(archive, server_dir, progress_cb=progress_cb, cluster_id=cluster_id, force=force)
     server_path = Path(server_dir).expanduser().resolve()
     ok, msg = verify_tar_backup(archive)
     if not ok:
         return False, msg
+    ok_own, msg_own = _check_backup_belongs_to_server(archive, server_path, cluster_id=cluster_id, force=force)
+    if not ok_own:
+        return False, msg_own
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-restore-", dir=str(server_path.parent)))
     rollback_dir = server_path.parent / f".mcserver-rollback-{int(time.time())}"
