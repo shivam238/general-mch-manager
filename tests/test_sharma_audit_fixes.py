@@ -24,10 +24,17 @@ def _clean_env(tmp: Path) -> dict[str, str]:
     env["XDG_STATE_HOME"] = str(tmp / "xdg_state")
     env["XDG_DATA_HOME"] = str(tmp / "xdg_data")
     env["XDG_CONFIG_HOME"] = str(tmp / "xdg_config")
+    env["LOCALAPPDATA"] = str(tmp / "localappdata")
+    env["APPDATA"] = str(tmp / "appdata")
     env["PYTHONPATH"] = str(REPO_ROOT)
     for k in ("MC_BASE_STATE_DIR", "MC_CLUSTER_STATE_DIR", "MC_SERVER_PROFILE", "MC_AGENT_PINNED_PROFILE"):
         env.pop(k, None)
     return env
+
+
+def _base_state_dir(env: dict[str, str]) -> Path:
+    root = Path(env["LOCALAPPDATA"]) if os.name == "nt" else Path(env["XDG_STATE_HOME"])
+    return root / "mc-host-manager"
 
 
 def _free_tcp_port() -> int:
@@ -41,7 +48,7 @@ class SharmaAuditFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             env = _clean_env(tmp)
-            base = Path(env["XDG_STATE_HOME"]) / "mc-host-manager"
+            base = _base_state_dir(env)
             (base / "profiles" / "alpha").mkdir(parents=True)
             (base / "profiles" / "beta").mkdir(parents=True)
             (base / "active_profile.txt").write_text("beta\n", encoding="utf-8")
@@ -290,7 +297,7 @@ class SharmaAuditFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             env = _clean_env(tmp)
-            base = Path(env["XDG_STATE_HOME"]) / "mc-host-manager"
+            base = _base_state_dir(env)
             (base / "profiles" / "alpha").mkdir(parents=True)
             (base / "active_profile.txt").write_text("alpha\n", encoding="utf-8")
             (base / "profiles" / "alpha" / "cluster_config.json").write_text(json.dumps({
@@ -311,37 +318,38 @@ class SharmaAuditFixesTests(unittest.TestCase):
             self.assertIn("mc=Paused", r.stdout)
 
     def test_updater_checks_setup_wizard_and_resolves_profile_port(self):
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            staged = tmp / "repo"
-            shutil.copytree(REPO_ROOT, staged, ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
-            with open(staged / "setup_wizard.py", "a", encoding="utf-8") as fh:
-                fh.write("\ndef broken(:\n    pass\n")
-            r_syn = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    f'source <(sed -n "/^verify_staged_python()/,/^}}/p" "{REPO_ROOT}/update.sh"); verify_staged_python "{staged}"',
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(r_syn.returncode, 0)
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                staged = tmp / "repo"
+                shutil.copytree(REPO_ROOT, staged, ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
+                with open(staged / "setup_wizard.py", "a", encoding="utf-8") as fh:
+                    fh.write("\ndef broken(:\n    pass\n")
+                r_syn = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        f'source <(sed -n "/^verify_staged_python()/,/^}}/p" "{REPO_ROOT}/update.sh"); verify_staged_python "{staged}"',
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r_syn.returncode, 0)
 
-            state_b = tmp / "state_b"
-            (state_b / "profiles" / "custom1").mkdir(parents=True)
-            (state_b / "profiles" / "custom1" / "cluster_config.json").write_text(json.dumps({"agent_port": 7855}), encoding="utf-8")
-            r_port = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    f'STATE_BASE="{state_b}"; source <(sed -n "/^resolve_active_agent_port()/,/^}}/p" "{REPO_ROOT}/update.sh"); resolve_active_agent_port',
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(r_port.returncode, 0)
-            self.assertEqual(r_port.stdout.strip(), "7855")
+                state_b = tmp / "state_b"
+                (state_b / "profiles" / "custom1").mkdir(parents=True)
+                (state_b / "profiles" / "custom1" / "cluster_config.json").write_text(json.dumps({"agent_port": 7855}), encoding="utf-8")
+                r_port = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        f'STATE_BASE="{state_b}"; source <(sed -n "/^resolve_active_agent_port()/,/^}}/p" "{REPO_ROOT}/update.sh"); resolve_active_agent_port',
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_port.returncode, 0)
+                self.assertEqual(r_port.stdout.strip(), "7855")
 
         # Structural check for Windows parity (not runnable on Linux)
         upd_bat = (REPO_ROOT / "update.bat").read_bytes()
