@@ -193,6 +193,9 @@ fi
 
 echo "[2/4] Removing mcserver CLI & state/data directories..."
 rm -f "$LOCAL_BIN/mcserver"
+XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+rm -f "$XDG_DATA_DIR/icons/hicolor/512x512/apps/passmyworld.png" "$XDG_DATA_DIR/applications/passmyworld.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$XDG_DATA_DIR/applications" 2>/dev/null || true
 rm -rf "$SHARE_BASE" "$STATE_BASE"
 
 echo "[3/4] Cleaning temp files..."

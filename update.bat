@@ -356,6 +356,23 @@ for t in targets:
     New-Item -ItemType Directory -Force -Path $binDir, $scriptsDir | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoLink 'windows\mcserver.ps1') -Destination (Join-Path $scriptsDir 'mcserver.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $repoLink 'windows\mcserver.cmd') -Destination (Join-Path $binDir 'mcserver.cmd') -Force
+    $iconFile = Join-Path $repoLink 'assets\icon.ico'
+    if (Test-Path -LiteralPath $iconFile) {
+        try {
+            $progDir = [Environment]::GetFolderPath('Programs')
+            if ($progDir) {
+                New-Item -ItemType Directory -Force -Path $progDir | Out-Null
+                $wsh = New-Object -ComObject WScript.Shell
+                $lnk = $wsh.CreateShortcut((Join-Path $progDir 'PassMyWorld.lnk'))
+                $lnk.TargetPath = 'cmd.exe'
+                $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"
+                $lnk.WorkingDirectory = $installBase
+                $lnk.IconLocation = "$iconFile,0"
+                $lnk.Description = 'PassMyWorld - Shared Multi-Host Minecraft Server Manager'
+                $lnk.Save()
+            }
+        } catch {}
+    }
     Write-Ok 'Updated CLI files and mcserver wrapper.'
 
     if ($pythonExe) {

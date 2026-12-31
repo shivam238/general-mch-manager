@@ -238,6 +238,13 @@ try {
 
 # 5. Remove mc-host-manager install/state directory & temp leftovers
 Write-Host '[4/5] Deleting mc-host-manager files, pairing keys & temp cache...' -ForegroundColor Cyan
+try {
+    $progDir = [Environment]::GetFolderPath('Programs')
+    if ($progDir) {
+        $lnkPath = Join-Path $progDir 'PassMyWorld.lnk'
+        if (Test-Path -LiteralPath $lnkPath) { Remove-Item -LiteralPath $lnkPath -Force -ErrorAction SilentlyContinue }
+    }
+} catch {}
 if (Test-Path -LiteralPath $installBase) {
     Remove-Item -LiteralPath $installBase -Recurse -Force -ErrorAction SilentlyContinue
     if (-not (Test-Path -LiteralPath $installBase)) {

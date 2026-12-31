@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="PassMyWorld Logo" width="144" />
+</p>
+
 # `passmyworld-cli` — Shared Multi-Host Minecraft Server Manager
 
 Cross-platform (**Linux + Windows 10/11**) multi-host Minecraft Java Edition hosting manager (`mcserver` CLI) with **single-active-host locking**, **verified delta synchronization**, **multi-server profiles**, **fast changes-only pre-sync backups**, and a guided **Setup Wizard**.

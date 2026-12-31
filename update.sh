@@ -446,6 +446,27 @@ install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
 chmod +x "$REPO_INSTALL/update.sh" "$REPO_INSTALL/setup.sh" "$REPO_INSTALL/uninstall.sh" 2>/dev/null || true
 echo "[ OK  ] Updated CLI wrapper: $LOCAL_BIN/mcserver"
 
+XDG_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+ICON_DST_DIR="$XDG_DATA_DIR/icons/hicolor/512x512/apps"
+APPS_DST_DIR="$XDG_DATA_DIR/applications"
+if [[ -f "$REPO_INSTALL/assets/icon.png" ]]; then
+    mkdir -p "$ICON_DST_DIR" "$APPS_DST_DIR"
+    install -m 644 "$REPO_INSTALL/assets/icon.png" "$ICON_DST_DIR/passmyworld.png"
+    cat > "$APPS_DST_DIR/passmyworld.desktop" <<DESKEOF
+[Desktop Entry]
+Type=Application
+Name=PassMyWorld
+GenericName=Multi-Host Minecraft Server Manager
+Comment=Shared Multi-Host Minecraft Server Manager
+Exec=bash -lc '"$LOCAL_BIN/mcserver" status; echo; exec bash'
+Icon=passmyworld
+Terminal=true
+Categories=Game;Utility;
+Keywords=Minecraft;Server;PassMyWorld;Hosting;
+DESKEOF
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS_DST_DIR" 2>/dev/null || true
+fi
+
 if command -v python3 >/dev/null 2>&1 && [[ -f "$REPO_INSTALL/requirements.txt" ]]; then
     if ! python3 -c "import requests, psutil" >/dev/null 2>&1; then
         echo "[UPDATE] Installing Python dependencies..."

@@ -487,6 +487,23 @@ if (-not (Test-Path (Join-Path $repoLink "mc_cli.py"))) {
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.ps1") -Destination (Join-Path $scriptsDir "mcserver.ps1") -Force
 Copy-Item -Path (Join-Path $repoRoot "windows\mcserver.cmd") -Destination (Join-Path $binDir "mcserver.cmd") -Force
 Remove-Item -Force (Join-Path $binDir "mcserver.ps1") -ErrorAction SilentlyContinue
+$iconFile = Join-Path $repoLink "assets\icon.ico"
+if (Test-Path -LiteralPath $iconFile) {
+    try {
+        $progDir = [Environment]::GetFolderPath('Programs')
+        if ($progDir) {
+            New-Item -ItemType Directory -Force -Path $progDir | Out-Null
+            $wsh = New-Object -ComObject WScript.Shell
+            $lnk = $wsh.CreateShortcut((Join-Path $progDir "PassMyWorld.lnk"))
+            $lnk.TargetPath = "cmd.exe"
+            $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"
+            $lnk.WorkingDirectory = $installBase
+            $lnk.IconLocation = "$iconFile,0"
+            $lnk.Description = "PassMyWorld - Shared Multi-Host Minecraft Server Manager"
+            $lnk.Save()
+        }
+    } catch {}
+}
 [System.IO.File]::WriteAllText((Join-Path $installBase "python_path.txt"), $pythonExe, (New-Object System.Text.UTF8Encoding($false)))
 
 $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
