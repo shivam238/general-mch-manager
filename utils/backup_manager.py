@@ -277,9 +277,14 @@ def run_pre_sync_backup(
     server_path = Path(server_dir).expanduser().resolve()
     has_world = any((server_path / d).is_dir() for d in get_world_dirs(server_path))
     has_deletes = bool(plan.get("to_delete") or [])
+    has_overwrites = any(
+        (server_path / str(item.get("path") or "")).exists()
+        for item in (plan.get("to_download") or [])
+        if isinstance(item, dict) and item.get("path")
+    )
     has_changes = bool((plan.get("to_download") or []) or has_deletes)
     mode = resolve_pre_sync_backup_mode(cfg, override=backup_mode)
-    if (not has_world and not has_deletes) or not has_changes or mode == "off":
+    if (not has_world and not has_deletes and not has_overwrites) or not has_changes or mode == "off":
         return None
     keep = int(cfg.get("backup_retention", 10))
     if mode == "full":
@@ -1696,14 +1701,18 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
     if rollback_dir.exists():
         # Reclaim excluded top-level runtime/install directories, salvaged rollback files, & local keys after swap.
         preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json", ".mc-sync-rollback", ".pmw-server.json"}
-        for name in preserve_names:
-            old_item = rollback_dir / name
-            dst_item = server_path / name
-            if (old_item.exists() or old_item.is_symlink()) and not (dst_item.exists() or dst_item.is_symlink()):
-                try:
-                    shutil.move(str(old_item), str(dst_item))
-                except Exception:
-                    pass
+        for old_entry in list(rollback_dir.iterdir()):
+            ename = old_entry.name
+            if ename in preserve_names or (
+                ename.startswith(TAR_EXCLUDE_PREFIXES)
+                and not ename.startswith((".mcserver-restore-", ".mcserver-backup-"))
+            ):
+                dst_item = server_path / ename
+                if (old_entry.exists() or old_entry.is_symlink()) and not (dst_item.exists() or dst_item.is_symlink()):
+                    try:
+                        shutil.move(str(old_entry), str(dst_item))
+                    except Exception:
+                        pass
         _supersede_sync_journals(server_path)
         safe_rmtree(rollback_dir)
 

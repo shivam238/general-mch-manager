@@ -463,16 +463,13 @@ if (( SAME_DIR == 0 )); then
             [[ -z "$COMMIT_FULL_SHA" ]] && COMMIT_FULL_SHA="$(git -C "$REPO_INSTALL" rev-parse HEAD 2>/dev/null || true)"
             [[ -z "$COMMIT_LABEL" ]] && COMMIT_LABEL="$(git -C "$REPO_INSTALL" rev-parse --short HEAD 2>/dev/null || true)"
         else
-            echo "[WARN ] git pull --ff-only failed in $REPO_INSTALL; restoring backup and fetching archive from GitHub..." >&2
+            echo "[FAIL] git pull --ff-only failed in $REPO_INSTALL (local changes, diverged commits, or network error)." >&2
+            echo "       Refusing to overwrite your .git history or local commits with a GitHub archive." >&2
+            echo "       Run 'git -C \"$REPO_INSTALL\" status' to inspect, then retry." >&2
             rm -rf "$REPO_INSTALL" 2>/dev/null || true
             mv "${REPO_INSTALL}.bak" "$REPO_INSTALL" 2>/dev/null || true
             SWAP_PENDING_BACKUP=0
-            fetch_github_archive
-            if [[ -z "$STAGED_SRC" || ! -f "$STAGED_SRC/mc_cli.py" || ! -f "$STAGED_SRC/mc_agent.py" || ! -f "$STAGED_SRC/utils/cluster_state.py" ]]; then
-                echo "[FAIL] Fallback download verification failed; existing install preserved." >&2
-                exit 1
-            fi
-            atomic_swap_repo "$STAGED_SRC"
+            exit 1
         fi
     else
         echo "[UPDATE] Updating installed files atomically: $REPO_INSTALL"

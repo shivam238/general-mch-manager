@@ -197,8 +197,10 @@ def _scan_persistent_stats(root: Path) -> tuple[list[tuple[str, str, int, int]],
                             st = de.stat(follow_symlinks=False)
                             mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
                             cur_files.append((name, de.path, int(st.st_size), mtime_ns))
-                except OSError:
-                    continue
+                except OSError as exc:
+                    if is_excluded_rel(child_parts, is_dir=False) or is_excluded_rel(child_parts, is_dir=True):
+                        continue
+                    raise RuntimeError(f"Unreadable synced entry '{'/'.join(child_parts)}': {exc}") from exc
 
         subdirs.sort(key=lambda x: x[0])
         cur_files.sort(key=lambda x: x[0])

@@ -1344,3 +1344,114 @@ def test_handover_lost_reply_preserves_transfer_grant_and_refreshes_expired(tmp_
     assert ok_r, msg_r
     m_ref.assert_called_once()
     assert seen_grants == [fresh_g]
+
+
+def test_update_sh_preserves_git_repo_and_sync_backup_and_transfer_guards(tmp_path: Path):
+    """Verify: update.sh refuses archive overwrite on failed pull, _scan fails closed, restore preserves prefixes, pre-sync backs up overwrites, transfer-owner requires pinned key."""
+    from utils import backup_manager, sync_manifest
+
+    # 1. update.sh must refuse overwriting a .git repo when git pull --ff-only fails
+    u_txt = (REPO_ROOT / "update.sh").read_text(encoding="utf-8")
+    assert "Refusing to overwrite your .git history" in u_txt
+    pull_block = u_txt.split("git -C \"$REPO_INSTALL\" pull --ff-only", 1)[1].split("\n    else", 1)[0]
+    assert "fetch_github_archive" not in pull_block
+    assert "atomic_swap_repo" not in pull_block
+
+    # 2. _scan_persistent_stats raises on unreadable synced file instead of silently omitting (which causes remote deletion)
+    srv_s = tmp_path / "srv_scan"
+    srv_s.mkdir()
+    secret_f = srv_s / "mods.dat"
+    secret_f.write_bytes(b"KEEP_ME")
+    real_stat = os.DirEntry.stat if hasattr(os, "DirEntry") else None
+    orig_scandir = os.scandir
+
+    class UnreadableEntry:
+        def __init__(self, real):
+            self._r = real
+            self.name = real.name
+            self.path = real.path
+        def is_symlink(self):
+            return False
+        def is_dir(self, follow_symlinks=False):
+            return False
+        def is_file(self, follow_symlinks=False):
+            return True
+        def stat(self, follow_symlinks=False):
+            raise PermissionError("EACCES simulated")
+
+    class FakeScan:
+        def __init__(self, p):
+            self._ctx = orig_scandir(p)
+        def __enter__(self):
+            return [UnreadableEntry(e) for e in self._ctx.__enter__()]
+        def __exit__(self, *a):
+            return self._ctx.__exit__(*a)
+
+    with mock.patch("utils.sync_manifest.os.scandir", side_effect=FakeScan):
+        with pytest.raises(RuntimeError, match="Unreadable synced entry"):
+            sync_manifest._scan_persistent_stats(srv_s)
+    assert real_stat is not None
+
+    # 3. _swap_staged_server_dir preserves TAR_EXCLUDE_PREFIXES items (.mc-host-shared, .mc-backup-old)
+    srv_r = tmp_path / "srv_restore"
+    stage_r = tmp_path / "stage_restore"
+    rb_r = tmp_path / "rb_restore"
+    srv_r.mkdir()
+    stage_r.mkdir()
+    (srv_r / ".mc-host-shared").mkdir()
+    (srv_r / ".mc-host-shared" / "keep.txt").write_bytes(b"SHARED")
+    (srv_r / ".mc-backup-old").mkdir()
+    (srv_r / ".mc-backup-old" / "old.txt").write_bytes(b"OLD_BKP")
+    (stage_r / "server.jar").write_bytes(b"NEW_JAR")
+    backup_manager._swap_staged_server_dir(stage_r, srv_r, rb_r)
+    assert (srv_r / ".mc-host-shared" / "keep.txt").read_bytes() == b"SHARED"
+    assert (srv_r / ".mc-backup-old" / "old.txt").read_bytes() == b"OLD_BKP"
+
+    # 4. run_pre_sync_backup backs up overwritten files even when world/ directory does not exist yet
+    srv_ow = tmp_path / "srv_ow"
+    bkp_ow = tmp_path / "bkp_ow"
+    srv_ow.mkdir()
+    bkp_ow.mkdir()
+    (srv_ow / "server.properties").write_bytes(b"motd=original\n")
+    cfg_ow = {"backups_dir": str(bkp_ow), "pre_sync_backup": "delta", "backup_retention": 5}
+    plan_ow = {"to_download": [{"path": "server.properties", "size": 10, "sha256": "0" * 64}], "to_delete": []}
+    out_arc = backup_manager.run_pre_sync_backup(cfg_ow, srv_ow, plan_ow, transfer_id="tid-ow")
+    assert out_arc is not None and out_arc.is_file()
+
+    # 5. Worker transfer-owner rejects transferring ownership to a member with no pinned Ed25519 key (400)
+    if _node_supports_sqlite():
+        js = r"""
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs";
+let src = fs.readFileSync("cloudflare_worker/worker.js", "utf8");
+src = src.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }');
+const modUrl = "data:text/javascript;base64," + Buffer.from(src).toString("base64");
+const { ClusterLockDO } = await import(modUrl);
+const db = new DatabaseSync(":memory:");
+const sql = { exec(q, ...a) { const s = db.prepare(q); return /^\s*SELECT/i.test(q) ? { toArray: () => s.all(...a) } : (s.run(...a), { toArray: () => [] }); } };
+const d = new ClusterLockDO({ storage: { sql }, blockConcurrencyWhile: (fn) => fn() }, {});
+const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+const pk = Buffer.from(publicKey.export({ type: "spki", format: "der" }).subarray(-32)).toString("base64url");
+function sign(id, act, bs) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomBytes(12).toString("hex");
+  const bh = crypto.createHash("sha256").update(bs).digest("hex");
+  const sig = crypto.sign(null, Buffer.from(`${ts}\n${nonce}\n${id}\nPOST\n${act}\n${bh}`), privateKey);
+  return { "X-MC-Node-Id": id, "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce, "X-MC-Node-PubKey": pk, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url") };
+}
+async function post(act, body, signer = "") {
+  const bs = JSON.stringify(body);
+  const h = { "Content-Type": "application/json", ...(signer ? sign(signer, act, bs) : {}) };
+  const r = await d.fetch(new Request(`https://do.internal/tx/${act}`, { method: "POST", headers: h, body: bs }));
+  return { status: r.status, data: await r.json() };
+}
+await post("register-peer", { node_id: "o1", admins: ["o1"], cluster_owner: "o1", public_key: pk }, "o1");
+await post("register-peer", { node_id: "nokey", endpoints: ["10.0.0.2:7842"] }, "o1");
+const rTx = await post("transfer-owner", { requester_id: "o1", new_owner: "nokey" }, "o1");
+if (rTx.status !== 400) throw new Error(`expected 400 transfer-owner to keyless member, got ${rTx.status}: ${JSON.stringify(rTx)}`);
+console.log("TRANSFER_OWNER_KEY_GUARD_OK");
+"""
+        res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+        assert "TRANSFER_OWNER_KEY_GUARD_OK" in res.stdout

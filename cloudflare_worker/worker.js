@@ -1459,6 +1459,12 @@ export class ClusterLockDO extends DurableObject {
       if (hasAnyMember && !isKnownMember) {
         return jsonResp({ ok: false, msg: `Cannot transfer ownership to unknown member '${newOwner}'` }, 400);
       }
+      if (!Object.prototype.hasOwnProperty.call(knownKeys, newOwner) || !String(knownKeys[newOwner] || "").trim()) {
+        return jsonResp({
+          ok: false,
+          msg: `Cannot transfer ownership to '${newOwner}' without a pinned Ed25519 key`,
+        }, 400);
+      }
       state.cluster_owner = newOwner;
       const adminsList = Array.isArray(state.admins) ? [...state.admins] : [];
       if (!adminsList.includes(newOwner)) adminsList.push(newOwner);
