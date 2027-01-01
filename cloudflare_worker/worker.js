@@ -499,6 +499,9 @@ export class ClusterLockDO extends DurableObject {
       if (!reqId || !body.confirm_peer_offline) {
         return jsonResp({ ok: false, msg: "confirm_peer_offline=true required" }, 400);
       }
+      if (Array.isArray(state.admins) && state.admins.length > 0 && !state.admins.includes(reqId)) {
+        return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      }
       state.epoch = Number(state.epoch || 0) + 1;
       state.owner_id = reqId;
       state.owner_name = reqName;

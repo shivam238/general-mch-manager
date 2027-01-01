@@ -949,17 +949,18 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
         return 1
 
     target_id = str(rest[1]).strip()
-    if not admins:
+    was_legacy_empty = not admins
+    if was_legacy_empty:
         admins = [my_id]
 
     if sub in ("add", "promote"):
         if target_id != my_id and target_id not in peers:
             print(f"[FAIL] Unknown peer '{target_id}'. Add or pair them first.", file=sys.stderr)
             return 1
-        if target_id in admins:
+        if not was_legacy_empty and target_id in admins:
             print(f"[INFO] '{target_id}' is already a cluster admin.")
             return 0
-        new_admins = admins + [target_id]
+        new_admins = admins if (was_legacy_empty and target_id == my_id) else (admins + [target_id])
     else:
         if target_id not in admins:
             print(f"[INFO] '{target_id}' is not an admin.")
@@ -969,6 +970,7 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
             return 1
         new_admins = [a for a in admins if a != target_id]
 
+    prev_admins = c.normalize_admins_list(cfg.get("admins"))
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()
         cur_cfg["admins"] = new_admins
@@ -977,6 +979,13 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
     if c.cloud_configured(cfg):
         ok_ca, msg_ca, _ = c.set_cloud_admins(cfg, new_admins)
         if not ok_ca:
+            if "HTTP 403" in str(msg_ca) or "Admin permission required" in str(msg_ca):
+                with c.cluster_mutex(timeout_seconds=10.0):
+                    rev_cfg = c.load_cluster_config()
+                    rev_cfg["admins"] = prev_admins
+                    c.save_cluster_config(rev_cfg)
+                print(f"[FAIL] Cloud coordinator rejected admin change: {msg_ca}", file=sys.stderr)
+                return 1
             print(f"[WARN] Local admins updated, but Cloud update failed: {msg_ca}")
 
     secret = str(cfg.get("cluster_secret") or "")

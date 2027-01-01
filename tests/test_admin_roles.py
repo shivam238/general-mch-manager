@@ -169,6 +169,19 @@ class AdminRolesTests(unittest.TestCase):
             self.assertEqual(mc_cli.main(["admin", "remove", "friend-linux"]), 0)
             self.assertEqual(load_cluster_config()["admins"], ["creator-linux"])
 
+        # Legacy open cluster (admins=[]) -> `admin add <self>` must persist [my_id]
+        cfg["admins"] = []
+        save_cluster_config(cfg)
+        with mock.patch("utils.cli_pairing._post_to_peers_parallel", return_value=[]):
+            self.assertEqual(mc_cli.main(["admin", "add", "creator-linux"]), 0)
+        self.assertEqual(load_cluster_config()["admins"], ["creator-linux"])
+
+        # Cloud 403 rejection must revert local admins change
+        with mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
+             mock.patch.object(mc_cli, "set_cloud_admins", return_value=(False, "HTTP 403: Admin permission required", {})):
+            self.assertEqual(mc_cli.main(["admin", "add", "friend-linux"]), 1)
+        self.assertEqual(load_cluster_config()["admins"], ["creator-linux"])
+
     def test_peer_api_admins_sync_and_rotate_secret_authorization(self):
         from utils.cluster_api import handle_cluster_post
         from utils.cluster_state import load_cluster_config, save_cluster_config, sign_cluster_headers
@@ -277,6 +290,12 @@ if (r.status !== 400) throw new Error("expected 400 empty admins got " + r.statu
 // 7. Admin host-a can promote host-c (200)
 r = await post("/set-admins", { requester_id: "host-a", admins: ["host-a", "host-c"] });
 if (r.status !== 200 || JSON.stringify(r.data.state.admins) !== '["host-a","host-c"]') throw new Error("promote failed");
+// 8. Non-admin host-b cannot recover ownership on Worker DO (403)
+r = await post("/recover", { requester_id: "host-b", confirm_peer_offline: true });
+if (r.status !== 403) throw new Error("expected 403 recover got " + r.status);
+// 9. Admin host-a can recover ownership on Worker DO (200)
+r = await post("/recover", { requester_id: "host-a", confirm_peer_offline: true });
+if (r.status !== 200) throw new Error("expected 200 admin recover got " + r.status);
 console.log("OK");
 """
         res = subprocess.run([node, "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
