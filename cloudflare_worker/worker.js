@@ -437,6 +437,9 @@ export class ClusterLockDO extends DurableObject {
     if (revokedList.includes(reqId)) return false;
     if (!ownerId && adminsList.length === 0) return true;
     if (ownerId && reqId === ownerId) return true;
+    const isAdmin = adminsList.includes(reqId);
+    const isPeer = Boolean(state.peers && Object.prototype.hasOwnProperty.call(state.peers, reqId));
+    if (!isAdmin && !isPeer) return false;
     const perms = state.member_permissions && Object.prototype.hasOwnProperty.call(state.member_permissions, reqId) ? state.member_permissions[reqId] : null;
     if (perms && Object.prototype.hasOwnProperty.call(perms, "can_host")) {
       return Boolean(perms.can_host);
@@ -664,6 +667,11 @@ export class ClusterLockDO extends DurableObject {
         verifiedEdActor = edActor;
       }
     }
+
+    const rolesActive = Boolean(
+      String(state.cluster_owner || "").trim() ||
+      (Array.isArray(state.admins) && state.admins.length > 0)
+    );
 
     if (action === "pin-manifest") {
       const reqId = String(body.requester_id || "").trim();
@@ -937,6 +945,9 @@ export class ClusterLockDO extends DurableObject {
       const reqName = String(body.requester_name || reqId).trim();
       const expectedEpoch = body.expected_epoch;
       if (!reqId || !isSafeMemberId(reqId)) return jsonResp({ ok: false, msg: "Valid requester_id required" }, 400);
+      if (rolesActive && verifiedEdActor !== reqId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' on acquire` }, 403);
+      }
       if (!this._canHost(state, reqId)) {
         return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${reqId}'`, state }, 403);
       }
@@ -1004,6 +1015,9 @@ export class ClusterLockDO extends DurableObject {
     if (action === "abort-start") {
       const nodeId = String(body.node_id || "").trim();
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (rolesActive && verifiedEdActor !== nodeId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${nodeId}' on abort-start` }, 403);
+      }
       if (state.owner_id !== nodeId || state.mc_state !== "running") {
         return jsonResp({ ok: false, msg: `Cannot abort-start: active owner is ${state.owner_id || "none"} (${state.mc_state})`, state }, 409);
       }
@@ -1038,6 +1052,9 @@ export class ClusterLockDO extends DurableObject {
       const expectedEpoch = body.expected_epoch;
       if (!nodeId || !isSafeMemberId(nodeId) || !VALID_HEX64_RE.test(manifestSha)) {
         return jsonResp({ ok: false, msg: "Valid node_id and 64-hex manifest_sha256 required" }, 400);
+      }
+      if (rolesActive && verifiedEdActor !== nodeId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${nodeId}' on mark-synced` }, 403);
       }
       if (!this._canHost(state, nodeId) && !(state.owner_id === nodeId && state.mc_state === "running")) {
         return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${nodeId}'`, state }, 403);
@@ -1093,6 +1110,9 @@ export class ClusterLockDO extends DurableObject {
     if (action === "mark-stopped") {
       const nodeId = String(body.node_id || "").trim();
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (rolesActive && verifiedEdActor !== nodeId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${nodeId}' on mark-stopped` }, 403);
+      }
       if (state.owner_id && state.owner_id !== nodeId) {
         return jsonResp({ ok: false, msg: `Not owner (${state.owner_id})`, state }, 409);
       }
@@ -1110,6 +1130,9 @@ export class ClusterLockDO extends DurableObject {
       const fromOwner = String(body.from_owner_id || "").trim();
       const expectedEpoch = body.expected_epoch;
       if (!newId || !isSafeMemberId(newId)) return jsonResp({ ok: false, msg: "Valid new_owner_id required" }, 400);
+      if (rolesActive && verifiedEdActor !== newId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${newId}' on commit-transfer` }, 403);
+      }
       if (!this._canHost(state, newId)) {
         return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${newId}'`, state }, 403);
       }
@@ -1179,6 +1202,12 @@ export class ClusterLockDO extends DurableObject {
       const revokedList = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
       const ownerIdRevCheck = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsRevCheck = Array.isArray(state.admins) ? state.admins : [];
+      const hasRolesReg = Boolean(ownerIdRevCheck || adminsRevCheck.length > 0);
+      const isExistingMember = Boolean(
+        (state.peers && Object.prototype.hasOwnProperty.call(state.peers, nodeId)) ||
+        (ownerIdRevCheck && nodeId === ownerIdRevCheck) ||
+        adminsRevCheck.includes(nodeId)
+      );
       const verifiedCaller = verifiedEdActor;
       const adminApprovedReadd = Boolean(
         verifiedCaller &&
@@ -1187,6 +1216,51 @@ export class ClusterLockDO extends DurableObject {
       );
       if (revokedList.includes(nodeId) && !adminApprovedReadd) {
         return jsonResp({ ok: false, msg: `Member '${nodeId}' was revoked; a verified admin must re-invite before re-registering` }, 403);
+      }
+      let consumeInviteKey = "";
+      let consumeInviteExp = 0;
+      if (hasRolesReg && !isExistingMember && !adminApprovedReadd) {
+        const grant = body.invite_grant && typeof body.invite_grant === "object" && !Array.isArray(body.invite_grant) ? body.invite_grant : null;
+        if (!grant) {
+          return jsonResp({ ok: false, msg: "New member registration requires an admin-signed invite grant or verified admin approval" }, 403);
+        }
+        const gId = String(grant.grant_id || "").trim();
+        const gCluster = String(grant.cluster_id || "").trim();
+        const gIssuer = String(grant.issuer_id || "").trim();
+        const gTarget = String(grant.target_node_id || "").trim();
+        const gExp = grant.exp;
+        const gSig = String(grant.sig || "").trim();
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (!/^[A-Za-z0-9_-]{8,64}$/.test(gId) || gCluster !== clusterId || !gIssuer || !isSafeMemberId(gIssuer) || !gSig) {
+          return jsonResp({ ok: false, msg: "Invalid invite grant" }, 403);
+        }
+        if (gTarget && gTarget !== nodeId) {
+          return jsonResp({ ok: false, msg: `Invite grant is bound to '${gTarget}', not '${nodeId}'` }, 403);
+        }
+        if (typeof gExp !== "number" || !Number.isInteger(gExp) || gExp < nowSec || gExp > nowSec + 604800) {
+          return jsonResp({ ok: false, msg: "Invite grant expired or invalid expiry" }, 403);
+        }
+        if (revokedList.includes(gIssuer) || (gIssuer !== ownerIdRevCheck && !adminsRevCheck.includes(gIssuer))) {
+          return jsonResp({ ok: false, msg: `Invite grant issuer '${gIssuer}' is not an active admin` }, 403);
+        }
+        const issuerPk = state.public_keys && Object.prototype.hasOwnProperty.call(state.public_keys, gIssuer)
+          ? String(state.public_keys[gIssuer] || "").trim()
+          : "";
+        if (!issuerPk) {
+          return jsonResp({ ok: false, msg: `Invite grant issuer '${gIssuer}' has no pinned Ed25519 key` }, 403);
+        }
+        const invKey = `invite:${gId}`;
+        const usedInv = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", invKey).toArray();
+        if (usedInv.length > 0) {
+          return jsonResp({ ok: false, msg: "Invite grant has already been used" }, 403);
+        }
+        const invCanonical = `INVITE\n${gCluster}\n${gIssuer}\n${gTarget}\n${gId}\n${gExp}`;
+        const invValid = await verifyEd25519(issuerPk, gSig, invCanonical);
+        if (!invValid) {
+          return jsonResp({ ok: false, msg: "Invalid invite grant signature" }, 403);
+        }
+        consumeInviteKey = invKey;
+        consumeInviteExp = gExp + 5;
       }
       if (revokedList.includes(nodeId) && adminApprovedReadd) {
         state.revoked_peers = revokedList.filter((x) => x !== nodeId);
@@ -1214,6 +1288,9 @@ export class ClusterLockDO extends DurableObject {
         if (!hasRoles || (callerIsAdmin && !targetIsPrivileged)) {
           allowedPk = reqPk;
         }
+      }
+      if (consumeInviteKey) {
+        this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", consumeInviteKey, consumeInviteExp);
       }
       this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "", allowedPk);
       if (Array.isArray(body.admins) && (!Array.isArray(state.admins) || state.admins.length === 0)) {
@@ -1406,6 +1483,9 @@ export class ClusterLockDO extends DurableObject {
       const safeTtlSec = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 1200;
       const ttlMs = Math.max(15000, Math.min(1800000, safeTtlSec * 1000));
       if (!reqId || !isSafeMemberId(reqId)) return jsonResp({ ok: false, msg: "Valid requester_id required" }, 400);
+      if (rolesActive && verifiedEdActor !== reqId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' on reserve` }, 403);
+      }
       if (phase === "cleanup") {
         if (!this._canCleanup(state, reqId)) {
           return jsonResp({ ok: false, msg: `Cleanup permission ('can_cleanup') required for '${reqId}'`, state }, 403);

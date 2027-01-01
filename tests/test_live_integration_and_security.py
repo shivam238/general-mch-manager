@@ -533,9 +533,10 @@ def test_cloudflare_worker_sqlite_do_persistence_and_adversarial_inputs(tmp_path
             hdrs.update(sign_worker_headers(nid, action, raw_b, ed25519_seed=kp_seed))
         return {"method": method, "url": f"https://worker.test{path}", "headers": hdrs, "body": raw_b.decode("utf-8")}
 
+    inv_b = ed25519.sign_invite_grant(seed_a, cluster_id="alpha", issuer_id="node-a", target_node_id="node-b")
     requests_plan = {
         "reg_a": build_signed_req("POST", "alpha", "register-peer", {"node_id": "node-a", "node_name": "Alpha", "endpoints": ["100.64.0.1:7842"], "cluster_owner": "node-a", "admins": ["node-a"], "public_key": pub_a}, signer=("node-a", seed_a)),
-        "reg_b": build_signed_req("POST", "alpha", "register-peer", {"node_id": "node-b", "node_name": "Beta", "endpoints": ["100.64.0.2:7842"], "public_key": pub_b}, signer=("node-b", seed_b)),
+        "reg_b": build_signed_req("POST", "alpha", "register-peer", {"node_id": "node-b", "node_name": "Beta", "endpoints": ["100.64.0.2:7842"], "public_key": pub_b, "invite_grant": inv_b}, signer=("node-b", seed_b)),
         "acq_a": build_signed_req("POST", "alpha", "acquire", {"requester_id": "node-a", "requester_name": "Alpha"}, signer=("node-a", seed_a)),
         "acq_b_conflict": build_signed_req("POST", "alpha", "acquire", {"requester_id": "node-b", "requester_name": "Beta"}, signer=("node-b", seed_b)),
         "spoof_a_with_b_key": build_signed_req("POST", "alpha", "acquire", {"requester_id": "node-a", "requester_name": "Attacker"}, signer=("node-b", seed_b)),

@@ -593,7 +593,8 @@ class AdminRolesTests(unittest.TestCase):
         b_reg_alex = json.dumps({"node_id": "alex", "node_name": "Alex", "admins": ["alex"], "cluster_owner": "alex", "public_key": pk_alex_b64}).encode("utf-8")
         hdr_reg_alex = sign_worker_headers("alex", "register-peer", b_reg_alex, ed25519_seed=sk_alex)
 
-        b_reg_sam = json.dumps({"node_id": "sam", "node_name": "Sam", "public_key": pk_sam_b64}).encode("utf-8")
+        sam_grant = ed25519.sign_invite_grant(sk_alex, cluster_id="c1", issuer_id="alex", target_node_id="sam")
+        b_reg_sam = json.dumps({"node_id": "sam", "node_name": "Sam", "public_key": pk_sam_b64, "invite_grant": sam_grant}).encode("utf-8")
         hdr_reg_sam = sign_worker_headers("sam", "register-peer", b_reg_sam, ed25519_seed=sk_sam)
 
         b_do_take = json.dumps({"requester_id": "alex", "new_owner": "sam"}).encode("utf-8")
@@ -691,7 +692,8 @@ console.log("PART1_OK");
             **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/register-peer", w_body_reg),
             **sign_worker_headers("alex", "register-peer", w_body_reg, ed25519_seed=sk_alex),
         }
-        w_body_reg_sam = json.dumps({"node_id": "sam", "node_name": "Sam", "public_key": pk_sam_b64}).encode("utf-8")
+        w_sam_grant = ed25519.sign_invite_grant(sk_alex, cluster_id="c1", issuer_id="alex", target_node_id="sam")
+        w_body_reg_sam = json.dumps({"node_id": "sam", "node_name": "Sam", "public_key": pk_sam_b64, "invite_grant": w_sam_grant}).encode("utf-8")
         w_hdrs_reg_sam = {
             **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/register-peer", w_body_reg_sam),
             **sign_worker_headers("sam", "register-peer", w_body_reg_sam, ed25519_seed=sk_sam),
@@ -847,6 +849,7 @@ const patched = src.replace(/^import\s+.*from\s+["']cloudflare:workers["'];\s*$/
 const modUrl = "data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64");
 const { ClusterLockDO } = await import(modUrl);
 let saved = null;
+const seen = new Map();
 const fakeCtx = {
   blockConcurrencyWhile: (fn) => fn(),
   storage: {
@@ -854,6 +857,8 @@ const fakeCtx = {
       exec: (sql, ...args) => {
         if (sql.startsWith("SELECT payload")) return { toArray: () => saved ? [{ payload: saved }] : [] };
         if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+        if (sql.startsWith("SELECT 1 FROM seen_nonces")) return { toArray: () => seen.has(args[0]) ? [{ 1: 1 }] : [] };
+        if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
         return { toArray: () => [] };
       }
     }
@@ -870,6 +875,12 @@ function getKey(id) {
     };
   }
   return keys[id];
+}
+function mkInvite(issuerId, targetId = "") {
+  const gid = crypto.randomBytes(12).toString("hex");
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const sig = crypto.sign(null, Buffer.from(`INVITE\nc1\n${issuerId}\n${targetId}\n${gid}\n${exp}`), getKey(issuerId).sk);
+  return { grant_id: gid, cluster_id: "c1", issuer_id: issuerId, target_node_id: targetId, exp, sig: Buffer.from(sig).toString("base64url") };
 }
 async function post(path, body, signerId = "") {
   const bs = JSON.stringify(body);
@@ -890,9 +901,9 @@ async function post(path, body, signerId = "") {
 // 1. Register host-a with admins=["host-a"] and Ed25519 key
 let r = await post("/register-peer", { node_id: "host-a", name: "A", admins: ["host-a"], public_key: getKey("host-a").pk }, "host-a");
 if (r.status !== 200 || JSON.stringify(r.data.state.admins) !== '["host-a"]') throw new Error("reg a failed: " + JSON.stringify(r));
-// 2. Register host-b and host-c with Ed25519 keys
-await post("/register-peer", { node_id: "host-b", name: "B", public_key: getKey("host-b").pk }, "host-b");
-await post("/register-peer", { node_id: "host-c", name: "C", public_key: getKey("host-c").pk }, "host-c");
+// 2. Register host-b and host-c with owner-signed invite grants and Ed25519 keys
+await post("/register-peer", { node_id: "host-b", name: "B", public_key: getKey("host-b").pk, invite_grant: mkInvite("host-a", "host-b") }, "host-b");
+await post("/register-peer", { node_id: "host-c", name: "C", public_key: getKey("host-c").pk, invite_grant: mkInvite("host-a", "host-c") }, "host-c");
 // 3. Non-admin host-b cannot set-admins (403)
 r = await post("/set-admins", { requester_id: "host-b", admins: ["host-a", "host-b"] });
 if (r.status !== 403) throw new Error("expected 403 set-admins got " + r.status);
@@ -915,7 +926,7 @@ if (r.status !== 403) throw new Error("expected 403 recover got " + r.status);
 r = await post("/recover", { requester_id: "host-a", confirm_peer_offline: true });
 if (r.status !== 200) throw new Error("expected 200 admin recover got " + r.status);
 // 10. Non-owner admin host-c cannot set-admins or transfer-owner (403), CAN set-permissions on non-admin
-r = await post("/register-peer", { node_id: "host-d", name: "D", public_key: getKey("host-d").pk }, "host-d");
+r = await post("/register-peer", { node_id: "host-d", name: "D", public_key: getKey("host-d").pk, invite_grant: mkInvite("host-a", "host-d") }, "host-d");
 r = await post("/set-admins", { requester_id: "host-c", admins: ["host-a", "host-c", "host-d"] });
 if (r.status !== 403) throw new Error("expected 403 non-owner set-admins got " + r.status);
 r = await post("/transfer-owner", { requester_id: "host-c", new_owner: "host-c" });
@@ -931,7 +942,7 @@ if (r.status !== 200) throw new Error("owner restrict admin failed " + r.status)
 r = await post("/recover", { requester_id: "host-c", confirm_peer_offline: true });
 if (r.status !== 403) throw new Error("expected 403 restricted admin recover got " + r.status);
 // 13. Non-owner admin host-c CANNOT modify another admin host-e's permissions (403)
-await post("/register-peer", { node_id: "host-e", name: "E", public_key: getKey("host-e").pk }, "host-e");
+await post("/register-peer", { node_id: "host-e", name: "E", public_key: getKey("host-e").pk, invite_grant: mkInvite("host-a", "host-e") }, "host-e");
 await post("/set-admins", { requester_id: "host-a", admins: ["host-a", "host-c", "host-e"] });
 r = await post("/set-permissions", { requester_id: "host-c", target_id: "host-e", permissions: { can_recover: false } });
 if (r.status !== 403) throw new Error("expected 403 admin-vs-admin set-permissions got " + r.status);

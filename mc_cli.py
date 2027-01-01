@@ -69,6 +69,7 @@ from utils.cli_pairing import (
     cmd_peers,
     cmd_perms,
     cmd_rotate_secret,
+    cmd_trust_key,
 )
 from utils.cli_status import (
     _agent_alive_dir,
@@ -597,6 +598,10 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         return cmd_pair_init(cfg, p.parse_args(rest))
     if cmd == "peers":
         return cmd_peers(cfg)
+    if cmd == "trust-owner":
+        return cmd_trust_key(cfg, rest, owner_default=True)
+    if cmd in ("trust-key", "peer-trust"):
+        return cmd_trust_key(cfg, rest, owner_default=False)
     if cmd == "peer-add":
         p = argparse.ArgumentParser()
         p.add_argument("--id", required=True)

@@ -126,6 +126,56 @@ def b64u_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode((s + pad).encode("ascii"))
 
 
+def normalize_public_key_b64u(pub_b64u: str) -> str:
+    """Validate and canonicalize a base64url-encoded 32-byte Ed25519 public key."""
+    try:
+        raw = b64u_decode(pub_b64u)
+    except Exception as exc:
+        raise ValueError("Invalid base64url Ed25519 public key") from exc
+    if len(raw) != 32 or _decodepoint(raw) is None:
+        raise ValueError("Expected a valid 32-byte Ed25519 public key")
+    return b64u_encode(raw)
+
+
+def public_key_fingerprint(pub_b64u: str) -> str:
+    """Return a short deterministic SHA-256 hex fingerprint (16 chars) for an Ed25519 public key."""
+    raw = b64u_decode(pub_b64u)
+    if len(raw) != 32:
+        return ""
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def sign_invite_grant(
+    seed: bytes,
+    *,
+    cluster_id: str,
+    issuer_id: str,
+    target_node_id: str = "",
+    ttl_s: int = 86400,
+    grant_id: str = "",
+    now_ts: int | None = None,
+) -> dict[str, object]:
+    """Mint an Ed25519-signed one-time invite grant authorizing a new member to register."""
+    import time
+
+    cid = str(cluster_id or "").strip()
+    issuer = str(issuer_id or "").strip()
+    target = str(target_node_id or "").strip()
+    gid = str(grant_id or "").strip() or secrets.token_hex(12)
+    cur = int(time.time() if now_ts is None else now_ts)
+    exp = cur + max(60, min(604800, int(ttl_s)))
+    canonical = f"INVITE\n{cid}\n{issuer}\n{target}\n{gid}\n{exp}".encode("utf-8")
+    sig_b64 = b64u_encode(sign(seed, canonical))
+    return {
+        "grant_id": gid,
+        "cluster_id": cid,
+        "issuer_id": issuer,
+        "target_node_id": target,
+        "exp": exp,
+        "sig": sig_b64,
+    }
+
+
 def generate_keypair() -> tuple[bytes, bytes]:
     """Return (seed_32_bytes, public_key_32_bytes)."""
     seed = secrets.token_bytes(32)

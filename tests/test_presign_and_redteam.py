@@ -461,7 +461,8 @@ def test_presigned_worker_end_to_end_push_pull_cleanup_and_restart(monkeypatch, 
             "public_key": pub_b,
         }
         (state_b / "cluster_config.json").write_text(json.dumps(cfg_b), encoding="utf-8")
-        ok_reg_b, msg_reg_b, _ = cloud_sync.register_cloud_peer(cfg_b, node_id="node-b", node_name="NodeB")
+        inv_b = ed25519.sign_invite_grant(seed_a, cluster_id="alpha", issuer_id="node-a", target_node_id="node-b")
+        ok_reg_b, msg_reg_b, _ = cloud_sync.register_cloud_peer(cfg_b, node_id="node-b", node_name="NodeB", invite_grant=inv_b)
         assert ok_reg_b, msg_reg_b
         ok_pull, msg_pull = cloud_sync.pull_server_from_cloud(cfg_b, manifest_sha256=st_p2["manifest_sha256"])
         assert ok_pull, msg_pull
@@ -518,7 +519,8 @@ def test_presign_security_matrix_authorization_scope_expiry_revocation_and_no_do
 
         # Register A (owner) and B (member)
         assert post_worker("/v1/cluster/alpha/register-peer", {"node_id": "node-a", "cluster_owner": "node-a", "admins": ["node-a"], "public_key": pub_a}, actor="node-a", seed=seed_a, action="register-peer")[0] == 200
-        assert post_worker("/v1/cluster/alpha/register-peer", {"node_id": "node-b", "public_key": pub_b}, actor="node-b", seed=seed_b, action="register-peer")[0] == 200
+        inv_b2 = ed25519.sign_invite_grant(seed_a, cluster_id="alpha", issuer_id="node-a", target_node_id="node-b")
+        assert post_worker("/v1/cluster/alpha/register-peer", {"node_id": "node-b", "public_key": pub_b, "invite_grant": inv_b2}, actor="node-b", seed=seed_b, action="register-peer")[0] == 200
 
         valid_obj = "objects/" + ("a" * 64)
         active_man_sha = "b" * 64

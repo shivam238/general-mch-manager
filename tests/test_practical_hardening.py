@@ -227,7 +227,8 @@ srv.listen(Number(process.argv[3]), "127.0.0.1");
         monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_a))
         assert cloud_sync.register_cloud_peer(cfg_a, node_id="owner-a", node_name="OwnerA")[0]
         monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_b))
-        assert cloud_sync.register_cloud_peer(cfg_b, node_id="host-b", node_name="HostB")[0]
+        inv_b = ed25519.sign_invite_grant(seed_a, cluster_id="alpha", issuer_id="owner-a", target_node_id="host-b")
+        assert cloud_sync.register_cloud_peer(cfg_b, node_id="host-b", node_name="HostB", invite_grant=inv_b)[0]
 
         # Push V1 and pin as Owner
         monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_a))

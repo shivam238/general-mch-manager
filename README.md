@@ -191,7 +191,7 @@ PassMyWorld is made for small groups who trust each other.
 > - **Invite tokens are sensitive.** In **Presigned Cloud mode** (`cloud_auth_mode: "presign"`), invite tokens omit S3/Azure/DuckDNS secrets and the Cloudflare Worker issues short-lived (`<= 300s`), path- and lease-scoped URLs; in **Legacy Cloud mode**, invite tokens include shared storage credentials.
 > - **Use Tailscale for peer-to-peer.** Direct sync is plain HTTP, so don't expose it publicly.
 
-Requests are HMAC-signed with replay protection, cluster/Worker actions use per-node Ed25519 signatures, handover manifests are signed with the request nonce, and local control routes require a private token.
+Requests are HMAC-signed with replay protection, cluster/Worker actions (including handover and lock routes) require pinned per-node Ed25519 signatures when roles are enabled, handover manifests are signed with the request nonce, and local control routes require a private token. Upgrading an older cluster? See the Ed25519 key-pinning steps (`mcserver trust-owner` / `mcserver trust-key`) in [GUIDE.md](GUIDE.md#upgrading-an-existing-cluster-ed25519-key-pinning).
 
 ---
 

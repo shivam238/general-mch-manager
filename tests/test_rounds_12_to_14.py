@@ -498,3 +498,433 @@ console.log("WORKER_UNPINNED_BLOCK_OK");
     res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
     assert "WORKER_UNPINNED_BLOCK_OK" in res.stdout
+
+
+def test_handover_can_host_bypass_blocked_and_trust_owner_pins(tmp_path: Path, monkeypatch, capsys):
+    """Handover rejects unpinned/ghost/empty identities when roles are active; trust-owner pins cleanly."""
+    import mc_cli
+    from utils import cluster_api, cluster_state
+
+    st_dir = tmp_path / "state"
+    st_dir.mkdir(parents=True)
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_dir))
+    monkeypatch.setenv("MC_BASE_STATE_DIR", str(tmp_path / "base"))
+
+    secret = "h" * 48
+    sk_alex, pk_alex = ed25519.generate_keypair()
+    sk_sam, pk_sam = ed25519.generate_keypair()
+    pk_alex_b64 = ed25519.b64u_encode(pk_alex)
+    pk_sam_b64 = ed25519.b64u_encode(pk_sam)
+
+    cfg = {
+        "enabled": True,
+        "cluster_id": "ho-pin-test",
+        "node_id": "host-srv",
+        "node_name": "HostSrv",
+        "cluster_owner": "alex",
+        "admins": ["alex"],
+        "member_permissions": {"sam": {"can_host": False}},
+        "cluster_secret": secret,
+        "server_dir": str(tmp_path / "srv"),
+        "backups_dir": str(tmp_path / "bkps"),
+        "peers": {
+            "alex": {"name": "Alex", "endpoints": ["10.0.0.1:7842"], "port": 7842},
+            "sam": {"name": "Sam", "endpoints": ["10.0.0.2:7842"], "port": 7842, "public_key": pk_sam_b64},
+        },
+    }
+    cluster_state.save_cluster_config(cfg)
+
+    class FakeHandler:
+        def __init__(self, headers, raw_body):
+            self.headers = headers
+            self.raw_body = raw_body
+            self.resp = None
+
+    monkeypatch.setattr(cluster_api, "_send_json", lambda h, obj, code=200: setattr(h, "resp", (code, obj)))
+    monkeypatch.setattr(cluster_api, "_read_raw_body", lambda h: h.raw_body)
+    monkeypatch.setattr(cluster_api, "_verify_cluster_auth", lambda *_a, **_kw: (True, cluster_state.load_cluster_config()))
+
+    # Restricted sam, unpinned alex, unknown ghost, and empty identity ALL rejected 403 across handover routes
+    for path in ("/v1/cluster/handover/prepare", "/v1/cluster/handover/commit", "/v1/cluster/handover/abort"):
+        for actor, seed, payload in (
+            ("sam", sk_sam, {"requester_id": "sam"}),
+            ("alex", None, {"requester_id": "alex"}),
+            ("ghost", None, {"requester_id": "ghost"}),
+            ("", None, {}),
+        ):
+            raw = json.dumps(payload).encode("utf-8")
+            hdrs = sign_cluster_headers(secret, "POST", path, raw, sender_id=actor, ed25519_seed=seed)
+            h = FakeHandler(hdrs, raw)
+            assert cluster_api.handle_cluster_post(h, path, None)
+            assert h.resp[0] == 403, (path, actor, h.resp)
+
+    # `mcserver trust-owner` (no args) displays own key + owner UNPINNED status
+    assert mc_cli.main(["trust-owner"]) == 0
+    out0 = capsys.readouterr().out
+    assert "Your Ed25519 Key:" in out0
+    assert "UNPINNED" in out0
+
+    # Invalid keys, self, and reserved prototype IDs rejected cleanly
+    assert mc_cli.main(["trust-owner", "not-a-valid-key"]) == 1
+    assert mc_cli.main(["trust-owner", "host-srv", pk_alex_b64]) == 1
+    assert mc_cli.main(["trust-key", "constructor", pk_alex_b64]) == 1
+    assert mc_cli.main(["trust-key", "__proto__", pk_alex_b64]) == 1
+
+    # Single-arg `trust-owner <pk>` pins Cluster Owner 'alex' and preserves endpoints
+    assert mc_cli.main(["trust-owner", pk_alex_b64]) == 0
+    updated = cluster_state.load_cluster_config()
+    assert updated["peers"]["alex"]["public_key"] == pk_alex_b64
+    assert updated["peers"]["alex"]["endpoints"] == ["10.0.0.1:7842"]
+
+    # Refuses silent overwrite with different key unless --replace is passed
+    _, pk_other = ed25519.generate_keypair()
+    pk_other_b64 = ed25519.b64u_encode(pk_other)
+    assert mc_cli.main(["trust-owner", pk_other_b64]) == 1
+    assert cluster_state.load_cluster_config()["peers"]["alex"]["public_key"] == pk_alex_b64
+    assert mc_cli.main(["trust-owner", pk_other_b64, "--replace"]) == 0
+    assert cluster_state.load_cluster_config()["peers"]["alex"]["public_key"] == pk_other_b64
+    # Restore alex's real key and verify signed handover caller now passes
+    assert mc_cli.main(["trust-owner", pk_alex_b64, "--replace"]) == 0
+
+    raw_ok = json.dumps({"requester_id": "alex"}).encode("utf-8")
+    h_ok = FakeHandler(
+        sign_cluster_headers(secret, "POST", "/v1/cluster/handover/prepare", raw_ok, sender_id="alex", ed25519_seed=sk_alex),
+        raw_ok,
+    )
+    ok_ho, _ = cluster_api._verify_handover_caller(h_ok, "/v1/cluster/handover/prepare", raw_ok, {"requester_id": "alex"})
+    assert ok_ho is True
+
+    # `mcserver peers` displays self key + fingerprint + peer pin status
+    capsys.readouterr()
+    assert mc_cli.main(["peers"]) == 0
+    out_peers = capsys.readouterr().out
+    assert "Ed25519 key:" in out_peers
+    assert ed25519.public_key_fingerprint(pk_alex_b64) in out_peers
+    assert "[OWNER]" in out_peers
+
+    # `mcserver trust-key <member> <pk>` pins a non-owner member cleanly
+    _, pk_new = ed25519.generate_keypair()
+    pk_new_b64 = ed25519.b64u_encode(pk_new)
+    assert mc_cli.main(["trust-key", "carol", pk_new_b64]) == 0
+    assert cluster_state.load_cluster_config()["peers"]["carol"]["public_key"] == pk_new_b64
+
+
+@pytest.mark.skipif(not _node_supports_sqlite(), reason="node:sqlite not supported in current Node.js runtime")
+def test_worker_can_host_unpinned_and_ghost_blocked():
+    """Worker lock/sync routes reject unpinned, ghost, and unsigned identities when roles are active."""
+    js = r"""
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs";
+
+let src = fs.readFileSync("cloudflare_worker/worker.js", "utf8");
+src = src.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }');
+const modUrl = "data:text/javascript;base64," + Buffer.from(src).toString("base64");
+const { ClusterLockDO } = await import(modUrl);
+
+const db = new DatabaseSync(":memory:");
+const sql = {
+  exec(q, ...args) {
+    const stmt = db.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => stmt.all(...args) };
+    stmt.run(...args);
+    return { toArray: () => [] };
+  }
+};
+const d = new ClusterLockDO({ storage: { sql }, blockConcurrencyWhile: (fn) => fn() }, {});
+function mkKey() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  return { sk: privateKey, pk: Buffer.from(publicKey.export({ type: "spki", format: "der" }).subarray(-32)).toString("base64url") };
+}
+function sign(id, action, bodyStr, key) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomBytes(12).toString("hex");
+  const bh = crypto.createHash("sha256").update(bodyStr).digest("hex");
+  const sig = crypto.sign(null, Buffer.from(`${ts}\n${nonce}\n${id}\nPOST\n${action}\n${bh}`), key.sk);
+  return { "X-MC-Node-Id": id, "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce, "X-MC-Node-PubKey": key.pk, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url") };
+}
+async function post(action, body, hdrs = {}) {
+  const r = await d.fetch(new Request(`https://do.internal/wpin/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...hdrs },
+    body: JSON.stringify(body),
+  }));
+  return { status: r.status, data: await r.json() };
+}
+const kSam = mkKey();
+const kBob = mkKey();
+// Legacy unpinned owner alex + pinned sam (can_host=false) + pinned bob (can_host=true)
+await post("register-peer", { node_id: "alex", endpoints: ["10.0.0.1:7842"] });
+let b = { node_id: "sam", endpoints: ["10.0.0.2:7842"], public_key: kSam.pk };
+await post("register-peer", b, sign("sam", "register-peer", JSON.stringify(b), kSam));
+b = { node_id: "bob", endpoints: ["10.0.0.3:7842"], public_key: kBob.pk };
+await post("register-peer", b, sign("bob", "register-peer", JSON.stringify(b), kBob));
+await post("set-admins", { requester_id: "alex", admins: ["alex"] });
+
+// Unpinned 'alex' & unknown 'ghost' MUST return 403 on all lock/sync routes
+for (const actor of ["alex", "ghost"]) {
+  for (const [act, body] of [
+    ["acquire", { requester_id: actor }],
+    ["reserve", { requester_id: actor, phase: "starting" }],
+    ["reserve", { requester_id: actor, phase: "pushing" }],
+    ["mark-synced", { node_id: actor, manifest_sha256: "a".repeat(64) }],
+    ["commit-transfer", { new_owner_id: actor }],
+    ["abort-start", { node_id: actor }],
+    ["mark-stopped", { node_id: actor }],
+  ]) {
+    const res = await post(act, body);
+    if (res.status !== 403) throw new Error(`expected 403 unpinned/ghost ${actor} ${act}, got ${res.status}`);
+  }
+}
+
+// Pinned 'bob' CAN acquire -> mark-synced -> reserve -> commit-transfer cleanly (200)
+b = { requester_id: "bob" };
+if ((await post("acquire", b, sign("bob", "acquire", JSON.stringify(b), kBob))).status !== 200) throw new Error("bob acquire failed");
+b = { node_id: "bob" };
+if ((await post("mark-stopped", b, sign("bob", "mark-stopped", JSON.stringify(b), kBob))).status !== 200) throw new Error("bob mark-stopped failed");
+b = { node_id: "bob", manifest_sha256: "b".repeat(64) };
+if ((await post("mark-synced", b, sign("bob", "mark-synced", JSON.stringify(b), kBob))).status !== 200) throw new Error("bob mark-synced failed");
+b = { requester_id: "bob", phase: "starting", lease_id: "l-bob" };
+if ((await post("reserve", b, sign("bob", "reserve", JSON.stringify(b), kBob))).status !== 200) throw new Error("bob reserve failed");
+b = { new_owner_id: "bob" };
+if ((await post("commit-transfer", b, sign("bob", "commit-transfer", JSON.stringify(b), kBob))).status !== 200) throw new Error("bob commit-transfer failed");
+console.log("WORKER_CAN_HOST_PIN_OK");
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert "WORKER_CAN_HOST_PIN_OK" in res.stdout
+
+
+@pytest.mark.skipif(not _node_supports_sqlite(), reason="node:sqlite not supported in current Node.js runtime")
+def test_kicked_member_cannot_rejoin_under_new_id_and_invite_grant_matrix(tmp_path: Path, monkeypatch):
+    """Kicked member with old CLUSTER_SECRET cannot rejoin as a new ID; one-time signed invite grants work cleanly."""
+    import base64
+    import re
+    import mc_cli
+    from utils import cluster_state
+
+    # 1. Verify Worker DO blocks friend-again, forged/expired/wrong-target/replayed grants, and default-deny _canHost
+    js = r"""
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs";
+
+let src = fs.readFileSync("cloudflare_worker/worker.js", "utf8");
+src = src.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }');
+const modUrl = "data:text/javascript;base64," + Buffer.from(src).toString("base64");
+const { ClusterLockDO } = await import(modUrl);
+
+const db = new DatabaseSync(":memory:");
+const sql = {
+  exec(q, ...args) {
+    const stmt = db.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => stmt.all(...args) };
+    stmt.run(...args);
+    return { toArray: () => [] };
+  }
+};
+const d = new ClusterLockDO({ storage: { sql }, blockConcurrencyWhile: (fn) => fn() }, {});
+function mkKey() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  return { sk: privateKey, pk: Buffer.from(publicKey.export({ type: "spki", format: "der" }).subarray(-32)).toString("base64url") };
+}
+function signReq(id, action, bodyStr, key) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomBytes(12).toString("hex");
+  const bh = crypto.createHash("sha256").update(bodyStr).digest("hex");
+  const sig = crypto.sign(null, Buffer.from(`${ts}\n${nonce}\n${id}\nPOST\n${action}\n${bh}`), key.sk);
+  return { "X-MC-Node-Id": id, "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce, "X-MC-Node-PubKey": key.pk, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url") };
+}
+function mkGrant(issuerId, issuerKey, { clusterId = "c1", targetId = "", expOffset = 3600, gid = "" } = {}) {
+  const grantId = gid || crypto.randomBytes(12).toString("hex");
+  const exp = Math.floor(Date.now() / 1000) + expOffset;
+  const sig = crypto.sign(null, Buffer.from(`INVITE\n${clusterId}\n${issuerId}\n${targetId}\n${grantId}\n${exp}`), issuerKey.sk);
+  return { grant_id: grantId, cluster_id: clusterId, issuer_id: issuerId, target_node_id: targetId, exp, sig: Buffer.from(sig).toString("base64url") };
+}
+async function post(action, body, hdrs = {}) {
+  const r = await d.fetch(new Request(`https://do.internal/c1/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...hdrs },
+    body: JSON.stringify(body),
+  }));
+  return { status: r.status, data: await r.json() };
+}
+
+const kOwner = mkKey();
+const kFriend = mkKey();
+const kAgain = mkKey();
+const kPal = mkKey();
+
+// Bootstrap owner
+let b = { node_id: "owner-a", admins: ["owner-a"], cluster_owner: "owner-a", public_key: kOwner.pk };
+if ((await post("register-peer", b, signReq("owner-a", "register-peer", JSON.stringify(b), kOwner))).status !== 200) throw new Error("owner bootstrap failed");
+
+// Uninvited new member rejected (403)
+b = { node_id: "friend", public_key: kFriend.pk };
+if ((await post("register-peer", b, signReq("friend", "register-peer", JSON.stringify(b), kFriend))).status !== 403) throw new Error("uninvited friend allowed");
+
+// Friend joins with valid owner-signed invite grant (200)
+const gFriend = mkGrant("owner-a", kOwner, { targetId: "friend" });
+b = { node_id: "friend", public_key: kFriend.pk, invite_grant: gFriend };
+if ((await post("register-peer", b, signReq("friend", "register-peer", JSON.stringify(b), kFriend))).status !== 200) throw new Error("invited friend failed");
+
+// Owner kicks friend
+b = { requester_id: "owner-a", node_id: "friend" };
+if ((await post("remove-peer", b, signReq("owner-a", "remove-peer", JSON.stringify(b), kOwner))).status !== 200) throw new Error("kick friend failed");
+
+// 1. Old ID -> 403
+b = { node_id: "friend", public_key: kFriend.pk };
+if ((await post("register-peer", b, signReq("friend", "register-peer", JSON.stringify(b), kFriend))).status !== 403) throw new Error("revoked friend rejoined");
+
+// 2. New ID 'friend-again' with NO grant -> 403 (Sharma ji PoC!)
+b = { node_id: "friend-again", public_key: kAgain.pk };
+if ((await post("register-peer", b, signReq("friend-again", "register-peer", JSON.stringify(b), kAgain))).status !== 403) throw new Error("friend-again bypassed revocation!");
+
+// 3. New ID with self-forged, expired, wrong-cluster, wrong-target, or replayed grant -> 403
+for (const [label, g] of [
+  ["forged", mkGrant("owner-a", kAgain, { targetId: "friend-again" })],
+  ["expired", mkGrant("owner-a", kOwner, { targetId: "friend-again", expOffset: -10 })],
+  ["wrong_cluster", mkGrant("owner-a", kOwner, { clusterId: "other", targetId: "friend-again" })],
+  ["wrong_target", mkGrant("owner-a", kOwner, { targetId: "someone-else" })],
+  ["replayed", gFriend],
+]) {
+  b = { node_id: "friend-again", public_key: kAgain.pk, invite_grant: g };
+  const res = await post("register-peer", b, signReq("friend-again", "register-peer", JSON.stringify(b), kAgain));
+  if (res.status !== 403) throw new Error(`expected 403 for ${label} grant, got ${res.status}`);
+}
+
+// 4. Non-member 'friend-again' cannot presign or acquire (default-deny _canHost)
+b = { requester_id: "friend-again", op: "list", prefix: "objects/" };
+if ((await post("presign", b, signReq("friend-again", "presign", JSON.stringify(b), kAgain))).status !== 403) throw new Error("friend-again presign allowed");
+b = { requester_id: "friend-again" };
+if ((await post("acquire", b, signReq("friend-again", "acquire", JSON.stringify(b), kAgain))).status !== 403) throw new Error("friend-again acquire allowed");
+
+// 5. Failed self-signature does NOT burn valid universal invite grant
+const gPal = mkGrant("owner-a", kOwner);
+b = { node_id: "new-pal", public_key: kPal.pk, invite_grant: gPal };
+if ((await post("register-peer", b, signReq("new-pal", "register-peer", JSON.stringify(b), kAgain))).status !== 403) throw new Error("bad self-sig allowed");
+// Real owner of kPal succeeds (200), then reuse as 'friend-again' fails (403)
+if ((await post("register-peer", b, signReq("new-pal", "register-peer", JSON.stringify(b), kPal))).status !== 200) throw new Error("valid invite should still work after failed self-sig");
+b = { node_id: "friend-again", public_key: kAgain.pk, invite_grant: gPal };
+if ((await post("register-peer", b, signReq("friend-again", "register-peer", JSON.stringify(b), kAgain))).status !== 403) throw new Error("reused universal invite allowed");
+
+console.log("INVITE_GRANT_REJOIN_BLOCK_OK");
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert "INVITE_GRANT_REJOIN_BLOCK_OK" in res.stdout
+
+    # 2. Verify Python cmd_pair_init embeds signed invite_grant and cmd_pair_join forwards it to register_cloud_peer
+    owner_dir = tmp_path / "owner_st"
+    friend_dir = tmp_path / "friend_st"
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(owner_dir))
+    monkeypatch.setenv("MC_BASE_STATE_DIR", str(tmp_path / "base"))
+    monkeypatch.setenv("MC_SKIP_ENSURE_AGENT", "1")
+    cluster_state.save_cluster_config({
+        "enabled": False,
+        "node_id": "owner-a",
+        "node_name": "OwnerA",
+        "server_dir": str(srv),
+        "backups_dir": str(tmp_path / "bak"),
+        "cloud_coordinator_url": "https://coord.test",
+        "cloud_auth_mode": "presign",
+        "cloud_storage_type": "presign",
+    })
+    printed: list[str] = []
+    with mock.patch.object(mc_cli, "collect_tailscale_info", return_value={"ip": "100.64.0.1", "connected": True}), \
+         mock.patch("utils.cloud_sync.register_cloud_peer", return_value=(True, "ok", {})), \
+         mock.patch("utils.cloud_sync.fetch_cloud_capabilities", return_value=(True, "ok", {"cloud_presign": True})), \
+         mock.patch("builtins.print", side_effect=lambda *a, **_k: printed.append(" ".join(str(x) for x in a))):
+        assert mc_cli.main(["pair-init", "--invite"]) == 0
+    m_tok = re.search(r"MCHOST-PAIR-v1:[A-Za-z0-9_=-]+", "\n".join(printed))
+    assert m_tok is not None
+    tok = m_tok.group(0)
+    tok_data = json.loads(base64.urlsafe_b64decode(tok.split("MCHOST-PAIR-v1:", 1)[1].encode("ascii")).decode("utf-8"))
+    assert isinstance(tok_data.get("invite_grant"), dict) and tok_data["invite_grant"]["issuer_id"] == "owner-a"
+
+    captured_grants: list[dict | None] = []
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(friend_dir))
+    def fake_reg(_cfg, **kw):
+        captured_grants.append(kw.get("invite_grant"))
+        return True, "ok", {}
+    with mock.patch.object(mc_cli, "collect_tailscale_info", return_value={"ip": "100.64.0.2", "connected": True}), \
+         mock.patch.object(mc_cli, "register_cloud_peer", side_effect=fake_reg), \
+         mock.patch("utils.cli_pairing.announce_self_to_peers", return_value=[]):
+        assert mc_cli.main(["pair-join", tok, "--my-id", "pal-1", "--smp-root", str(tmp_path / "pal_smp")]) == 0
+    assert len(captured_grants) == 1 and captured_grants[0] == tok_data["invite_grant"]
+
+
+def test_pair_join_fails_loudly_on_worker_rejection_and_pair_init_skips_revoked(tmp_path: Path, monkeypatch, capsys):
+    """pair-join returns exit 1 on Worker rejection; pair-init never silently re-registers revoked peers."""
+    import base64
+    import re
+    import mc_cli
+    from utils import cluster_state
+
+    owner_dir = tmp_path / "owner_st"
+    friend_dir = tmp_path / "friend_st"
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(owner_dir))
+    monkeypatch.setenv("MC_BASE_STATE_DIR", str(tmp_path / "base"))
+    monkeypatch.setenv("MC_SKIP_ENSURE_AGENT", "1")
+    cluster_state.save_cluster_config({
+        "enabled": True,
+        "cluster_id": "c-rev-skip",
+        "cluster_secret": "s" * 48,
+        "node_id": "owner-a",
+        "node_name": "OwnerA",
+        "cluster_owner": "owner-a",
+        "admins": ["owner-a"],
+        "server_dir": str(srv),
+        "backups_dir": str(tmp_path / "bak"),
+        "cloud_coordinator_url": "https://coord.test",
+        "cloud_auth_mode": "presign",
+        "cloud_storage_type": "presign",
+        "peers": {
+            "kicked-x": {"name": "KickedX", "endpoints": ["100.64.0.9:7842"], "port": 7842},
+            "good-y": {"name": "GoodY", "endpoints": ["100.64.0.3:7842"], "port": 7842},
+        },
+    })
+
+    reg_calls: list[str] = []
+    printed: list[str] = []
+    with mock.patch.object(mc_cli, "collect_tailscale_info", return_value={"ip": "100.64.0.1", "connected": True}), \
+         mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(True, "ok", {"revoked_peers": ["kicked-x"]})), \
+         mock.patch.object(mc_cli, "register_cloud_peer", side_effect=lambda _c, **kw: (reg_calls.append(kw["node_id"]) or (True, "ok", {}))), \
+         mock.patch.object(mc_cli, "fetch_cloud_capabilities", return_value=(True, "ok", {"cloud_presign": True})), \
+         mock.patch("builtins.print", side_effect=lambda *a, **_k: printed.append(" ".join(str(x) for x in a))):
+        assert mc_cli.main(["pair-init", "--invite"]) == 0
+
+    assert "kicked-x" not in reg_calls
+    assert "good-y" in reg_calls
+    out_init = "\n".join(printed)
+    assert "Single-use invite" in out_init and "24h" in out_init
+    m_tok = re.search(r"MCHOST-PAIR-v1:[A-Za-z0-9_=-]+", out_init)
+    assert m_tok is not None
+    tok = m_tok.group(0)
+    tok_data = json.loads(base64.urlsafe_b64decode(tok.split("MCHOST-PAIR-v1:", 1)[1].encode("ascii")).decode("utf-8"))
+    assert "kicked-x" not in (tok_data.get("all_peers") or {})
+
+    # If cloud state fetch fails, pair-init must NOT re-register stale existing peers (only self)
+    reg_calls.clear()
+    with mock.patch.object(mc_cli, "collect_tailscale_info", return_value={"ip": "100.64.0.1", "connected": True}), \
+         mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(False, "offline", {})), \
+         mock.patch.object(mc_cli, "register_cloud_peer", side_effect=lambda _c, **kw: (reg_calls.append(kw["node_id"]) or (True, "ok", {}))), \
+         mock.patch.object(mc_cli, "fetch_cloud_capabilities", return_value=(True, "ok", {"cloud_presign": True})):
+        assert mc_cli.main(["pair-init", "--invite"]) == 0
+    assert reg_calls == ["owner-a"]
+
+    # pair-join must fail loudly (exit 1) when Worker rejects registration (e.g. reused invite grant)
+    capsys.readouterr()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(friend_dir))
+    with mock.patch.object(mc_cli, "collect_tailscale_info", return_value={"ip": "100.64.0.5", "connected": True}), \
+         mock.patch.object(mc_cli, "register_cloud_peer", return_value=(False, "Invite grant has already been used", {})), \
+         mock.patch("utils.cli_pairing.announce_self_to_peers", return_value=[]):
+        rc = mc_cli.main(["pair-join", tok, "--my-id", "pal-2", "--smp-root", str(tmp_path / "pal2_smp")])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Invite grant has already been used" in captured.err
+    assert "PAIRING COMPLETE" not in captured.out

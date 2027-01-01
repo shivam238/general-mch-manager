@@ -127,14 +127,16 @@ flowchart LR
 ### D. Multi-Host Cluster & Background Agent
 | Command | Description |
 |---|---|
-| `mcserver pair-init [--invite \| --append \| --reset]` | Generate an invite token to add friends (defaults to append mode if already paired; pass `--reset` only to reset cluster keys/peers). |
+| `mcserver pair-init [--invite \| --append \| --reset]` | Generate a **single-use** Ed25519-signed invite token (expires in **24h** — generate a fresh invite for each friend; defaults to append mode if already paired; pass `--reset` only to reset cluster keys/peers). |
 | `mcserver pair-join "<token>"` | Join a cluster using an invite token (auto-creates a new isolated profile + `~/Games/minecraft/<slug>` folder if you already host another cluster, and refuses overlapping folders). |
 | `mcserver set-path <server_dir> [--yes]` | Safely relink `server_dir` / `backups_dir` if you moved/renamed your Minecraft folder (auto-detection also triggers on startup). |
 | `mcserver domain [set <name.duckdns.org> <token> \| off]` | Auto-update a custom DuckDNS hostname to your active Tailscale IPv4 when hosting crossplay. |
 | `mcserver servers` / `mcserver profiles` | List all configured server profiles on this PC, active marker, ports, MC & agent status. |
 | `mcserver use <profile>` / `mcserver switch <profile>` | Switch active default server profile cleanly (or run any command one-off with `--server <profile>` / `-s <profile>`). |
 | `mcserver server-remove <profile>` | Remove a saved server profile cleanly (never deletes Minecraft world/server files on disk). |
-| `mcserver peers` | List all configured hosts, IDs, OS, and endpoints in the cluster. |
+| `mcserver peers` | List all configured hosts, IDs, OS, endpoints, and Ed25519 key pinning status (plus your own key & fingerprint). |
+| `mcserver trust-owner [<node_id>] <pubkey> [--replace]` | Explicitly pin the Cluster Owner's Ed25519 public key locally (use when upgrading a legacy cluster). |
+| `mcserver trust-key <node_id> <pubkey> [--replace]` | Explicitly pin any member's Ed25519 public key locally after verifying it out-of-band. |
 | `mcserver peer-add --id <id> --ip <ip> [--name <name>] [--port 7842]` | Manually add or update a peer's IP/endpoint. |
 | `mcserver peer-remove <node_id>` | Remove a peer entry locally (without rotating the cluster secret). |
 | `mcserver kick <node_id> [--force]` | Permanently revoke a member's access, remove them from peer lists, **and rotate `cluster_secret`** across remaining online hosts. |
@@ -192,6 +194,19 @@ You can manage **multiple independent Minecraft servers** from the same PC witho
   - **All paired members:** share the cluster secret so any friend can run `on`, `off`, `status`, `handover`, `backup`, `restore`, `leave`, `pair-init`, or `recover --confirm-peer-offline`. Note that `recover` **actively probes the current owner first and refuses** if that host is still online.
   - **Cloud deletion (`mcserver cloud-cleanup`):** Any host can run `--dry-run` to preview stale snapshots, while actually deleting Azure blobs requires `az` CLI credentials (or a delete-capable SAS) typically held only by the Azure storage owner.
   - **Master Cloud & Network Control:** Only the Cloudflare/Azure/Tailscale account owner can rotate `CLUSTER_SECRET` on the Worker, replace the Azure container SAS URL, or unshare a machine in Tailscale Admin (`mcserver kick <node_id>` automates local peer removal + online secret rotation and prints the exact Worker/Azure steps if Cloud Mode is active).
+
+### Upgrading an Existing Cluster (Ed25519 Key Pinning)
+If your cluster was created before per-node Ed25519 pinning, hosts will fail closed (`HTTP 403`) on handover, secret rotation, admin/owner changes, and permission updates until each member's key is pinned:
+
+1. Update PassMyWorld on every host in the group.
+2. On the Cluster Owner's PC (and each member's PC), run `mcserver peers` and copy the printed **`Ed25519 key`** (verify the 16-char `fp` fingerprint out-of-band over Discord/chat).
+3. On any host that shows `[key: UNPINNED]`, run:
+   ```bash
+   mcserver trust-owner <owner_ed25519_public_key>
+   mcserver trust-key <member_node_id> <member_ed25519_public_key>
+   ```
+   *(Alternatively, generate a fresh invite on the owner with `mcserver pair-init --invite` and re-run `mcserver pair-join "<token>"` on the friend's PC.)*
+4. If using Cloud mode, re-deploy `cloudflare_worker/worker.js` and verify with `mcserver status`.
 
 ---
 

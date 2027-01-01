@@ -594,6 +594,7 @@ def register_cloud_peer(
     endpoints: list[str] | None = None,
     port: int | None = None,
     os_name: str = "",
+    invite_grant: dict[str, Any] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     meta = _local_node_meta(cfg)
     target_nid = node_id or cfg["node_id"]
@@ -604,6 +605,8 @@ def register_cloud_peer(
         "port": int(port or meta["port"]),
         "os": os_name or meta["os"],
     }
+    if isinstance(invite_grant, dict) and invite_grant:
+        payload["invite_grant"] = dict(invite_grant)
     if target_nid == cfg.get("node_id"):
         try:
             _, _, my_pub = ensure_node_keypair()

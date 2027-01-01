@@ -166,7 +166,7 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
             cfg["cluster_owner"] = str(cfg["admins"][0]).strip() if cfg["admins"] else my_id
     if args.coordinator_url is not None:
         cfg["coordinator_url"] = args.coordinator_url
-    _, _, my_pub = c.ensure_node_keypair()
+    my_seed, _, my_pub = c.ensure_node_keypair()
     cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)
 
@@ -179,20 +179,28 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
 
     c.ensure_local_agent(cfg)
 
+    revoked_set = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
     if c.cloud_configured(cfg):
+        ok_cs, _, cs_data = c.fetch_cloud_state(cfg)
+        if ok_cs and isinstance(cs_data, dict):
+            revoked_set.update(str(x).strip() for x in (cs_data.get("revoked_peers") or []) if str(x).strip())
+        revoked_set.update(str(x).strip() for x in (c.load_cluster_config().get("revoked_peers") or []) if str(x).strip())
         c.register_cloud_peer(cfg, node_id=my_id, node_name=my_name, endpoints=my_endpoints, port=port, os_name=cfg.get("os", ""))
-        for pid, pinfo in existing_peers.items():
-            if isinstance(pinfo, dict) and pinfo.get("endpoints"):
-                c.register_cloud_peer(
-                    cfg,
-                    node_id=pid,
-                    node_name=str(pinfo.get("name") or pid),
-                    endpoints=list(pinfo.get("endpoints") or []),
-                    port=int(pinfo.get("port") or port),
-                    os_name=str(pinfo.get("os") or ""),
-                )
+        if ok_cs:
+            for pid, pinfo in existing_peers.items():
+                if pid in revoked_set:
+                    continue
+                if isinstance(pinfo, dict) and pinfo.get("endpoints"):
+                    c.register_cloud_peer(
+                        cfg,
+                        node_id=pid,
+                        node_name=str(pinfo.get("name") or pid),
+                        endpoints=list(pinfo.get("endpoints") or []),
+                        port=int(pinfo.get("port") or port),
+                        os_name=str(pinfo.get("os") or ""),
+                    )
 
-    all_peers = dict(existing_peers)
+    all_peers = {pid: pinfo for pid, pinfo in existing_peers.items() if pid not in revoked_set}
     all_peers[my_id] = {
         "node_id": my_id,
         "name": my_name,
@@ -251,15 +259,22 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         token_payload["cloud_s3_region"] = cfg.get("cloud_s3_region", "")
         token_payload["cloud_s3_access_key"] = cfg.get("cloud_s3_access_key", "")
         token_payload["cloud_s3_secret_key"] = cfg.get("cloud_s3_secret_key", "")
+    from utils import ed25519
+    token_payload["invite_grant"] = ed25519.sign_invite_grant(
+        my_seed,
+        cluster_id=str(cfg["cluster_id"]),
+        issuer_id=my_id,
+        target_node_id=("" if universal_invite else str(peer_id)),
+    )
     b64 = base64.urlsafe_b64encode(json.dumps(token_payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
     token = f"MCHOST-PAIR-v1:{b64}"
 
     print("\n========== MULTI-HOST PAIRING READY ==========")
     print(f"This Host:   {my_name} ({my_id})")
     if universal_invite:
-        print(f"Invite Type: Universal multi-host invite ({len(all_peers)} known host(s))")
+        print(f"Invite Type: Single-use invite, expires in 24h ({len(all_peers)} known host(s); generate one per friend)")
     else:
-        print(f"Added Peer:  {peer_name} ({peer_id}) | Total peers: {len(existing_peers)}")
+        print(f"Added Peer:  {peer_name} ({peer_id}) | Single-use invite, expires in 24h | Total peers: {len(existing_peers)}")
     print(f"Endpoints:   {', '.join(my_endpoints) or 'None detected'}")
     print(f"Owner:       {own.get('owner_name') or my_name} (epoch {own['epoch']})")
     if is_presign:
@@ -482,7 +497,7 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         cfg["cluster_owner"] = str(cfg["admins"][0]).strip()
     if isinstance(payload.get("member_permissions"), dict):
         cfg["member_permissions"] = c.normalize_member_permissions(payload.get("member_permissions"))
-    _, _, my_pub = c.ensure_node_keypair()
+    my_seed, _, my_pub = c.ensure_node_keypair()
     cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)
     try:
@@ -518,15 +533,21 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
             my_endpoints.append(ep_s)
 
     if c.cloud_configured(cfg):
-        ok_reg, _, cstate = c.register_cloud_peer(
+        inv_grant = payload.get("invite_grant") if isinstance(payload.get("invite_grant"), dict) else None
+        ok_reg, msg_reg, cstate = c.register_cloud_peer(
             cfg,
             node_id=my_id,
             node_name=my_name,
             endpoints=my_endpoints,
             port=port,
             os_name=cfg.get("os", ""),
+            invite_grant=inv_grant,
         )
-        if ok_reg and cstate:
+        if not ok_reg:
+            print(f"[FAIL] Cloud registration failed: {msg_reg}", file=sys.stderr)
+            print("  Ask the Cluster Owner/Admin to generate a fresh invite with 'mcserver pair-init --invite'.", file=sys.stderr)
+            return 1
+        if cstate:
             own = c.load_ownership(cfg)
             own["epoch"] = int(cstate.get("epoch") or own["epoch"])
             if cstate.get("owner_id"):
@@ -554,19 +575,121 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
 
 
 def cmd_peers(cfg: dict[str, Any]) -> int:
+    from utils import ed25519
+
     c = _cli()
     if c.cloud_configured(cfg):
         c.fetch_cloud_state(cfg)
         cfg = c.load_cluster_config()
+    _, _, my_pub = c.ensure_node_keypair()
+    my_fp = ed25519.public_key_fingerprint(my_pub)
+    owner_id = c.effective_cluster_owner(cfg)
+    admins = set(c.normalize_admins_list(cfg.get("admins")))
     print("========== CLUSTER HOSTS ==========")
     print(f"  [SELF] {cfg['node_id']} ({cfg['node_name']}, {cfg['os']})")
+    if my_pub:
+        print(f"         Ed25519 key: {my_pub} (fp: {my_fp})")
     peers = cfg.get("peers") or {}
     if not peers:
         print("  (no peers configured yet)")
         return 0
     for pid, pinfo in sorted(peers.items()):
         eps = ", ".join(pinfo.get("endpoints") or []) or "none"
-        print(f"  [PEER] {pid} ({pinfo.get('name') or pid}) -> {eps}")
+        pk = str(pinfo.get("public_key") or "").strip() if isinstance(pinfo, dict) else ""
+        if pk:
+            try:
+                fp = ed25519.public_key_fingerprint(pk)
+                key_tag = f"key: pinned {fp}" if fp else "key: pinned"
+            except Exception:
+                key_tag = "key: INVALID"
+        else:
+            key_tag = "key: UNPINNED"
+        role_tag = " [OWNER]" if owner_id and pid == owner_id else (" [ADMIN]" if pid in admins else "")
+        print(f"  [PEER] {pid}{role_tag} ({pinfo.get('name') or pid}) -> {eps}  [{key_tag}]")
+    return 0
+
+
+def cmd_trust_key(cfg: dict[str, Any], rest: list[str], *, owner_default: bool = False) -> int:
+    """Explicitly pin a member's (or Cluster Owner's) Ed25519 public key locally."""
+    from utils import ed25519
+
+    c = _cli()
+    if not cfg.get("enabled"):
+        print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+    replace = "--replace" in rest
+    pos = [str(a).strip() for a in rest if a != "--replace" and str(a).strip()]
+    my_id = str(cfg.get("node_id") or "").strip()
+    owner_id = c.effective_cluster_owner(cfg)
+
+    if not pos:
+        _, _, my_pub = c.ensure_node_keypair()
+        my_fp = ed25519.public_key_fingerprint(my_pub)
+        print(f"Your Node ID: {my_id}")
+        print(f"Your Ed25519 Key: {my_pub} (fp: {my_fp})")
+        if owner_id:
+            if owner_id == my_id:
+                print(f"Cluster Owner: {owner_id} [YOU]")
+            else:
+                op = (cfg.get("peers") or {}).get(owner_id)
+                opk = str(op.get("public_key") or "").strip() if isinstance(op, dict) else ""
+                status = f"pinned (fp: {ed25519.public_key_fingerprint(opk)})" if opk else "UNPINNED"
+                print(f"Cluster Owner: {owner_id} [{status}]")
+        usage = "mcserver trust-owner [<node_id>] <ed25519_public_key> [--replace]" if owner_default else "mcserver trust-key <node_id> <ed25519_public_key> [--replace]"
+        print(f"Usage: {usage}")
+        return 0
+
+    if owner_default and len(pos) == 1:
+        target_id = owner_id
+        raw_key = pos[0]
+        if not target_id:
+            print("[FAIL] No cluster_owner configured; specify node_id explicitly: mcserver trust-owner <node_id> <public_key>", file=sys.stderr)
+            return 1
+    elif len(pos) == 2:
+        target_id, raw_key = pos[0], pos[1]
+    else:
+        usage = "mcserver trust-owner [<node_id>] <ed25519_public_key> [--replace]" if owner_default else "mcserver trust-key <node_id> <ed25519_public_key> [--replace]"
+        print(f"Usage: {usage}", file=sys.stderr)
+        return 2
+
+    if target_id in ("__proto__", "constructor", "prototype") or any(ch.isspace() for ch in target_id) or not target_id:
+        print(f"[FAIL] Invalid node_id '{target_id}'.", file=sys.stderr)
+        return 1
+    if target_id == my_id:
+        print("[FAIL] Cannot pin your own node_id as a remote peer.", file=sys.stderr)
+        return 1
+    try:
+        canon_pk = ed25519.normalize_public_key_b64u(raw_key)
+    except ValueError as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 1
+
+    new_fp = ed25519.public_key_fingerprint(canon_pk)
+    with c.cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = c.load_cluster_config()
+        peers = dict(cur_cfg.get("peers") or {})
+        existing = dict(peers.get(target_id)) if isinstance(peers.get(target_id), dict) else {}
+        old_pk = str(existing.get("public_key") or "").strip()
+        if old_pk and old_pk != canon_pk and not replace:
+            try:
+                old_fp = ed25519.public_key_fingerprint(old_pk) or "invalid"
+            except Exception:
+                old_fp = "invalid"
+            print(
+                f"[FAIL] '{target_id}' already has a different pinned key (fp: {old_fp} != {new_fp}). "
+                f"Verify out-of-band and re-run with '--replace' only if '{target_id}' rotated their key.",
+                file=sys.stderr,
+            )
+            return 1
+        existing.setdefault("name", target_id)
+        existing.setdefault("endpoints", [])
+        existing.setdefault("port", 7842)
+        existing["public_key"] = canon_pk
+        peers[target_id] = existing
+        cur_cfg["peers"] = peers
+        c.save_cluster_config(cur_cfg)
+
+    print(f"[ OK ] Pinned Ed25519 key for '{target_id}' (fp: {new_fp}).")
     return 0
 
 
@@ -606,7 +729,7 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     existed = pid in peers
     peers.pop(pid, None)
     cfg["peers"] = peers
-    _, _, my_pub = c.ensure_node_keypair()
+    my_seed, _, my_pub = c.ensure_node_keypair()
     cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)
     if c.cloud_configured(cfg):

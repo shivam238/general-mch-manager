@@ -729,8 +729,22 @@ def _verify_handover_caller(handler, path: str, body_bytes: bytes, body: dict[st
         return False, {}
     cur_cfg = load_cluster_config()
     actor_id = sender or claim_id
+    cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+    cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+    require_pinned = bool(cur_cfg.get("enabled") and (cur_owner or cur_admins))
+    if require_pinned and not actor_id:
+        _send_json(handler, {"ok": False, "msg": "Authenticated member identity required on handover"}, code=403)
+        return False, {}
     if actor_id:
-        ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, actor_id)
+        ok_ed, msg_ed = _verify_sender_identity_ed25519(
+            handler,
+            "POST",
+            path,
+            body_bytes,
+            cur_cfg,
+            actor_id,
+            require_pinned=require_pinned,
+        )
         if not ok_ed:
             _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
             return False, {}
