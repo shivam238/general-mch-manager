@@ -1046,6 +1046,12 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
             print(f"  - Offline peers will sync automatically when Cloud/peer reconnects: {', '.join(off_peers)}")
 
     verb = "Promoted" if sub in ("add", "promote") else "Demoted"
+    try:
+        own_h = c.load_ownership(cfg)
+        c.append_history(own_h, "admins_updated", f"{verb.lower()}={target_id} by={my_id}")
+        c.save_ownership(own_h)
+    except Exception:
+        pass
     print(f"[ OK ] {verb} '{target_id}'. Owner: {owner_id} | Admins: {', '.join(new_admins)}")
     return 0
 
@@ -1130,6 +1136,12 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
         if off_peers:
             print(f"  - Offline peers will sync when Cloud/peer reconnects: {', '.join(off_peers)}")
 
+    try:
+        own_h = c.load_ownership(cfg)
+        c.append_history(own_h, "owner_transferred", f"from={my_id} to={target_id}")
+        c.save_ownership(own_h)
+    except Exception:
+        pass
     print(f"[ OK ] Transferred Cluster Owner to '{target_id}'.")
     return 0
 
@@ -1235,5 +1247,75 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
             print(f"  - Synced permissions to online peers: {', '.join(ok_peers)}")
 
     eff = c.get_member_permissions(c.load_cluster_config(), target_id)
+    try:
+        own_h = c.load_ownership(cfg)
+        c.append_history(own_h, "permissions_updated", f"target={target_id} by={my_id}")
+        c.save_ownership(own_h)
+    except Exception:
+        pass
     print(f"[ OK ] Updated permissions for '{target_id}': " + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in eff.items()))
+    return 0
+
+
+def _format_history_lines(entries: list[Any], limit: int) -> list[str]:
+    lines: list[str] = []
+    for item in (entries or [])[-limit:]:
+        if not isinstance(item, dict):
+            continue
+        at = str(item.get("at") or "").replace("T", " ").replace("Z", "Z")[:20]
+        ev = str(item.get("event") or "-")
+        ep = item.get("epoch", "-")
+        own_id = str(item.get("owner_id") or "-")
+        det = str(item.get("detail") or "").strip()
+        suffix = f" | {det}" if det else ""
+        lines.append(f"  [{at or '-'}] {ev} (ep={ep}, host={own_id}){suffix}")
+    return lines
+
+
+def cmd_history(cfg: dict[str, Any], rest: list[str]) -> int:
+    """Display Cloud & local cluster activity history (Cluster Owner only)."""
+    c = _cli()
+    if cfg.get("enabled") and not c.is_cluster_owner(cfg):
+        print("[FAIL] Only the Cluster Owner can view full cluster history.", file=sys.stderr)
+        return 1
+    limit = 25
+    for idx, tok in enumerate(rest):
+        if tok == "--limit" and idx + 1 < len(rest):
+            try:
+                limit = max(1, min(100, int(rest[idx + 1])))
+            except ValueError:
+                pass
+
+    own = c.load_ownership(cfg)
+    print("\n========== CLUSTER HISTORY ==========")
+    print(
+        f"Local State: host={own.get('owner_id') or '-'} | mc={own.get('mc_state') or 'stopped'} "
+        f"| transfer={own.get('transfer_state') or 'idle'} | epoch={own.get('epoch', 0)}"
+    )
+    local_lines = _format_history_lines(list(own.get("history") or []), limit)
+    if local_lines:
+        print("\n-- Local Host Events --")
+        for ln in local_lines:
+            print(ln)
+    else:
+        print("\n-- Local Host Events --\n  (no local events recorded yet)")
+
+    if c.cloud_configured(cfg):
+        ok_cs, msg_cs, cs = c.fetch_cloud_state(cfg)
+        if ok_cs and isinstance(cs, dict):
+            pend = cs.get("pending_start")
+            pend_txt = f" | pending={pend.get('phase')}:{pend.get('node_id')}" if isinstance(pend, dict) else ""
+            print(
+                f"\n-- Cloud Coordinator Events --\n"
+                f"Cloud State: host={cs.get('owner_id') or '-'} | mc={cs.get('mc_state') or 'stopped'} "
+                f"| sync={cs.get('sync_state') or '-'} | epoch={cs.get('epoch', 0)}{pend_txt}"
+            )
+            cloud_lines = _format_history_lines(list(cs.get("history") or []), limit)
+            if cloud_lines:
+                for ln in cloud_lines:
+                    print(ln)
+            else:
+                print("  (no cloud events recorded yet)")
+        else:
+            print(f"\n-- Cloud Coordinator Events --\n  [WARN] Could not fetch Cloud history: {msg_cs}")
     return 0

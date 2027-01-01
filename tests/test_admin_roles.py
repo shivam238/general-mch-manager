@@ -269,8 +269,28 @@ class AdminRolesTests(unittest.TestCase):
         after = load_cluster_config()
         self.assertEqual(after["cluster_owner"], "admin-pc")
         self.assertIn("admin-pc", after["admins"])
-        # Old owner-pc can no longer transfer ownership
+        # Old owner-pc can no longer transfer ownership or view owner-only history
         self.assertEqual(mc_cli.main(["owner", "transfer", "owner-pc"]), 1)
+        self.assertEqual(mc_cli.main(["history"]), 1)
+
+        # New owner (admin-pc) CAN view cluster & cloud history
+        a_cfg = load_cluster_config()
+        a_cfg["node_id"] = "admin-pc"
+        save_cluster_config(a_cfg)
+        fake_cloud = {
+            "owner_id": "admin-pc",
+            "mc_state": "stopped",
+            "sync_state": "synced",
+            "epoch": 5,
+            "history": [{"at": "2027-01-01T12:00:00Z", "event": "owner_transferred", "epoch": 5, "owner_id": "admin-pc", "detail": "from=owner-pc to=admin-pc"}],
+        }
+        with mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
+             mock.patch.object(mc_cli, "fetch_cloud_state", return_value=(True, "OK", fake_cloud)), \
+             mock.patch("builtins.print") as m_hist_print:
+            self.assertEqual(mc_cli.main(["history", "--limit", "10"]), 0)
+        hist_out = "\n".join(" ".join(str(a) for a in c.args) for c in m_hist_print.call_args_list)
+        self.assertIn("CLUSTER HISTORY", hist_out)
+        self.assertIn("owner_transferred", hist_out)
 
     def test_peer_api_admins_sync_and_rotate_secret_authorization(self):
         from utils.cluster_api import handle_cluster_post

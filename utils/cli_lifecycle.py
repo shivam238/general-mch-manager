@@ -1489,6 +1489,7 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
             opts.extend([
                 ("manage_admins", "Manage Admins", "Promote or demote co-host admins (owner only)"),
                 ("transfer_owner", "Transfer Cluster Owner", "Shift main cluster ownership to another host"),
+                ("history", "Cluster History", "View full cluster & cloud activity log (owner only)"),
             ])
         opts.extend([
             ("sync_push", "Sync Push to Cloud", "Force upload current world snapshot (sync-push)"),
@@ -1646,6 +1647,11 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
                     _pause_before_menu()
                     continue
             c.main(["owner", "transfer", target_oid])
+            _pause_before_menu()
+            continue
+
+        if choice == "history":
+            c.main(["history"])
             _pause_before_menu()
             continue
 

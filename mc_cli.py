@@ -58,6 +58,7 @@ from utils.cli_pairing import (
     _detect_local_endpoints,
     _post_signed_to_peer,
     cmd_admin,
+    cmd_history,
     cmd_kick,
     cmd_leave,
     cmd_owner,
@@ -607,6 +608,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         return cmd_owner(cfg, rest)
     if cmd in ("perms", "permissions"):
         return cmd_perms(cfg, rest)
+    if cmd == "history":
+        return cmd_history(cfg, rest)
     if cmd == "leave":
         return cmd_leave(cfg, force_abandon=("--force-abandon" in rest))
     if cmd == "pair-join":
