@@ -350,6 +350,27 @@ class StatusClusterAndTuiCoverageTests(unittest.TestCase):
         self.assertEqual(info["addresses"]["tailscale"], "100.2.3.4:25565")
         self.assertEqual(info["addresses"]["voicechat_tailscale"], "100.2.3.4:24454 (UDP)")
 
+    def test_pause_before_menu_clears_screen_when_live(self):
+        import io
+        import mc_cli
+        from utils.cli_lifecycle import _pause_before_menu
+
+        buf = io.StringIO()
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(mc_cli, "ui_is_live", return_value=True), \
+             mock.patch("builtins.input", return_value=""), \
+             mock.patch.object(sys, "stdout", buf):
+            _pause_before_menu()
+        self.assertEqual(buf.getvalue(), "\x1b[2J\x1b[H")
+
+        buf_plain = io.StringIO()
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(mc_cli, "ui_is_live", return_value=False), \
+             mock.patch("builtins.input", return_value=""), \
+             mock.patch.object(sys, "stdout", buf_plain):
+            _pause_before_menu()
+        self.assertEqual(buf_plain.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

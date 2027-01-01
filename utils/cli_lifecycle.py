@@ -1474,11 +1474,15 @@ def _build_menu_options(cur_cfg: dict[str, Any], own: dict[str, Any], rt: dict[s
 
 
 def _pause_before_menu() -> None:
-    if _cli().sys.stdin.isatty():
+    c = _cli()
+    if c.sys.stdin.isatty():
         try:
             input("\nPress Enter to return to PassMyWorld menu...")
         except EOFError:
             pass
+        if c.ui_is_live():
+            c.sys.stdout.write("\x1b[2J\x1b[H")
+            c.sys.stdout.flush()
 
 
 def _menu_pick_profile(cur_cfg: dict[str, Any]) -> bool:
