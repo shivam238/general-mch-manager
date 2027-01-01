@@ -471,9 +471,9 @@ export class ClusterLockDO extends DurableObject {
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsList = Array.isArray(state.admins) ? state.admins : [];
-      if ((ownerId || adminsList.length > 0) && reqId && reqId !== nodeId) {
-        if (reqId !== ownerId && !adminsList.includes(reqId)) {
-          return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      if ((ownerId || adminsList.length > 0) && (!reqId || reqId !== nodeId)) {
+        if (!reqId || (reqId !== ownerId && !adminsList.includes(reqId))) {
+          return jsonResp({ ok: false, msg: `Admin permission required (${reqId || "anonymous"} is not an admin)` }, 403);
         }
         if (ownerId && nodeId === ownerId) {
           return jsonResp({ ok: false, msg: `Cannot remove the Cluster Owner (${ownerId})` }, 403);

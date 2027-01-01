@@ -285,14 +285,19 @@ class AdminRolesTests(unittest.TestCase):
             {"can_host": False, "can_invite": True},
         )
 
-        # Restricted member-pc blocked from on/backup/peer-remove, allowed pair-init if can_invite=on
+        # Restricted member-pc blocked from on/backup/peer-remove/perms-set (non-admin vs non-admin/self)
         m_cfg = load_cluster_config()
         m_cfg["node_id"] = "member-pc"
-        m_cfg["peers"] = {"owner-pc": {"name": "Owner", "endpoints": ["100.64.0.1:7842"]}}
+        m_cfg["peers"] = {
+            "owner-pc": {"name": "Owner", "endpoints": ["100.64.0.1:7842"]},
+            "member-2": {"name": "Member2", "endpoints": ["100.64.0.5:7842"]},
+        }
         save_cluster_config(m_cfg)
         self.assertEqual(mc_cli.main(["on"]), 1)
         self.assertEqual(mc_cli.main(["backup"]), 1)
         self.assertEqual(mc_cli.main(["peer-remove", "owner-pc"]), 1)
+        self.assertEqual(mc_cli.main(["perms", "set", "member-2", "can_host=off"]), 1)
+        self.assertEqual(mc_cli.main(["perms", "set", "member-pc", "can_invite=on"]), 1)
 
         # Legacy open cluster (owner="", admins=[]) -> perms set auto-seeds owner & admins so restriction enforces
         leg_cfg = load_cluster_config()
@@ -484,7 +489,14 @@ await post("/register-peer", { node_id: "host-e", name: "E" });
 await post("/set-admins", { requester_id: "host-a", admins: ["host-a", "host-c", "host-e"] });
 r = await post("/set-permissions", { requester_id: "host-c", target_id: "host-e", permissions: { can_recover: false } });
 if (r.status !== 403) throw new Error("expected 403 admin-vs-admin set-permissions got " + r.status);
-// 14. Owner host-a CAN transfer ownership to host-c (200)
+// 14. Non-admin host-d CANNOT control non-admin host-b or self, and anonymous remove-peer fails (403)
+r = await post("/set-permissions", { requester_id: "host-d", target_id: "host-b", permissions: { can_host: false } });
+if (r.status !== 403) throw new Error("expected 403 non-admin vs non-admin got " + r.status);
+r = await post("/set-permissions", { requester_id: "host-d", target_id: "host-d", permissions: { can_invite: true } });
+if (r.status !== 403) throw new Error("expected 403 non-admin self-escalate got " + r.status);
+r = await post("/remove-peer", { node_id: "host-b" });
+if (r.status !== 403) throw new Error("expected 403 empty requester remove-peer got " + r.status);
+// 15. Owner host-a CAN transfer ownership to host-c (200)
 r = await post("/transfer-owner", { requester_id: "host-a", new_owner: "host-c" });
 if (r.status !== 200 || r.data.state.cluster_owner !== "host-c") throw new Error("owner transfer failed");
 console.log("OK");
