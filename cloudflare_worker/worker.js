@@ -574,8 +574,12 @@ export class ClusterLockDO extends DurableObject {
       }
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsList = Array.isArray(state.admins) ? state.admins : [];
-      const canRecover = Boolean(state.member_permissions && state.member_permissions[reqId] && state.member_permissions[reqId].can_recover);
-      if ((ownerId || adminsList.length > 0) && reqId !== ownerId && !adminsList.includes(reqId) && !canRecover) {
+      const targetPerms = state.member_permissions && state.member_permissions[reqId];
+      const isOwner = Boolean(ownerId && reqId === ownerId);
+      const isAdmin = adminsList.includes(reqId);
+      const hasExplicitOverride = Boolean(targetPerms && Object.prototype.hasOwnProperty.call(targetPerms, "can_recover"));
+      const canRecover = isOwner || (isAdmin ? (!hasExplicitOverride || Boolean(targetPerms.can_recover)) : Boolean(targetPerms && targetPerms.can_recover));
+      if ((ownerId || adminsList.length > 0) && !canRecover) {
         return jsonResp({ ok: false, msg: `Admin or recover permission required (${reqId} is not authorized)` }, 403);
       }
       state.epoch = Number(state.epoch || 0) + 1;

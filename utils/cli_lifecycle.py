@@ -1483,7 +1483,7 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
             )
         if is_admin:
             opts.append(
-                ("manage_perms", "Manage Permissions", "Change permissions of non-admin members (perms)"),
+                ("manage_perms", "Manage Permissions", "Configure permissions of admins & members (owner) or members (admin)"),
             )
         if is_owner:
             opts.extend([
@@ -1564,9 +1564,10 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
             for pid in targets:
                 pinfo = peers.get(pid) if isinstance(peers.get(pid), dict) else {}
                 pname = str((pinfo or {}).get("name") or pid)
+                rtag = "Admin" if pid in admins else "Member"
                 eff = c.get_member_permissions(cur_cfg, pid)
                 summary = ", ".join(k.replace("can_", "") for k, v in eff.items() if v) or "none"
-                p_opts.append((pid, f"{pname} ({pid})", f"Enabled: {summary}"))
+                p_opts.append((pid, f"{pname} ({pid}) [{rtag}]", f"Enabled: {summary}"))
             p_opts.append(("__back__", "Back", "Cancel"))
             target_pid = c.prompt_menu_tui("PASSMYWORLD • SELECT MEMBER", p_opts, allow_back=True)
             if not target_pid or target_pid == "__back__":

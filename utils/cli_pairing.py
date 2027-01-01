@@ -1008,11 +1008,16 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
 
     prev_admins = c.normalize_admins_list(cfg.get("admins"))
     prev_owner = str(cfg.get("cluster_owner") or "").strip()
+    prev_perms = c.normalize_member_permissions(cfg.get("member_permissions"))
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()
         if not str(cur_cfg.get("cluster_owner") or "").strip():
             cur_cfg["cluster_owner"] = owner_id
         cur_cfg["admins"] = new_admins
+        cur_perms = c.normalize_member_permissions(cur_cfg.get("member_permissions"))
+        if target_id in cur_perms:
+            cur_perms.pop(target_id, None)
+            cur_cfg["member_permissions"] = cur_perms
         c.save_cluster_config(cur_cfg)
 
     if c.cloud_configured(cfg):
@@ -1023,6 +1028,7 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
                     rev_cfg = c.load_cluster_config()
                     rev_cfg["admins"] = prev_admins
                     rev_cfg["cluster_owner"] = prev_owner
+                    rev_cfg["member_permissions"] = prev_perms
                     c.save_cluster_config(rev_cfg)
                 print(f"[FAIL] Cloud coordinator rejected admin change: {msg_ca}", file=sys.stderr)
                 return 1
@@ -1214,6 +1220,12 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
     cur_target_perms = dict(next_all_perms.get(target_id) or {})
     cur_target_perms.update(updates)
     next_all_perms[target_id] = cur_target_perms
+    is_target_admin = target_id in admins
+    full_target_perms = dict(c.get_member_permissions({**cfg, "member_permissions": next_all_perms}, target_id))
+    # Persist full effective map when overrides exist so remote sync always carries explicit admin restrictions
+    if is_target_admin:
+        next_all_perms[target_id] = full_target_perms
+        cur_target_perms = full_target_perms
 
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()

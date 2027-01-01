@@ -689,18 +689,20 @@ def is_cluster_admin(cfg: dict[str, Any], node_id: str | None = None) -> bool:
 
 
 def get_member_permissions(cfg: dict[str, Any], node_id: str | None = None) -> dict[str, bool]:
-    """Return effective boolean permission map for a member (owner/admins have all True)."""
-    if is_cluster_admin(cfg, node_id):
+    """Return effective boolean permission map for owner, admin, or member."""
+    if is_cluster_owner(cfg, node_id):
         return {k: True for k in DEFAULT_MEMBER_PERMS}
     nid = str(node_id or cfg.get("node_id") or "").strip()
+    is_adm = is_cluster_admin(cfg, nid)
+    base = {k: True for k in DEFAULT_MEMBER_PERMS} if is_adm else dict(DEFAULT_MEMBER_PERMS)
     all_perms = normalize_member_permissions(cfg.get("member_permissions"))
     custom = all_perms.get(nid, {})
-    return {k: bool(custom.get(k, default_v)) for k, default_v in DEFAULT_MEMBER_PERMS.items()}
+    return {k: bool(custom.get(k, base[k])) for k in DEFAULT_MEMBER_PERMS}
 
 
 def has_cluster_perm(cfg: dict[str, Any], perm_key: str, node_id: str | None = None) -> bool:
-    """Check whether node_id holds a specific cluster permission."""
-    if is_cluster_admin(cfg, node_id):
+    """Check whether node_id holds a specific cluster permission (owner cannot be restricted)."""
+    if is_cluster_owner(cfg, node_id):
         return True
     return bool(get_member_permissions(cfg, node_id).get(perm_key, False))
 

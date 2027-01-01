@@ -239,8 +239,45 @@ class AdminRolesTests(unittest.TestCase):
         self.assertEqual(mc_cli.main(["owner", "transfer", "admin-pc"]), 1)
         self.assertEqual(mc_cli.main(["kick", "owner-pc"]), 1)
 
-        # Non-owner admin CAN change non-admin member permissions, but NOT owner's permissions
+        # Non-owner admin CAN change non-admin member permissions, but NOT owner's, own, or other admins' permissions
+        cfg_two_adm = dict(cfg)
+        cfg_two_adm["admins"] = ["owner-pc", "admin-pc", "admin-2"]
+        cfg_two_adm["peers"] = {
+            "owner-pc": {"name": "Owner", "endpoints": ["100.64.0.1:7842"]},
+            "admin-2": {"name": "Admin2", "endpoints": ["100.64.0.4:7842"]},
+            "member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]},
+        }
+        save_cluster_config(cfg_two_adm)
         self.assertEqual(mc_cli.main(["perms", "set", "owner-pc", "can_host=off"]), 1)
+        self.assertEqual(mc_cli.main(["perms", "set", "admin-2", "can_recover=off"]), 1)
+        self.assertEqual(mc_cli.main(["perms", "set", "admin-pc", "can_recover=off"]), 1)
+
+        # Owner CAN restrict admin-pc's permissions, and that restriction enforces across CLI & has_cluster_perm
+        o_two = load_cluster_config()
+        o_two["node_id"] = "owner-pc"
+        o_two["peers"] = {
+            "admin-pc": {"name": "AdminFriend", "endpoints": ["100.64.0.2:7842"]},
+            "admin-2": {"name": "Admin2", "endpoints": ["100.64.0.4:7842"]},
+            "member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]},
+        }
+        save_cluster_config(o_two)
+        with mock.patch("utils.cli_pairing._post_to_peers_parallel", return_value=[]):
+            self.assertEqual(mc_cli.main(["perms", "set", "admin-pc", "can_recover=off", "can_cleanup=off"]), 0)
+        restricted_admin_cfg = load_cluster_config()
+        restricted_admin_cfg["node_id"] = "admin-pc"
+        restricted_admin_cfg["peers"] = o_two["peers"]
+        save_cluster_config(restricted_admin_cfg)
+        self.assertFalse(mc_cli.has_cluster_perm(restricted_admin_cfg, "can_recover"))
+        self.assertFalse(mc_cli.has_cluster_perm(restricted_admin_cfg, "can_cleanup"))
+        self.assertTrue(mc_cli.has_cluster_perm(restricted_admin_cfg, "can_host"))
+        self.assertEqual(mc_cli.main(["recover", "--confirm-peer-offline"]), 1)
+        self.assertEqual(mc_cli.main(["cloud-cleanup"]), 1)
+
+        # Restore admin-pc defaults and test normal member permission setting
+        cfg["node_id"] = "admin-pc"
+        cfg["admins"] = ["owner-pc", "admin-pc"]
+        cfg["member_permissions"] = {}
+        save_cluster_config(cfg)
         with mock.patch("utils.cli_pairing._post_to_peers_parallel", return_value=[]):
             self.assertEqual(mc_cli.main(["perms", "set", "member-pc", "can_host=off", "can_invite=on"]), 0)
         self.assertEqual(
@@ -417,7 +454,17 @@ if (r.status !== 200 || r.data.state.member_permissions["host-d"].can_recover !=
 // 11. host-d with can_recover=true CAN recover (200)
 r = await post("/recover", { requester_id: "host-d", confirm_peer_offline: true });
 if (r.status !== 200) throw new Error("expected 200 perm recover got " + r.status);
-// 12. Owner host-a CAN transfer ownership to host-c (200)
+// 12. Owner host-a CAN restrict admin host-c's can_recover=false -> host-c recover gets 403
+r = await post("/set-permissions", { requester_id: "host-a", target_id: "host-c", permissions: { can_recover: false } });
+if (r.status !== 200) throw new Error("owner restrict admin failed " + r.status);
+r = await post("/recover", { requester_id: "host-c", confirm_peer_offline: true });
+if (r.status !== 403) throw new Error("expected 403 restricted admin recover got " + r.status);
+// 13. Non-owner admin host-c CANNOT modify another admin host-e's permissions (403)
+await post("/register-peer", { node_id: "host-e", name: "E" });
+await post("/set-admins", { requester_id: "host-a", admins: ["host-a", "host-c", "host-e"] });
+r = await post("/set-permissions", { requester_id: "host-c", target_id: "host-e", permissions: { can_recover: false } });
+if (r.status !== 403) throw new Error("expected 403 admin-vs-admin set-permissions got " + r.status);
+// 14. Owner host-a CAN transfer ownership to host-c (200)
 r = await post("/transfer-owner", { requester_id: "host-a", new_owner: "host-c" });
 if (r.status !== 200 || r.data.state.cluster_owner !== "host-c") throw new Error("owner transfer failed");
 console.log("OK");
