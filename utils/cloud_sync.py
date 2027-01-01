@@ -70,7 +70,21 @@ def _http_session():
     return sess
 
 
+def is_presign_mode(cfg: dict[str, Any]) -> bool:
+    """Return True when Cloud object access must use short-lived Worker-minted presigned URLs."""
+    mode = str(cfg.get("cloud_auth_mode") or "").strip().lower()
+    if mode == "presign":
+        return True
+    if mode == "legacy":
+        return False
+    explicit = str(cfg.get("cloud_storage_type") or "").strip().lower()
+    has_direct = bool(str(cfg.get("cloud_blob_sas_url") or "").strip() or s3_client.s3_configured(cfg))
+    return bool(explicit == "presign" and not has_direct)
+
+
 def _cloud_storage_kind(cfg: dict[str, Any]) -> str:
+    if is_presign_mode(cfg):
+        return "presign"
     explicit = str(cfg.get("cloud_storage_type") or "").strip().lower()
     if explicit == "s3" and s3_client.s3_configured(cfg):
         return "s3"
@@ -87,6 +101,14 @@ def cloud_configured(cfg: dict[str, Any]) -> bool:
         and _cloud_storage_kind(cfg)
         and str(cfg.get("cluster_secret") or "").strip()
     )
+
+
+def _append_url_query(url: str, extra_query: str) -> str:
+    if not extra_query:
+        return url
+    parsed = urlparse(url)
+    q = f"{parsed.query}&{extra_query}" if parsed.query else extra_query
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", q, ""))
 
 
 def _scoped_blob(cfg: dict[str, Any], rel_blob: str) -> str:
@@ -239,6 +261,61 @@ def fetch_cloud_state(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
     st = dict(data.get("state") or {})
     _sync_peers_from_cloud_state(cfg, st)
     return True, "OK", st
+
+
+def fetch_cloud_capabilities(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
+    """Query coordinator capabilities (e.g. cloud_presign support) without exposing secrets."""
+    ok, code, data = _do_request(cfg, "GET", "capabilities", timeout=6.0)
+    if ok and isinstance(data.get("capabilities"), dict):
+        return True, "OK", dict(data["capabilities"])
+    if code == 404:
+        ok_s, msg_s, data_s = _do_request(cfg, "GET", "state", timeout=6.0)
+        if ok_s:
+            caps = data_s.get("capabilities")
+            if isinstance(caps, dict):
+                return True, "OK", dict(caps)
+            return True, "Legacy coordinator", {"cloud_presign": False, "storage_type": ""}
+        return False, msg_s, {}
+    return False, str(data.get("msg") or f"HTTP {code}"), {}
+
+
+_PRESIGN_BATCH_SIZE = 50
+_MAX_PRESIGN_EXPIRES_S = 300
+
+
+def request_presigned_urls(
+    cfg: dict[str, Any],
+    items: list[dict[str, Any]],
+    *,
+    expires_s: int = _MAX_PRESIGN_EXPIRES_S,
+) -> dict[str, Any]:
+    """Request short-lived, scope-bound storage URLs from Worker /presign (no silent legacy downgrade)."""
+    if not items:
+        return {"storage_type": "", "prefix": "", "urls": []}
+    ttl = int(expires_s)
+    if ttl < 1 or ttl > _MAX_PRESIGN_EXPIRES_S:
+        raise ValueError(f"Presigned URL expiry must be between 1 and {_MAX_PRESIGN_EXPIRES_S} seconds")
+    nid = str(cfg.get("node_id") or "").strip()
+    if not nid:
+        raise RuntimeError("Local node_id missing for presigned URL request")
+
+    all_urls: list[dict[str, Any]] = []
+    storage_type = ""
+    scoped_prefix = ""
+    for start in range(0, len(items), _PRESIGN_BATCH_SIZE):
+        chunk = items[start : start + _PRESIGN_BATCH_SIZE]
+        payload = {"requester_id": nid, "expires_s": ttl, "requests": chunk}
+        ok, code, data = _do_request(cfg, "POST", "presign", payload=payload, timeout=12.0)
+        if not ok:
+            raise RuntimeError(f"Worker presign rejected (HTTP {code}): {redact_cloud_secrets(data.get('msg') or 'error')}")
+        storage_type = str(data.get("storage_type") or storage_type).strip().lower()
+        if "prefix" in data:
+            scoped_prefix = str(data.get("prefix") or "").strip().strip("/")
+        urls = data.get("urls")
+        if not isinstance(urls, list) or len(urls) != len(chunk):
+            raise RuntimeError("Worker presign returned malformed url list")
+        all_urls.extend(urls)
+    return {"storage_type": storage_type, "prefix": scoped_prefix, "urls": all_urls}
 
 
 def acquire_cloud_lock(
@@ -646,11 +723,11 @@ def _blob_exists_with_size(sas_url: str, blob_name: str, expected_size: int | No
     return False
 
 
-def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: str = "application/octet-stream") -> None:
+def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: str = "application/octet-stream", *, direct_url: str = "") -> None:
     sess = _http_session()
     if sess is None:
         raise RuntimeError("requests missing")
-    url = _blob_url(sas_url, blob_name)
+    url = direct_url or _blob_url(sas_url, blob_name)
     headers = {
         "x-ms-version": AZURE_API_VERSION,
         "x-ms-blob-type": "BlockBlob",
@@ -671,14 +748,14 @@ def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: 
         time.sleep(0.4 * (attempt + 1))
 
 
-def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int) -> None:
+def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int, *, direct_url: str = "") -> None:
     sess = _http_session()
     if sess is None:
         raise RuntimeError("requests missing")
     if expected_size <= BLOCK_THRESHOLD_BYTES:
         with open(fp, "rb") as fh:
             data = fh.read()
-        _upload_blob_bytes(sas_url, blob_name, data)
+        _upload_blob_bytes(sas_url, blob_name, data, direct_url=direct_url)
         return
 
     # Chunked Put Block + Put Block List for large files (region/jar files)
@@ -692,7 +769,8 @@ def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int
             raw_id = f"{idx:08d}".encode("ascii")
             b64_id = base64.b64encode(raw_id).decode("ascii")
             block_ids.append(b64_id)
-            b_url = _blob_url(sas_url, blob_name, f"comp=block&blockid={requests.utils.quote(b64_id, safe='')}")
+            extra_q = f"comp=block&blockid={requests.utils.quote(b64_id, safe='')}"
+            b_url = _append_url_query(direct_url, extra_q) if direct_url else _blob_url(sas_url, blob_name, extra_q)
             for attempt in range(3):
                 try:
                     r = sess.put(
@@ -719,7 +797,7 @@ def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int
     for bid in block_ids:
         xml_parts.append(f"<Latest>{bid}</Latest>")
     xml_parts.append("</BlockList>")
-    list_url = _blob_url(sas_url, blob_name, "comp=blocklist")
+    list_url = _append_url_query(direct_url, "comp=blocklist") if direct_url else _blob_url(sas_url, blob_name, "comp=blocklist")
     blocklist_bytes = "".join(xml_parts).encode("utf-8")
     for attempt in range(3):
         try:
@@ -741,11 +819,34 @@ def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int
         time.sleep(0.4 * (attempt + 1))
 
 
+def _parse_azure_blobs_xml(xml_bytes: bytes) -> tuple[dict[str, dict[str, Any]], str]:
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml_bytes)
+    existing: dict[str, dict[str, Any]] = {}
+    for blob in root.findall("./Blobs/Blob"):
+        name_el = blob.find("Name")
+        len_el = blob.find("./Properties/Content-Length")
+        lm_el = blob.find("./Properties/Last-Modified")
+        if name_el is not None and name_el.text:
+            bname = name_el.text.strip()
+            blen = int(len_el.text.strip()) if (len_el is not None and len_el.text) else -1
+            lm_str = lm_el.text.strip() if (lm_el is not None and lm_el.text) else ""
+            lm_ts = 0.0
+            if lm_str:
+                try:
+                    lm_ts = email.utils.parsedate_to_datetime(lm_str).timestamp()
+                except Exception:
+                    lm_ts = 0.0
+            existing[bname] = {"size": blen, "last_modified": lm_str, "last_modified_ts": lm_ts}
+    nm_el = root.find("NextMarker")
+    marker = nm_el.text.strip() if (nm_el is not None and nm_el.text) else ""
+    return existing, marker
+
+
 def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, dict[str, Any]]:
     """List container blobs under prefix with size and last_modified timestamp."""
     if requests is None:
         return {}
-    import xml.etree.ElementTree as ET
     sess = _http_session() or requests
     existing: dict[str, dict[str, Any]] = {}
     marker = ""
@@ -769,27 +870,113 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
                 if attempt == 2:
                     raise RuntimeError(f"Azure Blob list ({prefix}) failed: {_short_network_error(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
-        root = ET.fromstring(r.content)
-        for blob in root.findall("./Blobs/Blob"):
-            name_el = blob.find("Name")
-            len_el = blob.find("./Properties/Content-Length")
-            lm_el = blob.find("./Properties/Last-Modified")
-            if name_el is not None and name_el.text:
-                bname = name_el.text.strip()
-                blen = int(len_el.text.strip()) if (len_el is not None and len_el.text) else -1
-                lm_str = lm_el.text.strip() if (lm_el is not None and lm_el.text) else ""
-                lm_ts = 0.0
-                if lm_str:
-                    try:
-                        lm_ts = email.utils.parsedate_to_datetime(lm_str).timestamp()
-                    except Exception:
-                        lm_ts = 0.0
-                existing[bname] = {"size": blen, "last_modified": lm_str, "last_modified_ts": lm_ts}
-        nm_el = root.find("NextMarker")
-        marker = nm_el.text.strip() if (nm_el is not None and nm_el.text) else ""
+        page_blobs, marker = _parse_azure_blobs_xml(r.content)
+        existing.update(page_blobs)
         if not marker:
             break
     return existing
+
+
+def _presign_list_objects(cfg: dict[str, Any], prefix: str = "objects/") -> tuple[str, dict[str, dict[str, Any]]]:
+    """List manifests/ or objects/ via short-lived Worker presigned URLs, normalizing keys relative to Worker prefix."""
+    import xml.etree.ElementTree as ET
+    sess = _http_session() or requests
+    if sess is None:
+        raise RuntimeError("requests missing")
+    existing: dict[str, dict[str, Any]] = {}
+    cursor = ""
+    storage_type = ""
+    while True:
+        req_item: dict[str, Any] = {"op": "list", "prefix": prefix}
+        res_meta = request_presigned_urls(cfg, [req_item], expires_s=_MAX_PRESIGN_EXPIRES_S)
+        storage_type = res_meta["storage_type"]
+        scoped_pref = str(res_meta.get("prefix") or "").strip("/")
+        strip_head = f"{scoped_pref}/" if scoped_pref else ""
+        if cursor:
+            if storage_type == "azure":
+                req_item["marker"] = cursor
+            else:
+                req_item["continuation_token"] = cursor
+            res_meta = request_presigned_urls(cfg, [req_item], expires_s=_MAX_PRESIGN_EXPIRES_S)
+        entry = res_meta["urls"][0]
+        list_url = entry["url"]
+        r = None
+        for attempt in range(3):
+            try:
+                hdrs = {"x-ms-version": AZURE_API_VERSION} if storage_type == "azure" else {}
+                r = sess.get(list_url, headers=hdrs, timeout=20.0)
+                if r.status_code == 200:
+                    break
+                if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                    raise RuntimeError(f"Presigned cloud list ({prefix}) failed (HTTP {r.status_code}): {redact_cloud_secrets(r.text)[:200]}")
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and f"Presigned cloud list ({prefix}) failed" in str(exc):
+                    raise
+                if attempt == 2:
+                    raise RuntimeError(f"Presigned cloud list ({prefix}) failed: {_short_network_error(exc)}") from exc
+            time.sleep(0.4 * (attempt + 1))
+
+        if storage_type == "azure":
+            raw_page, cursor = _parse_azure_blobs_xml(r.content)
+        else:
+            root = ET.fromstring(r.content)
+            raw_page = {}
+            is_trunc = False
+            next_tok = ""
+            for child in root:
+                name_c = child.tag.split("}", 1)[-1]
+                if name_c == "IsTruncated" and child.text:
+                    is_trunc = child.text.strip().lower() == "true"
+                elif name_c == "NextContinuationToken" and child.text:
+                    next_tok = child.text.strip()
+                elif name_c == "Contents":
+                    k_val, sz_val, lm_str = "", -1, ""
+                    for el in child:
+                        en = el.tag.split("}", 1)[-1]
+                        txt = (el.text or "").strip()
+                        if en == "Key":
+                            k_val = txt
+                        elif en == "Size" and txt:
+                            try:
+                                sz_val = int(txt)
+                            except ValueError:
+                                sz_val = -1
+                        elif en == "LastModified":
+                            lm_str = txt
+                    if k_val:
+                        lm_ts = 0.0
+                        if lm_str:
+                            try:
+                                lm_ts = datetime.datetime.fromisoformat(lm_str.replace("Z", "+00:00")).timestamp()
+                            except Exception:
+                                try:
+                                    lm_ts = email.utils.parsedate_to_datetime(lm_str).timestamp()
+                                except Exception:
+                                    lm_ts = 0.0
+                        raw_page[k_val] = {"size": sz_val, "last_modified": lm_str, "last_modified_ts": lm_ts}
+            cursor = next_tok if is_trunc else ""
+
+        for raw_k, meta in raw_page.items():
+            norm_k = raw_k[len(strip_head):] if (strip_head and raw_k.startswith(strip_head)) else raw_k
+            existing[norm_k] = meta
+        if not cursor:
+            break
+    return storage_type, existing
+
+
+def _make_presign_s3_signer(cfg: dict[str, Any]):
+    """Build sign_fn callback for s3_client.upload_file multipart operations using short-lived Worker URLs."""
+    def _sign(op: str, rel_key: str, qp: dict[str, str] | None, _payload_sha: str, extra_hdrs: dict[str, str] | None):
+        item: dict[str, Any] = {"op": op, "key": rel_key}
+        if qp:
+            if "partNumber" in qp:
+                item["part_number"] = int(qp["partNumber"])
+            if "uploadId" in qp:
+                item["upload_id"] = str(qp["uploadId"])
+        res = request_presigned_urls(cfg, [item], expires_s=_MAX_PRESIGN_EXPIRES_S)
+        hdrs = dict(extra_hdrs or {})
+        return res["urls"][0]["url"], hdrs
+    return _sign
 
 
 def _list_existing_object_blobs(sas_url: str, *, prefix: str = "objects/") -> dict[str, int]:
@@ -865,11 +1052,11 @@ def _mint_temp_delete_sas(sas_url: str, ttl_minutes: int = 20) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", sas_q, ""))
 
 
-def _delete_blob(sas_url: str, blob_name: str) -> None:
+def _delete_blob(sas_url: str, blob_name: str, *, direct_url: str = "") -> None:
     sess = _http_session()
     if sess is None:
         raise RuntimeError("requests missing")
-    url = _blob_url(sas_url, blob_name)
+    url = direct_url or _blob_url(sas_url, blob_name)
     for attempt in range(3):
         try:
             r = sess.delete(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
@@ -934,10 +1121,13 @@ def cleanup_cloud_storage(
 
         storage_kind = _cloud_storage_kind(cfg)
         read_sas = str(cfg.get("cloud_blob_sas_url") or "").strip()
-        manifest_prefix = _scoped_blob(cfg, "manifests/")
-        object_prefix = _scoped_blob(cfg, "objects/")
+        manifest_prefix = "manifests/" if storage_kind == "presign" else _scoped_blob(cfg, "manifests/")
+        object_prefix = "objects/" if storage_kind == "presign" else _scoped_blob(cfg, "objects/")
+        presign_backend = ""
         progress(15, "Listing cloud manifests...")
-        if storage_kind == "s3":
+        if storage_kind == "presign":
+            presign_backend, manifest_blobs = _presign_list_objects(cfg, prefix="manifests/")
+        elif storage_kind == "s3":
             manifest_blobs = s3_client.list_objects(_http_session(), cfg, prefix=manifest_prefix)
         else:
             manifest_blobs = _list_container_blobs(read_sas, prefix=manifest_prefix)
@@ -968,9 +1158,17 @@ def cleanup_cloud_storage(
         progress(30, f"Verifying {len(kept_blobs)} kept manifest(s) before pruning...")
         referenced_shas: set[str] = set()
         sess = _http_session()
-        for bname in sorted(kept_blobs):
+        kept_sorted = sorted(kept_blobs)
+        presign_get_urls: dict[str, str] = {}
+        if storage_kind == "presign" and kept_sorted:
+            p_res = request_presigned_urls(cfg, [{"op": "get", "key": b} for b in kept_sorted], expires_s=_MAX_PRESIGN_EXPIRES_S)
+            presign_backend = p_res["storage_type"] or presign_backend
+            presign_get_urls = {b: p_res["urls"][i]["url"] for i, b in enumerate(kept_sorted)}
+        for bname in kept_sorted:
             expected_sha = bname[len(manifest_prefix) : -len(".json")].lower()
-            if storage_kind == "s3":
+            if storage_kind == "presign":
+                r_m = sess.get(presign_get_urls[bname], timeout=30.0)
+            elif storage_kind == "s3":
                 r_m = s3_client.get_object_response(sess, cfg, bname, timeout=30.0)
             else:
                 m_url = _blob_url(read_sas, bname)
@@ -992,7 +1190,9 @@ def cleanup_cloud_storage(
             return False, "Fail-closed abort: kept manifests resolved 0 referenced objects.", {}
 
         progress(50, "Scanning cloud storage objects for unreferenced stale data...")
-        if storage_kind == "s3":
+        if storage_kind == "presign":
+            presign_backend, obj_blobs = _presign_list_objects(cfg, prefix="objects/")
+        elif storage_kind == "s3":
             obj_blobs = s3_client.list_objects(sess, cfg, prefix=object_prefix)
         else:
             obj_blobs = _list_container_blobs(read_sas, prefix=object_prefix)
@@ -1037,7 +1237,21 @@ def cleanup_cloud_storage(
             progress(100, f"Cloud already clean ({len(kept_blobs)} manifest(s), {summary['kept_objects']} object(s), {summary['kept_mb']} MB).")
             return True, f"Cloud already clean (0 orphaned objects; keeping {len(kept_blobs)} snapshot(s), {summary['kept_mb']} MB).", summary
 
-        if storage_kind == "s3":
+        if storage_kind == "presign":
+            del_targets = stale_manifests + [it[0] for it in orphaned_objects]
+            del_url_map: dict[str, str] = {}
+            if del_targets:
+                p_del = request_presigned_urls(cfg, [{"op": "delete", "key": k} for k in del_targets], expires_s=_MAX_PRESIGN_EXPIRES_S)
+                presign_backend = p_del["storage_type"] or presign_backend
+                del_url_map = {k: p_del["urls"][i]["url"] for i, k in enumerate(del_targets)}
+
+            def _do_delete(bname: str) -> None:
+                u = del_url_map.get(bname) or request_presigned_urls(cfg, [{"op": "delete", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
+                if presign_backend == "azure":
+                    _delete_blob("", bname, direct_url=u)
+                else:
+                    s3_client.delete_object(sess, cfg, bname, presigned_url=u)
+        elif storage_kind == "s3":
             adm_k = str(admin_s3_access_key or os.environ.get("MC_S3_ADMIN_KEY") or "").strip()
             adm_s = str(admin_s3_secret_key or os.environ.get("MC_S3_ADMIN_SECRET") or "").strip()
             del_cfg = dict(cfg)
@@ -1194,9 +1408,16 @@ def push_server_to_cloud(
 
     try:
         progress(28, "Checking which files are already synced in cloud...")
-        obj_prefix = _scoped_blob(cfg, "objects/")
+        obj_prefix = "objects/" if storage_kind == "presign" else _scoped_blob(cfg, "objects/")
+        presign_backend = ""
         has_pref = bool(str(cfg.get("cloud_prefix") or "").strip().strip("/"))
-        if storage_kind == "s3":
+        if storage_kind == "presign":
+            try:
+                presign_backend, raw_ps = _presign_list_objects(cfg, prefix="objects/")
+            except Exception as exc:
+                return False, f"Failed to list existing Cloud objects before push: {redact_cloud_secrets(exc)}", {}
+            existing = {k: int(v.get("size", -1)) for k, v in raw_ps.items()}
+        elif storage_kind == "s3":
             try:
                 raw_s3 = s3_client.list_objects(_http_session(), cfg, prefix=obj_prefix)
             except Exception as exc:
@@ -1225,6 +1446,17 @@ def push_server_to_cloud(
             to_upload.append((sha, fp, sz, rel_posix))
             upload_bytes += sz
 
+        presign_put_map: dict[str, str] = {}
+        if storage_kind == "presign" and to_upload:
+            small_or_az = [f"{obj_prefix}{sha}" for sha, _fp, sz, _rel in to_upload if (presign_backend == "azure" or sz <= BLOCK_THRESHOLD_BYTES)]
+            if small_or_az:
+                try:
+                    p_up = request_presigned_urls(cfg, [{"op": "put", "key": k} for k in small_or_az], expires_s=_MAX_PRESIGN_EXPIRES_S)
+                    presign_backend = p_up["storage_type"] or presign_backend
+                    presign_put_map = {k: p_up["urls"][i]["url"] for i, k in enumerate(small_or_az)}
+                except Exception as exc:
+                    return False, f"Cloud push authorization failed ({redact_cloud_secrets(exc)}).", {}
+
         total_up = max(1, upload_bytes)
         done_bytes = 0
         done_count = 0
@@ -1243,7 +1475,16 @@ def push_server_to_cloud(
                 raise RuntimeError(f"lost upload lease ({lease.lost_error})")
             bname = f"{obj_prefix}{sha}"
             try:
-                if storage_kind == "s3":
+                if storage_kind == "presign":
+                    if presign_backend == "azure":
+                        u_put = presign_put_map.get(bname) or request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
+                        _upload_blob_file("", bname, fp, sz, direct_url=u_put)
+                    elif sz <= BLOCK_THRESHOLD_BYTES:
+                        u_put = presign_put_map.get(bname) or request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
+                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, presigned_url=u_put)
+                    else:
+                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, sign_fn=_make_presign_s3_signer(cfg))
+                elif storage_kind == "s3":
                     s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
                 else:
                     _upload_blob_file(sas_url, bname, fp, sz)
@@ -1275,9 +1516,17 @@ def push_server_to_cloud(
 
         progress(90, "Uploading verified manifest to cloud...")
         manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
-        manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha}.json")
+        manifest_key = f"manifests/{manifest_sha}.json" if storage_kind == "presign" else _scoped_blob(cfg, f"manifests/{manifest_sha}.json")
         try:
-            if storage_kind == "s3":
+            if storage_kind == "presign":
+                p_man = request_presigned_urls(cfg, [{"op": "put", "key": manifest_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)
+                presign_backend = p_man["storage_type"] or presign_backend
+                m_put_url = p_man["urls"][0]["url"]
+                if presign_backend == "azure":
+                    _upload_blob_bytes("", manifest_key, manifest_bytes, content_type="application/json", direct_url=m_put_url)
+                else:
+                    s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json", presigned_url=m_put_url)
+            elif storage_kind == "s3":
                 s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json")
             else:
                 _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
@@ -1323,12 +1572,21 @@ def pull_server_from_cloud(
     server_dir.mkdir(parents=True, exist_ok=True)
 
     progress(10, "Downloading cloud manifest...")
-    manifest_key = _scoped_blob(cfg, f"manifests/{manifest_sha256}.json")
+    manifest_key = f"manifests/{manifest_sha256}.json" if storage_kind == "presign" else _scoped_blob(cfg, f"manifests/{manifest_sha256}.json")
     manifest = None
     sess_m = _http_session() or requests
+    presign_m_url = ""
+    if storage_kind == "presign":
+        try:
+            pm = request_presigned_urls(cfg, [{"op": "get", "key": manifest_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)
+            presign_m_url = pm["urls"][0]["url"]
+        except Exception as exc:
+            return False, f"Cloud manifest authorization failed: {redact_cloud_secrets(exc)}"
     for attempt in range(3):
         try:
-            if storage_kind == "s3":
+            if storage_kind == "presign":
+                r_m = sess_m.get(presign_m_url, timeout=30.0)
+            elif storage_kind == "s3":
                 r_m = s3_client.get_object_response(sess_m, cfg, manifest_key, timeout=30.0)
             else:
                 m_url = _blob_url(sas_url, manifest_key)
@@ -1371,6 +1629,8 @@ def pull_server_from_cloud(
         f"{len(plan['unchanged'])} unchanged...",
     )
 
+    presign_dl_urls: dict[str, str] = {}
+
     def _dl_one(item: dict[str, Any]) -> None:
         nonlocal done_bytes, done_count, last_reported_pct
         rel_posix = item["path"]
@@ -1378,10 +1638,15 @@ def pull_server_from_cloud(
         sha = str(item["sha256"]).lower()
         sess = _http_session()
         if not stage_has_verified_file(stage_root, rel_posix, sz, sha):
-            obj_key = _scoped_blob(cfg, f"objects/{sha}")
+            obj_key = f"objects/{sha}" if storage_kind == "presign" else _scoped_blob(cfg, f"objects/{sha}")
             for attempt in range(3):
                 try:
-                    if storage_kind == "s3":
+                    if storage_kind == "presign":
+                        dl_u = presign_dl_urls.get(obj_key)
+                        if not dl_u:
+                            dl_u = request_presigned_urls(cfg, [{"op": "get", "key": obj_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
+                        cm = sess.get(dl_u, stream=True, timeout=300.0)
+                    elif storage_kind == "s3":
                         cm = s3_client.get_object_response(sess, cfg, obj_key, stream=True, timeout=300.0)
                     else:
                         b_url = _blob_url(sas_url, obj_key)
@@ -1419,10 +1684,21 @@ def pull_server_from_cloud(
 
     if to_dl:
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
-                futs = [pool.submit(_dl_one, it) for it in to_dl]
-                for fut in concurrent.futures.as_completed(futs):
-                    fut.result()
+            if storage_kind == "presign":
+                for start in range(0, len(to_dl), _PRESIGN_BATCH_SIZE):
+                    batch = to_dl[start : start + _PRESIGN_BATCH_SIZE]
+                    batch_keys = list(dict.fromkeys(f"objects/{str(it['sha256']).lower()}" for it in batch))
+                    p_dl = request_presigned_urls(cfg, [{"op": "get", "key": k} for k in batch_keys], expires_s=_MAX_PRESIGN_EXPIRES_S)
+                    presign_dl_urls.update({batch_keys[i]: p_dl["urls"][i]["url"] for i in range(len(batch_keys))})
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                        futs = [pool.submit(_dl_one, it) for it in batch]
+                        for fut in concurrent.futures.as_completed(futs):
+                            fut.result()
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                    futs = [pool.submit(_dl_one, it) for it in to_dl]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
         except Exception as exc:
             return False, f"Cloud download failed: {_short_network_error(exc)}. Local files were untouched; check your internet connection and retry."
 

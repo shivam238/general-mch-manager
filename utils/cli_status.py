@@ -221,6 +221,8 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False,
             if ok_cs:
                 print(f"  Cloud Owner:         {cs.get('owner_name') or cs.get('owner_id') or '-'} (epoch {cs.get('epoch')})")
                 print(f"  Cloud MC State:      {cs.get('mc_state')} | Sync State: {cs.get('sync_state')}")
+                auth_lbl = "Presigned (Worker-issued, <=300s)" if c.is_presign_mode(cfg) else "Legacy (shared keys on hosts)"
+                print(f"  Cloud Auth Mode:     {auth_lbl}")
                 pstart = cs.get("pending_start")
                 if isinstance(pstart, dict) and pstart.get("node_id"):
                     print(f"  Cloud Lease:         {pstart.get('node_name') or pstart.get('node_id')} ({pstart.get('detail') or pstart.get('phase')})")

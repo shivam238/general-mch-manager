@@ -52,8 +52,22 @@ If you want friends to host even while your PC is shut down:
    ```bash
    npx wrangler secret put CLUSTER_SECRET
    ```
-2. **Choose One Free Object Storage Provider:**
-   - **Option A — Backblaze B2 (Recommended Free, 10 GB Free, No Credit Card) or Cloudflare R2 (10 GB Free):**
+   - **Recommended — Worker-Issued Presigned Cloud Mode (`cloud_auth_mode: "presign"`):**
+     Keep S3/R2/B2 or Azure storage credentials **only on the Cloudflare Worker** so invite tokens (`MCHOST-PAIR-v1:...`) never carry long-lived storage keys, and kicking a member + rotating `CLUSTER_SECRET` stops future URL minting immediately (already-minted URLs expire within `<= 300s`):
+     ```bash
+     # S3 / R2 / Backblaze B2 (keep keys off friends' PCs):
+     npx wrangler secret put S3_ENDPOINT
+     npx wrangler secret put S3_BUCKET
+     npx wrangler secret put S3_ACCESS_KEY
+     npx wrangler secret put S3_SECRET_KEY
+     # Optional separate delete key for cloud-cleanup:
+     npx wrangler secret put S3_ADMIN_ACCESS_KEY
+     npx wrangler secret put S3_ADMIN_SECRET_KEY
+     ```
+     Then choose **`[3] Worker-Issued Presigned URLs`** in `mcserver wizard` (or set `"cloud_auth_mode": "presign"` and clear client storage keys in `cluster_config.json`).
+     - **Migrating an existing legacy cluster:** Deploy the updated `worker.js` with the storage secrets above, set `"cloud_auth_mode": "presign"`, remove `cloud_s3_access_key`/`cloud_s3_secret_key`/`cloud_blob_sas_url` from `cluster_config.json`, rotate your old shared storage keys on B2/R2/Azure, and re-run `mcserver pair-init --invite` for new members.
+     - **Local isolated Worker testing (`wrangler dev`):** See `cloudflare_worker/wrangler.dev.example.jsonc` for an isolated local dev config (never put real credentials in committed files).
+   - **Legacy Shared-Key Mode — Backblaze B2 / Cloudflare R2 / Azure Blob:**
      1. Create a private bucket (e.g. `my-smp`) and note the S3 Endpoint URL (e.g. `https://s3.us-west-004.backblazeb2.com` for B2, or `https://<account_id>.r2.cloudflarestorage.com` for R2).
      2. **Backblaze B2 Lifecycle Rule (Recovery vs Space):**
         - Set **Custom Lifecycle Rule** to keep hidden/prior file versions for **30 days** (`daysFromHidingToDeleting: 30`, `daysFromUploadingToHiding: null`). This lets you recover overwritten/hidden files for 30 days, after which space is freed automatically. (If you want immediate space reclaim after `cloud-cleanup` with zero retention window, choose *"Keep only the last version of the file"*, knowing hidden files purge right away.)

@@ -186,12 +186,12 @@ Cloud setup is covered in [SETUP.md](SETUP.md).
 PassMyWorld is made for small groups who trust each other.
 
 > [!WARNING]
-> - **Every member is effectively an admin.** All hosts share one `cluster_secret`.
+> - **Every member is trusted.** Hosts share `cluster_secret` and verify peer/Worker actions with per-node Ed25519 keys.
 > - **Mods and plugins are code.** Synced JARs run on every host's PC.
-> - **Invite tokens are passwords.** They contain the secret, and cloud credentials in cloud mode.
+> - **Invite tokens are sensitive.** In **Presigned Cloud mode** (`cloud_auth_mode: "presign"`), invite tokens omit S3/Azure/DuckDNS secrets and the Cloudflare Worker issues short-lived (`<= 300s`), path- and lease-scoped URLs; in **Legacy Cloud mode**, invite tokens include shared storage credentials.
 > - **Use Tailscale for peer-to-peer.** Direct sync is plain HTTP, so don't expose it publicly.
 
-Requests are HMAC-signed with replay protection, handover manifests are signed with the request nonce, and local control routes require a private token.
+Requests are HMAC-signed with replay protection, cluster/Worker actions use per-node Ed25519 signatures, handover manifests are signed with the request nonce, and local control routes require a private token.
 
 ---
 

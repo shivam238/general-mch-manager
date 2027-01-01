@@ -2,6 +2,236 @@ import { DurableObject } from "cloudflare:workers";
 
 const HMAC_WINDOW_SECONDS = 180;
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_PRESIGN_EXPIRES_SECONDS = 300;
+const MAX_PRESIGN_BATCH = 50;
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const VALID_CLOUD_REL_KEY_RE = /^(?:manifests\/[0-9a-f]{64}\.json|objects\/[0-9a-f]{64})$/;
+const VALID_LIST_PREFIX_RE = /^(?:|manifests\/|objects\/)$/;
+const VALID_UPLOAD_ID_RE = /^[A-Za-z0-9._~+/=-]{1,256}$/;
+
+function rfc3986Encode(str) {
+  return encodeURIComponent(String(str)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function bytesToHex(bytes) {
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function bytesToBase64(bytes) {
+  const arr = new Uint8Array(bytes);
+  let bin = "";
+  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(String(b64 || "").trim());
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function hmacSha256Raw(keyBytes, msg) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(msg));
+  return new Uint8Array(sig);
+}
+
+function inferS3Region(endpoint, explicitRegion = "") {
+  const clean = String(explicitRegion || "").trim();
+  if (clean) return clean;
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    if (host.endsWith(".r2.cloudflarestorage.com")) return "auto";
+    const mB2 = host.match(/^s3\.([a-z0-9-]+)\.backblazeb2\.com$/);
+    if (mB2) return mB2[1];
+    const mAws = host.match(/\.s3[.-]([a-z0-9-]+)\.amazonaws\.com$/);
+    if (mAws) return mAws[1];
+  } catch {}
+  return "us-east-1";
+}
+
+function resolvePresignStorage(env, clusterId) {
+  if (!env || typeof env !== "object") return null;
+  let rawEntry = null;
+  let fromClusterMap = false;
+  const rawMap = String(env.CLOUD_STORAGE_SECRETS || "").trim();
+  if (rawMap) {
+    try {
+      const parsed = JSON.parse(rawMap);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        if (parsed[clusterId] && typeof parsed[clusterId] === "object") {
+          rawEntry = parsed[clusterId];
+          fromClusterMap = true;
+        } else if (parsed["*"] && typeof parsed["*"] === "object") {
+          rawEntry = parsed["*"];
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!rawEntry) {
+    const s3Ep = String(env.S3_ENDPOINT || "").trim();
+    const s3Bk = String(env.S3_BUCKET || "").trim();
+    const s3Ak = String(env.S3_ACCESS_KEY || "").trim();
+    const s3Sk = String(env.S3_SECRET_KEY || "").trim();
+    const azAcct = String(env.AZURE_STORAGE_ACCOUNT || "").trim();
+    const azCont = String(env.AZURE_STORAGE_CONTAINER || "").trim();
+    const azKey = String(env.AZURE_STORAGE_KEY || "").trim();
+    if (s3Ep && s3Bk && s3Ak && s3Sk) {
+      rawEntry = {
+        type: "s3",
+        endpoint: s3Ep,
+        bucket: s3Bk,
+        region: String(env.S3_REGION || "").trim(),
+        access_key: s3Ak,
+        secret_key: s3Sk,
+        admin_access_key: String(env.S3_ADMIN_ACCESS_KEY || "").trim(),
+        admin_secret_key: String(env.S3_ADMIN_SECRET_KEY || "").trim(),
+        prefix: env.CLOUD_PREFIX != null ? String(env.CLOUD_PREFIX) : undefined,
+      };
+    } else if (azAcct && azCont && azKey) {
+      rawEntry = {
+        type: "azure",
+        account: azAcct,
+        container: azCont,
+        account_key: azKey,
+        endpoint: String(env.AZURE_BLOB_ENDPOINT || `https://${azAcct}.blob.core.windows.net`).trim(),
+        prefix: env.CLOUD_PREFIX != null ? String(env.CLOUD_PREFIX) : undefined,
+      };
+    }
+  }
+  if (!rawEntry || typeof rawEntry !== "object") return null;
+
+  // Confine clusters sharing a flat storage bucket to their own clusterId namespace unless explicitly configured.
+  const rawPrefix = rawEntry.prefix != null
+    ? String(rawEntry.prefix).trim().replace(/^\/+|\/+$/g, "")
+    : (fromClusterMap ? clusterId : clusterId);
+
+  const kind = String(rawEntry.type || "").trim().toLowerCase() || (rawEntry.account_key ? "azure" : "s3");
+  if (kind === "azure") {
+    const account = String(rawEntry.account || "").trim();
+    const container = String(rawEntry.container || "").trim().replace(/^\/+|\/+$/g, "");
+    const accountKey = String(rawEntry.account_key || "").trim();
+    let endpoint = String(rawEntry.endpoint || (account ? `https://${account}.blob.core.windows.net` : "")).trim().replace(/\/+$/, "");
+    if (endpoint && !endpoint.includes("://")) endpoint = `https://${endpoint}`;
+    if (!account || !container || !accountKey || !endpoint) return null;
+    return { type: "azure", account, container, account_key: accountKey, endpoint, prefix: rawPrefix };
+  }
+
+  let endpoint = String(rawEntry.endpoint || "").trim().replace(/\/+$/, "");
+  if (endpoint && !endpoint.includes("://")) endpoint = `https://${endpoint}`;
+  const bucket = String(rawEntry.bucket || "").trim().replace(/^\/+|\/+$/g, "");
+  const accessKey = String(rawEntry.access_key || "").trim();
+  const secretKey = String(rawEntry.secret_key || "").trim();
+  if (!endpoint || !bucket || !accessKey || !secretKey) return null;
+  const region = inferS3Region(endpoint, rawEntry.region || "");
+  return {
+    type: "s3",
+    endpoint,
+    bucket,
+    region,
+    access_key: accessKey,
+    secret_key: secretKey,
+    admin_access_key: String(rawEntry.admin_access_key || "").trim(),
+    admin_secret_key: String(rawEntry.admin_secret_key || "").trim(),
+    prefix: rawPrefix,
+  };
+}
+
+async function signS3PresignedUrl(storage, { method, relKey = "", queryParams = null, expiresS = 300, useAdminCreds = false, nowDate = null }) {
+  const now = nowDate || new Date();
+  const isoCompact = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const amzDate = `${isoCompact.slice(0, 8)}T${isoCompact.slice(9, 15)}Z`;
+  const dateStamp = isoCompact.slice(0, 8);
+  const ak = (useAdminCreds && storage.admin_access_key) ? storage.admin_access_key : storage.access_key;
+  const sk = (useAdminCreds && storage.admin_secret_key) ? storage.admin_secret_key : storage.secret_key;
+
+  const ep = new URL(storage.endpoint);
+  const basePath = ep.pathname.replace(/\/+$/, "");
+  const cleanKey = String(relKey || "").replace(/^\/+/, "");
+  const rawPath = cleanKey ? `${basePath}/${storage.bucket}/${cleanKey}` : `${basePath}/${storage.bucket}`;
+  const canonicalUri = rawPath.split("/").map((seg) => (seg ? rfc3986Encode(seg) : "")).join("/") || "/";
+
+  const scope = `${dateStamp}/${storage.region}/s3/aws4_request`;
+  const qp = { ...(queryParams || {}) };
+  qp["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256";
+  qp["X-Amz-Credential"] = `${ak}/${scope}`;
+  qp["X-Amz-Date"] = amzDate;
+  qp["X-Amz-Expires"] = String(expiresS);
+  qp["X-Amz-SignedHeaders"] = "host";
+
+  const encodedPairs = Object.entries(qp).map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v)]);
+  encodedPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
+  const canonQuery = encodedPairs.map(([k, v]) => `${k}=${v}`).join("&");
+
+  const canonicalHeaders = `host:${ep.host}\n`;
+  const canonicalRequest = [
+    method.toUpperCase(),
+    canonicalUri,
+    canonQuery,
+    canonicalHeaders,
+    "host",
+    "UNSIGNED-PAYLOAD",
+  ].join("\n");
+
+  const canonReqHash = await sha256Hex(new TextEncoder().encode(canonicalRequest));
+  const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, canonReqHash].join("\n");
+  const enc = new TextEncoder();
+  const kDate = await hmacSha256Raw(enc.encode(`AWS4${sk}`), dateStamp);
+  const kRegion = await hmacSha256Raw(kDate, storage.region);
+  const kService = await hmacSha256Raw(kRegion, "s3");
+  const kSigning = await hmacSha256Raw(kService, "aws4_request");
+  const sigHex = bytesToHex(await hmacSha256Raw(kSigning, stringToSign));
+
+  const signedUrl = `${ep.origin}${canonicalUri}?${canonQuery}&X-Amz-Signature=${sigHex}`;
+  return { url: signedUrl, expires_at_utc: new Date(now.getTime() + expiresS * 1000).toISOString() };
+}
+
+async function signAzureBlobSasUrl(storage, { relKey = "", extraQuery = null, permissions = "r", resourceType = "b", expiresS = 300, nowDate = null }) {
+  const now = nowDate || new Date();
+  const startDt = new Date(now.getTime() - 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const expDt = new Date(now.getTime() + expiresS * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const ep = new URL(storage.endpoint);
+  const spr = ep.protocol === "http:" ? "https,http" : "https";
+  const cleanKey = String(relKey || "").replace(/^\/+/, "");
+  const canonRes = resourceType === "c"
+    ? `/blob/${storage.account}/${storage.container}`
+    : `/blob/${storage.account}/${storage.container}/${cleanKey}`;
+  const sv = "2023-11-03";
+  const stringToSign = [
+    permissions,
+    startDt,
+    expDt,
+    canonRes,
+    "", // signedIdentifier
+    "", // signedIP
+    spr,
+    sv,
+    resourceType,
+    "", // snapshotTime
+    "", // signedEncryptionScope
+    "", // rscc
+    "", // rscd
+    "", // rsce
+    "", // rscl
+    "", // rsct
+  ].join("\n");
+  const keyBytes = base64ToBytes(storage.account_key);
+  const sig = bytesToBase64(await hmacSha256Raw(keyBytes, stringToSign));
+
+  const sasParams = new URLSearchParams({ sv, st: startDt, se: expDt, sr: resourceType, sp: permissions, spr, sig });
+  if (extraQuery && typeof extraQuery === "object") {
+    for (const [k, v] of Object.entries(extraQuery)) {
+      sasParams.set(k, String(v));
+    }
+  }
+  const encodedPath = resourceType === "c"
+    ? `${ep.pathname.replace(/\/+$/, "")}/${rfc3986Encode(storage.container)}`
+    : `${ep.pathname.replace(/\/+$/, "")}/${rfc3986Encode(storage.container)}/${cleanKey.split("/").map(rfc3986Encode).join("/")}`;
+  return { url: `${ep.origin}${encodedPath}?${sasParams.toString()}`, expires_at_utc: new Date(now.getTime() + expiresS * 1000).toISOString() };
+}
 
 function base64UrlToBytes(b64u) {
   const clean = String(b64u || "").trim();
@@ -170,6 +400,7 @@ export class ClusterLockDO extends DurableObject {
       member_permissions: {},
       public_keys: {},
       peers: {},
+      revoked_peers: [],
       updated_at_utc: new Date().toISOString(),
       history: [],
     };
@@ -178,6 +409,8 @@ export class ClusterLockDO extends DurableObject {
   _canHost(state, reqId) {
     const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
     const adminsList = Array.isArray(state.admins) ? state.admins : [];
+    const revokedList = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
+    if (revokedList.includes(reqId)) return false;
     if (!ownerId && adminsList.length === 0) return true;
     if (ownerId && reqId === ownerId) return true;
     const perms = state.member_permissions && state.member_permissions[reqId];
@@ -190,6 +423,8 @@ export class ClusterLockDO extends DurableObject {
   _canCleanup(state, reqId) {
     const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
     const adminsList = Array.isArray(state.admins) ? state.admins : [];
+    const revokedList = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
+    if (revokedList.includes(reqId)) return false;
     if (!ownerId && adminsList.length === 0) return true;
     if (ownerId && reqId === ownerId) return true;
     const isAdmin = adminsList.includes(reqId);
@@ -306,6 +541,19 @@ export class ClusterLockDO extends DurableObject {
     return state;
   }
 
+  _capabilities(clusterId) {
+    const sc = resolvePresignStorage(this.env, clusterId);
+    if (!sc) {
+      return { cloud_presign: false, storage_type: "", max_expires_s: MAX_PRESIGN_EXPIRES_SECONDS };
+    }
+    return {
+      cloud_presign: true,
+      storage_type: sc.type,
+      prefix: sc.prefix,
+      max_expires_s: MAX_PRESIGN_EXPIRES_SECONDS,
+    };
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
@@ -326,7 +574,7 @@ export class ClusterLockDO extends DurableObject {
       this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", nonce, exp);
     }
 
-    if (request.method === "GET" && action === "state") {
+    if (request.method === "GET" && (action === "state" || action === "capabilities")) {
       let s;
       try {
         s = this._loadState(clusterId);
@@ -334,7 +582,11 @@ export class ClusterLockDO extends DurableObject {
         return jsonResp({ ok: false, msg: err && err.message ? err.message : "Corrupt cluster state (fail-closed)" }, 500);
       }
       this._activePendingStart(s);
-      return jsonResp({ ok: true, state: s });
+      const capabilities = this._capabilities(clusterId);
+      if (action === "capabilities") {
+        return jsonResp({ ok: true, capabilities });
+      }
+      return jsonResp({ ok: true, state: s, capabilities });
     }
 
     if (request.method !== "POST") {
@@ -362,7 +614,7 @@ export class ClusterLockDO extends DurableObject {
 
     // Verify per-member Ed25519 signature whenever caller's public key is pinned (or self-registering)
     let edActor = "";
-    if (action === "acquire" || action === "remove-peer" || action === "set-admins" || action === "transfer-owner" || action === "set-permissions" || action === "recover" || action === "reserve") {
+    if (action === "acquire" || action === "remove-peer" || action === "set-admins" || action === "transfer-owner" || action === "set-permissions" || action === "recover" || action === "reserve" || action === "presign") {
       edActor = String(body.requester_id || (action === "remove-peer" ? body.node_id : "") || "").trim();
     } else if (action === "abort-start" || action === "mark-synced" || action === "mark-stopped" || action === "release-reserve") {
       edActor = String(body.node_id || "").trim();
@@ -376,6 +628,199 @@ export class ClusterLockDO extends DurableObject {
       if (!edAuth.ok) {
         return jsonResp({ ok: false, msg: edAuth.msg }, 403);
       }
+      const revoked = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
+      if (action !== "register-peer" && revoked.includes(edActor)) {
+        return jsonResp({ ok: false, msg: `Member '${edActor}' has been removed/revoked from this cluster` }, 403);
+      }
+    }
+
+    if (action === "presign") {
+      const reqId = String(body.requester_id || "").trim();
+      if (!reqId) {
+        return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+      }
+      const pinnedPk = String((state.public_keys && state.public_keys[reqId]) || "").trim();
+      if (!pinnedPk) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 identity required for '${reqId}' to mint cloud URLs` }, 403);
+      }
+      const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      const adminsNow = Array.isArray(state.admins) ? state.admins : [];
+      const isMember = Boolean((state.peers && state.peers[reqId]) || (ownerIdNow && reqId === ownerIdNow) || adminsNow.includes(reqId));
+      if (!isMember) {
+        return jsonResp({ ok: false, msg: `'${reqId}' is not an active member of cluster '${clusterId}'` }, 403);
+      }
+      const storageCfg = resolvePresignStorage(this.env, clusterId);
+      if (!storageCfg) {
+        return jsonResp({ ok: false, msg: "Worker presigned storage is not configured on this coordinator" }, 501);
+      }
+      const rawExp = body.expires_s != null ? Number(body.expires_s) : MAX_PRESIGN_EXPIRES_SECONDS;
+      if (!Number.isInteger(rawExp) || rawExp < 1 || rawExp > MAX_PRESIGN_EXPIRES_SECONDS) {
+        return jsonResp({ ok: false, msg: `expires_s must be an integer between 1 and ${MAX_PRESIGN_EXPIRES_SECONDS}` }, 400);
+      }
+
+      const rawItems = Array.isArray(body.requests) ? body.requests : [body];
+      if (rawItems.length < 1 || rawItems.length > MAX_PRESIGN_BATCH) {
+        return jsonResp({ ok: false, msg: `requests batch must contain 1..${MAX_PRESIGN_BATCH} item(s)` }, 400);
+      }
+
+      const pending = this._activePendingStart(state);
+      const activeManifestRel = state.manifest_sha256 ? `manifests/${String(state.manifest_sha256).toLowerCase().trim()}.json` : "";
+      const scopedPrefix = storageCfg.prefix ? `${storageCfg.prefix}/` : "";
+      const outUrls = [];
+
+      for (const item of rawItems) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          return jsonResp({ ok: false, msg: "Each presign item must be an object" }, 400);
+        }
+        const op = String(item.op || "").trim().toLowerCase();
+        const allowedOps = new Set(["get", "list", "put", "multipart_init", "multipart_part", "multipart_complete", "multipart_abort", "delete"]);
+        if (!allowedOps.has(op)) {
+          return jsonResp({ ok: false, msg: `Unsupported presign op '${op}'` }, 400);
+        }
+
+        const itemExpRaw = item.expires_s != null ? Number(item.expires_s) : rawExp;
+        if (!Number.isInteger(itemExpRaw) || itemExpRaw < 1 || itemExpRaw > MAX_PRESIGN_EXPIRES_SECONDS) {
+          return jsonResp({ ok: false, msg: `expires_s must be an integer between 1 and ${MAX_PRESIGN_EXPIRES_SECONDS}` }, 400);
+        }
+
+        let cleanRel = "";
+        let httpMethod = "GET";
+        let extraQ = null;
+        let azPerm = "r";
+        let azRes = "b";
+        let useAdmin = false;
+
+        if (op === "list") {
+          const prefRaw = String(item.prefix || "");
+          if (prefRaw.includes("..") || prefRaw.includes("\\") || /[\0\r\n?#]/.test(prefRaw) || prefRaw.startsWith("/") || !VALID_LIST_PREFIX_RE.test(prefRaw)) {
+            return jsonResp({ ok: false, msg: `Invalid or disallowed list prefix '${prefRaw}'` }, 403);
+          }
+          const fullPref = `${scopedPrefix}${prefRaw}`;
+          if (storageCfg.type === "s3") {
+            extraQ = { "list-type": "2", prefix: fullPref };
+            if (item.continuation_token) {
+              const tok = String(item.continuation_token);
+              if (tok.length > 512 || /[\0\r\n]/.test(tok)) {
+                return jsonResp({ ok: false, msg: "Invalid continuation_token" }, 400);
+              }
+              extraQ["continuation-token"] = tok;
+            }
+          } else {
+            extraQ = { restype: "container", comp: "list", prefix: fullPref };
+            if (item.marker) {
+              const mk = String(item.marker);
+              if (mk.length > 512 || /[\0\r\n]/.test(mk)) {
+                return jsonResp({ ok: false, msg: "Invalid marker" }, 400);
+              }
+              extraQ.marker = mk;
+            }
+            azPerm = "l";
+            azRes = "c";
+          }
+          cleanRel = fullPref;
+        } else {
+          const relRaw = String(item.key || "");
+          if (!relRaw || relRaw.includes("..") || relRaw.includes("\\") || /[\0\r\n?#:\s]/.test(relRaw) || relRaw.startsWith("/") || relRaw.includes("//") || !VALID_CLOUD_REL_KEY_RE.test(relRaw)) {
+            return jsonResp({ ok: false, msg: `Disallowed cloud object path '${relRaw}'` }, 403);
+          }
+          if (op === "put" || op.startsWith("multipart_")) {
+            if (!this._canHost(state, reqId)) {
+              return jsonResp({ ok: false, msg: `Hosting permission ('can_host') disabled for '${reqId}'` }, 403);
+            }
+            if (!pending || pending.node_id !== reqId || pending.phase !== "pushing") {
+              return jsonResp({ ok: false, msg: `Active pushing lease required for '${reqId}' to request write URLs` }, 403);
+            }
+            if (storageCfg.type === "azure" && op.startsWith("multipart_")) {
+              return jsonResp({ ok: false, msg: `S3 multipart op '${op}' not applicable to Azure storage` }, 400);
+            }
+            if (op === "put") {
+              httpMethod = "PUT";
+              azPerm = "cw";
+            } else if (op === "multipart_init") {
+              httpMethod = "POST";
+              extraQ = { uploads: "" };
+            } else if (op === "multipart_part") {
+              const pNum = Number(item.part_number);
+              const uId = String(item.upload_id || "").trim();
+              if (!Number.isInteger(pNum) || pNum < 1 || pNum > 10000 || !VALID_UPLOAD_ID_RE.test(uId)) {
+                return jsonResp({ ok: false, msg: "Valid part_number and upload_id required for multipart_part" }, 400);
+              }
+              httpMethod = "PUT";
+              extraQ = { partNumber: String(pNum), uploadId: uId };
+            } else if (op === "multipart_complete") {
+              const uId = String(item.upload_id || "").trim();
+              if (!VALID_UPLOAD_ID_RE.test(uId)) {
+                return jsonResp({ ok: false, msg: "Valid upload_id required for multipart_complete" }, 400);
+              }
+              httpMethod = "POST";
+              extraQ = { uploadId: uId };
+            } else if (op === "multipart_abort") {
+              const uId = String(item.upload_id || "").trim();
+              if (!VALID_UPLOAD_ID_RE.test(uId)) {
+                return jsonResp({ ok: false, msg: "Valid upload_id required for multipart_abort" }, 400);
+              }
+              httpMethod = "DELETE";
+              extraQ = { uploadId: uId };
+            }
+          } else if (op === "delete") {
+            if (!this._canCleanup(state, reqId)) {
+              return jsonResp({ ok: false, msg: `Cleanup permission ('can_cleanup') required for '${reqId}'` }, 403);
+            }
+            if (state.mc_state !== "stopped" || state.sync_state !== "synced") {
+              return jsonResp({ ok: false, msg: `Refused delete presign while mc_state='${state.mc_state}' sync_state='${state.sync_state}'` }, 409);
+            }
+            if (!pending || pending.node_id !== reqId || pending.phase !== "cloud_cleanup") {
+              return jsonResp({ ok: false, msg: `Active cloud_cleanup lease required for '${reqId}' to request delete URLs` }, 403);
+            }
+            if (activeManifestRel && relRaw.toLowerCase() === activeManifestRel) {
+              return jsonResp({ ok: false, msg: `Refused delete presign for active manifest '${relRaw}'` }, 409);
+            }
+            httpMethod = "DELETE";
+            azPerm = "d";
+            useAdmin = true;
+          } else {
+            httpMethod = "GET";
+            azPerm = "r";
+          }
+          cleanRel = `${scopedPrefix}${relRaw}`;
+        }
+
+        const signed = storageCfg.type === "azure"
+          ? await signAzureBlobSasUrl(storageCfg, {
+              relKey: storageCfg.type === "azure" && azRes === "c" ? "" : cleanRel,
+              extraQuery: extraQ,
+              permissions: azPerm,
+              resourceType: azRes,
+              expiresS: itemExpRaw,
+            })
+          : await signS3PresignedUrl(storageCfg, {
+              method: httpMethod,
+              relKey: op === "list" ? "" : cleanRel,
+              queryParams: extraQ,
+              expiresS: itemExpRaw,
+              useAdminCreds: useAdmin,
+            });
+        outUrls.push({
+          op,
+          key: String(item.key || item.prefix || ""),
+          scoped_key: cleanRel,
+          method: httpMethod,
+          url: signed.url,
+          expires_in_s: itemExpRaw,
+          expires_at_utc: signed.expires_at_utc,
+        });
+      }
+
+      return jsonResp({
+        ok: true,
+        storage_type: storageCfg.type,
+        prefix: storageCfg.prefix || "",
+        expires_in_s: rawExp,
+        method: outUrls[0].method,
+        url: outUrls[0].url,
+        expires_at_utc: outUrls[0].expires_at_utc,
+        urls: outUrls,
+      });
     }
 
     if (action === "acquire") {
@@ -600,6 +1045,16 @@ export class ClusterLockDO extends DurableObject {
           return jsonResp({ ok: false, msg: `Only '${nodeId}' or an admin can update '${nodeId}' registration` }, 403);
         }
       }
+      const revokedList = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
+      const ownerIdRevCheck = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      const adminsRevCheck = Array.isArray(state.admins) ? state.admins : [];
+      const adminApprovedReadd = Boolean(hdrNode && hdrNode !== nodeId && (hdrNode === ownerIdRevCheck || adminsRevCheck.includes(hdrNode)));
+      if (revokedList.includes(nodeId) && !adminApprovedReadd) {
+        return jsonResp({ ok: false, msg: `Member '${nodeId}' was revoked; an admin must re-invite before re-registering` }, 403);
+      }
+      if (revokedList.includes(nodeId) && adminApprovedReadd) {
+        state.revoked_peers = revokedList.filter((x) => x !== nodeId);
+      }
       let allowedPk = "";
       if (hdrNode === nodeId && reqPk) {
         if (!hdrSig) {
@@ -658,6 +1113,12 @@ export class ClusterLockDO extends DurableObject {
       }
       if (state.public_keys && typeof state.public_keys === "object") {
         delete state.public_keys[nodeId];
+      }
+      if (!reqId || reqId !== nodeId) {
+        const curRev = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
+        if (!curRev.includes(nodeId)) {
+          state.revoked_peers = [...curRev, nodeId];
+        }
       }
       if (Array.isArray(state.admins) && state.admins.length > 1) {
         const remAdmins = state.admins.filter((a) => a !== nodeId);
@@ -845,7 +1306,12 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/v1/health") {
-      return jsonResp({ ok: true, service: "mc-host-coordinator", time: new Date().toISOString() });
+      return jsonResp({
+        ok: true,
+        service: "mc-host-coordinator",
+        time: new Date().toISOString(),
+        presign_supported: Boolean(resolvePresignStorage(env, "default")),
+      });
     }
 
     const m = url.pathname.match(/^\/v1\/cluster\/([a-zA-Z0-9_-]+)\/([a-z-]+)$/);

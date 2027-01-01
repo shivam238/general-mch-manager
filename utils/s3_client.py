@@ -174,9 +174,15 @@ def _strip_ns(tag: str) -> str:
     return tag.split("}", 1)[-1]
 
 
-def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> dict[str, dict[str, Any]]:
+def list_objects(
+    sess: Any,
+    cfg: dict[str, Any],
+    prefix: str = "objects/",
+    *,
+    sign_fn: Any = None,
+) -> dict[str, dict[str, Any]]:
     """List S3 objects via ListObjectsV2 under prefix, returning size & last_modified metadata."""
-    s3 = normalize_s3_config(cfg)
+    s3 = None if sign_fn is not None else normalize_s3_config(cfg)
     existing: dict[str, dict[str, Any]] = {}
     token = ""
     while True:
@@ -185,7 +191,11 @@ def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> di
             qp["continuation-token"] = token
         r = None
         for attempt in range(3):
-            url, hdrs = _sign_s3_headers(s3, "GET", "", query_params=qp)
+            url, hdrs = (
+                sign_fn("list", "", qp, _EMPTY_SHA256, None)
+                if sign_fn is not None
+                else _sign_s3_headers(s3, "GET", "", query_params=qp)
+            )
             try:
                 r = sess.get(url, headers=hdrs, timeout=20.0)
                 if r.status_code == 200:
@@ -244,17 +254,28 @@ def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> di
     return existing
 
 
-def upload_bytes(sess: Any, cfg: dict[str, Any], key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
-    s3 = normalize_s3_config(cfg)
+def upload_bytes(
+    sess: Any,
+    cfg: dict[str, Any],
+    key: str,
+    data: bytes,
+    content_type: str = "application/octet-stream",
+    *,
+    presigned_url: str = "",
+) -> None:
+    s3 = None if presigned_url else normalize_s3_config(cfg)
     payload_sha = hashlib.sha256(data).hexdigest()
     for attempt in range(3):
-        url, hdrs = _sign_s3_headers(
-            s3,
-            "PUT",
-            key,
-            payload_sha256=payload_sha,
-            extra_headers={"Content-Type": content_type},
-        )
+        if presigned_url:
+            url, hdrs = presigned_url, {"Content-Type": content_type}
+        else:
+            url, hdrs = _sign_s3_headers(
+                s3,
+                "PUT",
+                key,
+                payload_sha256=payload_sha,
+                extra_headers={"Content-Type": content_type},
+            )
         try:
             r = sess.put(url, data=data, headers=hdrs, timeout=120.0)
             if r.status_code in (200, 201):
@@ -269,21 +290,37 @@ def upload_bytes(sess: Any, cfg: dict[str, Any], key: str, data: bytes, content_
         time.sleep(0.4 * (attempt + 1))
 
 
-def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_size: int) -> None:
+def upload_file(
+    sess: Any,
+    cfg: dict[str, Any],
+    key: str,
+    fp: Path,
+    expected_size: int,
+    *,
+    sign_fn: Any = None,
+    presigned_url: str = "",
+) -> None:
     if expected_size <= BLOCK_THRESHOLD_BYTES:
         data = fp.read_bytes()
-        upload_bytes(sess, cfg, key, data)
+        if not presigned_url and sign_fn is not None:
+            url, _ = sign_fn("put", key, None, hashlib.sha256(data).hexdigest(), {"Content-Type": "application/octet-stream"})
+            presigned_url = url
+        upload_bytes(sess, cfg, key, data, presigned_url=presigned_url)
         return
 
-    s3 = normalize_s3_config(cfg)
+    s3 = None if sign_fn is not None else normalize_s3_config(cfg)
     r_init = None
     for attempt in range(3):
-        init_url, init_hdrs = _sign_s3_headers(
-            s3,
-            "POST",
-            key,
-            query_params={"uploads": ""},
-            extra_headers={"Content-Type": "application/octet-stream"},
+        init_url, init_hdrs = (
+            sign_fn("multipart_init", key, {"uploads": ""}, _EMPTY_SHA256, {"Content-Type": "application/octet-stream"})
+            if sign_fn is not None
+            else _sign_s3_headers(
+                s3,
+                "POST",
+                key,
+                query_params={"uploads": ""},
+                extra_headers={"Content-Type": "application/octet-stream"},
+            )
         )
         try:
             r_init = sess.post(init_url, headers=init_hdrs, timeout=30.0)
@@ -329,7 +366,11 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
                 qp = {"partNumber": str(part_num), "uploadId": upload_id}
                 etag = ""
                 for attempt in range(3):
-                    p_url, p_hdrs = _sign_s3_headers(s3, "PUT", key, query_params=qp, payload_sha256=c_sha)
+                    p_url, p_hdrs = (
+                        sign_fn("multipart_part", key, qp, c_sha, None)
+                        if sign_fn is not None
+                        else _sign_s3_headers(s3, "PUT", key, query_params=qp, payload_sha256=c_sha)
+                    )
                     try:
                         r_p = sess.put(p_url, data=chunk, headers=p_hdrs, timeout=180.0)
                         if r_p.status_code in (200, 201):
@@ -352,13 +393,17 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
         comp_sha = hashlib.sha256(comp_body).hexdigest()
         r_comp = None
         for attempt in range(3):
-            c_url, c_hdrs = _sign_s3_headers(
-                s3,
-                "POST",
-                key,
-                query_params={"uploadId": upload_id},
-                payload_sha256=comp_sha,
-                extra_headers={"Content-Type": "application/xml"},
+            c_url, c_hdrs = (
+                sign_fn("multipart_complete", key, {"uploadId": upload_id}, comp_sha, {"Content-Type": "application/xml"})
+                if sign_fn is not None
+                else _sign_s3_headers(
+                    s3,
+                    "POST",
+                    key,
+                    query_params={"uploadId": upload_id},
+                    payload_sha256=comp_sha,
+                    extra_headers={"Content-Type": "application/xml"},
+                )
             )
             try:
                 r_comp = sess.post(c_url, data=comp_body, headers=c_hdrs, timeout=60.0)
@@ -389,7 +434,11 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
             )
     except Exception:
         try:
-            ab_url, ab_hdrs = _sign_s3_headers(s3, "DELETE", key, query_params={"uploadId": upload_id})
+            ab_url, ab_hdrs = (
+                sign_fn("multipart_abort", key, {"uploadId": upload_id}, _EMPTY_SHA256, None)
+                if sign_fn is not None
+                else _sign_s3_headers(s3, "DELETE", key, query_params={"uploadId": upload_id})
+            )
             sess.delete(ab_url, headers=ab_hdrs, timeout=15.0)
         except Exception:
             pass
@@ -402,10 +451,10 @@ def get_object_response(sess: Any, cfg: dict[str, Any], key: str, *, stream: boo
     return sess.get(url, headers=hdrs, stream=stream, timeout=timeout)
 
 
-def delete_object(sess: Any, cfg: dict[str, Any], key: str) -> None:
-    s3 = normalize_s3_config(cfg)
+def delete_object(sess: Any, cfg: dict[str, Any], key: str, *, presigned_url: str = "") -> None:
+    s3 = None if presigned_url else normalize_s3_config(cfg)
     for attempt in range(3):
-        url, hdrs = _sign_s3_headers(s3, "DELETE", key)
+        url, hdrs = (presigned_url, {}) if presigned_url else _sign_s3_headers(s3, "DELETE", key)
         try:
             r = sess.delete(url, headers=hdrs, timeout=30.0)
             if r.status_code in (200, 202, 204, 404):

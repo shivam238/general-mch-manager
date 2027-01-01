@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mc-host-coordinator-dev",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-28",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CLUSTER_DO",
+        "class_name": "ClusterLockDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ClusterLockDO"]
+    }
+  ],
+  "vars": {
+    "CLUSTER_SECRET": "dev-only-replace-with-32plus-char-secret",
+    "S3_ENDPOINT": "http://127.0.0.1:9000",
+    "S3_BUCKET": "passmyworld-dev",
+    "S3_REGION": "us-east-1",
+    "S3_ACCESS_KEY": "dev-access-key",
+    "S3_SECRET_KEY": "dev-secret-key"
+  }
+}

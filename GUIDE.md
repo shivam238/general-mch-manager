@@ -185,7 +185,8 @@ You can manage **multiple independent Minecraft servers** from the same PC witho
 
 ## 7. Security, Roles & Permissions Model
 
-- **Authenticated P2P & Coordinator API:** All cluster HTTP endpoints verify HMAC-SHA256 request signatures (`X-MC-Cluster-Timestamp`, `X-MC-Cluster-Nonce`, `X-MC-Cluster-Signature`) using `cluster_secret` with replay/timestamp skew rejection (`±120s`).
+- **Authenticated P2P & Coordinator API:** All cluster HTTP endpoints verify HMAC-SHA256 request signatures (`X-MC-Cluster-TS`, `X-MC-Cluster-Nonce`, `X-MC-Cluster-Sig`) using `cluster_secret` with replay/timestamp skew rejection (`±180s`), paired with per-node **Ed25519** signatures (`node_ed25519.json`, `0600`) pinned on join.
+- **Worker-Issued Presigned Cloud Credentials (`cloud_auth_mode: "presign"`):** When storage secrets reside on the Cloudflare Worker (`POST /v1/cluster/:id/presign`), the Worker verifies HMAC + replay + pinned Ed25519 identity + cluster namespace + active DO lease (`pushing` for `PUT`/multipart, `cloud_cleanup` for `DELETE`), enforces `<= 300s` URL expiry, and omits S3/Azure secrets from `MCHOST-PAIR-v1:` invites. In `"presign"` mode there is **no silent downgrade** to legacy credentials on authorization failures. Remaining risk: an already-minted presigned URL stays valid until its `<= 300s` expiry, and `"legacy"` mode still shares long-lived credentials across hosts until migrated and rotated on the storage provider. Error messages and `last_cloud_sync_error` redact SAS signatures, `X-Amz-*` tokens, and XML key leaks.
 - **Console Lockout Policy (`allow_console`):** By default on Linux creator setups `allow_console` is `true`, while friend joins / Windows default to `false` (blocking `mcserver console` and `/v1/local/console/*` with HTTP `403`). Creators can override per invite with `--allow-friends-console`.
 - **What Trusted Peers vs. Storage Owner Control:**
   - **All paired members:** share the cluster secret so any friend can run `on`, `off`, `status`, `handover`, `backup`, `restore`, `leave`, `pair-init`, or `recover --confirm-peer-offline`. Note that `recover` **actively probes the current owner first and refuses** if that host is still online.
@@ -215,7 +216,8 @@ Stored under `%LOCALAPPDATA%\mc-host-manager\` (Windows) or `~/.local/state/mc-h
 | `profile_name` | Profile slug name (when using multiple server profiles) |
 | `cluster_id` / `cluster_secret` | Unique cluster name and shared 256-bit hex HMAC secret |
 | `cloud_prefix` | Optional S3 / Azure Blob path prefix (`clusters/<id>`) auto-set if sharing one bucket/container across servers |
-| `cloud_storage_type` | `"s3"` (Backblaze B2 / Cloudflare R2) or `""` / `"azure"` |
+| `cloud_storage_type` | `"presign"` (Worker-issued URLs), `"s3"` (B2 / R2), or `"azure"` |
+| `cloud_auth_mode` | `"presign"` (recommended — no storage secrets on hosts), `"legacy"`, or `""` (auto) |
 | `cloud_s3_endpoint` / `cloud_s3_bucket` / `cloud_s3_region` | S3-compatible endpoint, bucket name, and region |
 | `cloud_s3_access_key` / `cloud_s3_secret_key` | S3 access credentials (`MC_S3_ADMIN_KEY` / `MC_S3_ADMIN_SECRET` env vars supported for `cloud-cleanup`) |
 | `duckdns_domain` / `duckdns_token` | Optional custom DuckDNS hostname + token updated on Tailscale crossplay start |

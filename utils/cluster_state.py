@@ -587,6 +587,7 @@ def load_cluster_config() -> dict[str, Any]:
         "coordinator_url": str(raw.get("coordinator_url") or ""),
         "cloud_coordinator_url": str(raw.get("cloud_coordinator_url") or ""),
         "cloud_storage_type": str(raw.get("cloud_storage_type") or "").strip().lower(),
+        "cloud_auth_mode": str(raw.get("cloud_auth_mode") or "").strip().lower(),
         "cloud_blob_sas_url": str(raw.get("cloud_blob_sas_url") or ""),
         "cloud_s3_endpoint": str(raw.get("cloud_s3_endpoint") or "").strip().rstrip("/"),
         "cloud_s3_bucket": str(raw.get("cloud_s3_bucket") or "").strip().strip("/"),

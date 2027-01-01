@@ -202,26 +202,27 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "public_key": my_pub,
     }
 
-    token_payload = {
-        "v": 2,
+    is_presign = c.is_presign_mode(cfg)
+    if not is_presign and c.cloud_configured(cfg) and str(cfg.get("cloud_auth_mode") or "").strip().lower() != "legacy":
+        ok_cap, _, caps = c.fetch_cloud_capabilities(cfg)
+        if ok_cap and caps.get("cloud_presign"):
+            is_presign = True
+
+    token_payload: dict[str, Any] = {
+        "v": 3 if is_presign else 2,
         "cluster_id": cfg["cluster_id"],
         "cluster_secret": secret,
         "coordinator_url": cfg.get("coordinator_url", ""),
         "cloud_coordinator_url": cfg.get("cloud_coordinator_url", ""),
-        "cloud_storage_type": cfg.get("cloud_storage_type", ""),
-        "cloud_blob_sas_url": cfg.get("cloud_blob_sas_url", ""),
-        "cloud_s3_endpoint": cfg.get("cloud_s3_endpoint", ""),
-        "cloud_s3_bucket": cfg.get("cloud_s3_bucket", ""),
-        "cloud_s3_region": cfg.get("cloud_s3_region", ""),
-        "cloud_s3_access_key": cfg.get("cloud_s3_access_key", ""),
-        "cloud_s3_secret_key": cfg.get("cloud_s3_secret_key", ""),
-        "cloud_prefix": cfg.get("cloud_prefix", ""),
+        "cloud_auth_mode": "presign" if is_presign else ("legacy" if c.cloud_configured(cfg) else ""),
+        "cloud_storage_type": ("presign" if is_presign and not cfg.get("cloud_storage_type") else cfg.get("cloud_storage_type", "")),
+        "cloud_prefix": "" if is_presign else cfg.get("cloud_prefix", ""),
         "default_allow_console": bool(cfg.get("invite_allow_console", False)),
         "server_jar": cfg.get("server_jar", ""),
         "mc_port": int(cfg.get("mc_port") or 25565),
         "voicechat_port": (0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)),
-        "duckdns_domain": str(cfg.get("duckdns_domain") or ""),
-        "duckdns_token": str(cfg.get("duckdns_token") or ""),
+        "duckdns_domain": "" if is_presign else str(cfg.get("duckdns_domain") or ""),
+        "duckdns_token": "" if is_presign else str(cfg.get("duckdns_token") or ""),
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
@@ -243,6 +244,13 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
             "port": port,
         },
     }
+    if not is_presign and c.cloud_configured(cfg):
+        token_payload["cloud_blob_sas_url"] = cfg.get("cloud_blob_sas_url", "")
+        token_payload["cloud_s3_endpoint"] = cfg.get("cloud_s3_endpoint", "")
+        token_payload["cloud_s3_bucket"] = cfg.get("cloud_s3_bucket", "")
+        token_payload["cloud_s3_region"] = cfg.get("cloud_s3_region", "")
+        token_payload["cloud_s3_access_key"] = cfg.get("cloud_s3_access_key", "")
+        token_payload["cloud_s3_secret_key"] = cfg.get("cloud_s3_secret_key", "")
     b64 = base64.urlsafe_b64encode(json.dumps(token_payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
     token = f"MCHOST-PAIR-v1:{b64}"
 
@@ -254,6 +262,10 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         print(f"Added Peer:  {peer_name} ({peer_id}) | Total peers: {len(existing_peers)}")
     print(f"Endpoints:   {', '.join(my_endpoints) or 'None detected'}")
     print(f"Owner:       {own.get('owner_name') or my_name} (epoch {own['epoch']})")
+    if is_presign:
+        print("Cloud Auth:  Presigned (Worker-scoped <=300s; no storage secrets in invite)")
+    elif c.cloud_configured(cfg):
+        print("[WARN] Legacy cloud credential mode: invite token carries shared storage credentials.")
     print("\nRun this command on the friend's computer:\n")
     print(f'  mcserver pair-join "{token}"')
     print()
@@ -353,14 +365,25 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     cfg["cluster_secret"] = payload["cluster_secret"]
     cfg["coordinator_url"] = payload.get("coordinator_url") or ""
     cfg["cloud_coordinator_url"] = payload.get("cloud_coordinator_url") or ""
+    auth_mode_tok = str(payload.get("cloud_auth_mode") or "").strip().lower()
+    cfg["cloud_auth_mode"] = auth_mode_tok
     cfg["cloud_storage_type"] = str(payload.get("cloud_storage_type") or "").strip().lower()
-    cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
-    cfg["cloud_s3_endpoint"] = str(payload.get("cloud_s3_endpoint") or "").strip().rstrip("/")
-    cfg["cloud_s3_bucket"] = str(payload.get("cloud_s3_bucket") or "").strip().strip("/")
-    cfg["cloud_s3_region"] = str(payload.get("cloud_s3_region") or "").strip()
-    cfg["cloud_s3_access_key"] = str(payload.get("cloud_s3_access_key") or "").strip()
-    cfg["cloud_s3_secret_key"] = str(payload.get("cloud_s3_secret_key") or "").strip()
-    cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
+    if auth_mode_tok == "presign":
+        cfg["cloud_blob_sas_url"] = ""
+        cfg["cloud_s3_endpoint"] = ""
+        cfg["cloud_s3_bucket"] = ""
+        cfg["cloud_s3_region"] = ""
+        cfg["cloud_s3_access_key"] = ""
+        cfg["cloud_s3_secret_key"] = ""
+        cfg["cloud_prefix"] = ""
+    else:
+        cfg["cloud_blob_sas_url"] = payload.get("cloud_blob_sas_url") or ""
+        cfg["cloud_s3_endpoint"] = str(payload.get("cloud_s3_endpoint") or "").strip().rstrip("/")
+        cfg["cloud_s3_bucket"] = str(payload.get("cloud_s3_bucket") or "").strip().strip("/")
+        cfg["cloud_s3_region"] = str(payload.get("cloud_s3_region") or "").strip()
+        cfg["cloud_s3_access_key"] = str(payload.get("cloud_s3_access_key") or "").strip()
+        cfg["cloud_s3_secret_key"] = str(payload.get("cloud_s3_secret_key") or "").strip()
+        cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
     if payload.get("duckdns_domain") and payload.get("duckdns_token"):
         cfg["duckdns_domain"] = str(payload["duckdns_domain"]).strip().lower()
         cfg["duckdns_token"] = str(payload["duckdns_token"]).strip()
@@ -924,6 +947,7 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         cur_cfg["cluster_secret"] = ""
         cur_cfg["cloud_coordinator_url"] = ""
         cur_cfg["cloud_storage_type"] = ""
+        cur_cfg["cloud_auth_mode"] = ""
         cur_cfg["cloud_blob_sas_url"] = ""
         cur_cfg["cloud_s3_endpoint"] = ""
         cur_cfg["cloud_s3_bucket"] = ""
