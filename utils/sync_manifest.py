@@ -781,6 +781,7 @@ def apply_staged_sync(
     ok_rec, msg_rec = recover_incomplete_sync_rollbacks(local_server_dir)
     if not ok_rec:
         return False, msg_rec
+    recovered_prior = bool(msg_rec)
 
     def _emit(pct: int, msg: str) -> None:
         if progress_cb is not None:
@@ -814,6 +815,26 @@ def apply_staged_sync(
             rel_posix = item["path"]
             if not stage_has_verified_file(stage_root, rel_posix, int(item["size"]), str(item["sha256"])):
                 return False, f"Staged file missing or corrupt before apply: {rel_posix}"
+
+    # 1b. If we just rolled back an interrupted prior sync, verify every planned unchanged file
+    # still matches the remote manifest (catches stale plans computed against the half-swapped tree,
+    # while allowing legitimate retries whose plan matches the recovered pre-crash state).
+    if recovered_prior:
+        planned_dl_set = {str(item["path"]) for item in to_dl}
+        planned_ren_dst_set = {
+            str(rn["to"]) for rn in (plan.get("to_rename") or [])
+            if isinstance(rn, dict) and rn.get("to")
+        }
+        for rel_posix, meta in remote_files.items():
+            if rel_posix in planned_dl_set or rel_posix in planned_ren_dst_set:
+                continue
+            try:
+                rel_p = validate_rel_posix(rel_posix)
+            except ValueError:
+                return False, f"{msg_rec} Retry sync so the file plan matches the recovered directory."
+            fp = root / rel_p
+            if not fp.is_file() or fp.stat().st_size != int(meta["size"]) or sha256_file(fp).lower() != str(meta["sha256"]).lower():
+                return False, f"{msg_rec} Retry sync so the file plan matches the recovered directory."
 
     if rollback_root.exists():
         if any(rollback_root.iterdir()):

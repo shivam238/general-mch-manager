@@ -928,3 +928,97 @@ def test_pair_join_fails_loudly_on_worker_rejection_and_pair_init_skips_revoked(
     assert rc == 1
     assert "Invite grant has already been used" in captured.err
     assert "PAIRING COMPLETE" not in captured.out
+
+
+def test_apply_staged_sync_refuses_stale_plan_after_recovery_and_cloud_pull_recovers_first(tmp_path: Path, monkeypatch):
+    """If an interrupted sync journal exists, apply_staged_sync refuses a stale plan; pull recovers before planning."""
+    from utils import cloud_sync, sync_manifest
+
+    srv = tmp_path / "srv"
+    (srv / "world").mkdir(parents=True)
+    # Simulate a half-swapped directory with an active .apply-journal.json
+    rb_dir = srv / ".mc-sync-rollback" / "prev-crash"
+    (rb_dir / "world").mkdir(parents=True)
+    (rb_dir / "world" / "level.dat").write_bytes(b"PRE_CRASH")
+    (srv / "world" / "level.dat").write_bytes(b"HALF_SWAPPED")
+    (srv / "world" / "new_partial.txt").write_bytes(b"PARTIAL")
+    (rb_dir / sync_manifest.SYNC_JOURNAL_FILENAME).write_text(
+        json.dumps({"transfer_id": "prev-crash", "new_files": ["world/new_partial.txt"], "to_delete": [], "renames": []}),
+        encoding="utf-8",
+    )
+
+    # 1. Direct apply_staged_sync must recover AND refuse applying the caller's stale plan
+    remote_m = sync_manifest.build_manifest(srv)
+    stale_plan = sync_manifest.compute_sync_plan(remote_m, srv)
+    ok_a, msg_a = sync_manifest.apply_staged_sync(srv, "next-tx", remote_m, stale_plan)
+    assert ok_a is False
+    assert "Retry sync" in msg_a
+    assert (srv / "world" / "level.dat").read_bytes() == b"PRE_CRASH"
+    assert not (srv / "world" / "new_partial.txt").exists()
+    assert not rb_dir.exists()
+
+    # 2. pull_server_from_cloud recovers BEFORE compute_sync_plan (no early-return leaving dirty journal)
+    (rb_dir / "world").mkdir(parents=True)
+    (rb_dir / "world" / "level.dat").write_bytes(b"OLD_WORLD")
+    (srv / "world" / "level.dat").write_bytes(b"CRASHED_TARGET")
+    (rb_dir / sync_manifest.SYNC_JOURNAL_FILENAME).write_text(
+        json.dumps({"transfer_id": "prev-crash", "new_files": [], "to_delete": [], "renames": []}),
+        encoding="utf-8",
+    )
+    # Build target manifest representing the crashed-target content so a buggy pre-recovery plan sees 0 delta
+    target_m = sync_manifest.build_manifest(srv)
+    target_sha = target_m["manifest_sha256"]
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c-rec",
+        "cluster_secret": "s" * 48,
+        "node_id": "n1",
+        "node_name": "N1",
+        "server_dir": str(srv),
+        "backups_dir": str(tmp_path / "bak"),
+        "cloud_coordinator_url": "https://coord.test",
+        "cloud_blob_sas_url": "https://acct.blob.core.windows.net/cont?sv=1&sig=fake",
+        "cloud_storage_type": "azure",
+    }
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(tmp_path / "st"))
+    (tmp_path / "st").mkdir(parents=True, exist_ok=True)
+    events: list[str] = []
+    real_rec = sync_manifest.recover_incomplete_sync_rollbacks
+    real_plan = sync_manifest.compute_sync_plan
+
+    planned_downloads: list[int] = []
+
+    def spy_rec(p):
+        events.append("recover")
+        return real_rec(p)
+
+    def spy_plan(*a, **kw):
+        events.append("plan")
+        pl = real_plan(*a, **kw)
+        planned_downloads.append(len(pl["to_download"]))
+        return pl
+
+    class FakeResp:
+        status_code = 200
+        def json(self):
+            return target_m
+
+    class FakeSess:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def get(self, *_a, **_kw):
+            return FakeResp()
+
+    monkeypatch.setattr(cloud_sync, "recover_incomplete_sync_rollbacks", spy_rec)
+    monkeypatch.setattr(cloud_sync, "compute_sync_plan", spy_plan)
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: FakeSess())
+    monkeypatch.setattr(cloud_sync, "staging_dir_for", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("stop-after-plan")))
+
+    with pytest.raises(RuntimeError, match="stop-after-plan"):
+        cloud_sync.pull_server_from_cloud(cfg, manifest_sha256=target_sha)
+    assert events[:2] == ["recover", "plan"], events
+    assert planned_downloads == [1], planned_downloads
+    assert not rb_dir.exists()
+    assert (srv / "world" / "level.dat").read_bytes() == b"OLD_WORLD"

@@ -42,6 +42,7 @@ from utils.sync_manifest import (
     load_manifest_cache,
     manifest_stat_cache_path,
     record_applied_manifest_cache,
+    recover_incomplete_sync_rollbacks,
     save_manifest_cache,
     sha256_file,
     stage_has_verified_file,
@@ -1749,6 +1750,12 @@ def pull_server_from_cloud(
         time.sleep(0.4 * (attempt + 1))
     if not verify_manifest_digest(manifest) or str(manifest.get("manifest_sha256") or "").lower() != str(manifest_sha256 or "").lower():
         return False, "Cloud manifest checksum mismatch!"
+
+    ok_rec, msg_rec = recover_incomplete_sync_rollbacks(server_dir)
+    if not ok_rec:
+        return False, msg_rec
+    if msg_rec:
+        progress(18, msg_rec)
 
     progress(20, "Computing incremental local delta...")
     try:

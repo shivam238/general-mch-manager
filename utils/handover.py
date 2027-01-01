@@ -48,6 +48,7 @@ from utils.sync_manifest import (
     load_manifest_cache,
     manifest_stat_cache_path,
     record_applied_manifest_cache,
+    recover_incomplete_sync_rollbacks,
     save_manifest_cache,
     stage_has_verified_file,
     staging_dir_for,
@@ -970,7 +971,13 @@ def perform_handover_to_me(
             _abort_peer_handover(cfg, endpoint, transfer_id)
             return False, "Handover manifest response failed HMAC verification; aborting handover.", own
 
-        # Step 6: Compute incremental delta & download missing/changed files into staging
+        # Step 6: Recover any interrupted prior sync before planning delta against server_dir
+        ok_rec, msg_rec = recover_incomplete_sync_rollbacks(cfg["server_dir"])
+        if not ok_rec:
+            _abort_peer_handover(cfg, endpoint, transfer_id)
+            return False, msg_rec, own
+        if msg_rec:
+            progress(33, msg_rec)
         progress(35, "Computing incremental file delta...")
         try:
             plan = compute_sync_plan(
