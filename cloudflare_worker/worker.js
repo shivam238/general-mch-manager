@@ -212,7 +212,7 @@ async function signAzureBlobSasUrl(storage, { relKey = "", extraQuery = null, pe
   const canonRes = resourceType === "c"
     ? `/blob/${storage.account}/${storage.container}`
     : `/blob/${storage.account}/${storage.container}/${cleanKey}`;
-  const sv = "2023-11-03";
+  const sv = "2026-04-06";
   const stringToSign = [
     permissions,
     startDt,
@@ -835,7 +835,7 @@ export class ClusterLockDO extends DurableObject {
             if (op === "put") {
               httpMethod = "PUT";
               // Create-only prevents overwriting existing objects/manifests when clients omit If-None-Match.
-              // (Note: Azure requires API version 2026-04-06+ for `c` on chunked Put Block / Put Block List.)
+              // Uses API version 2026-04-06 so `c` also supports chunked Put Block / Put Block List.
               azPerm = "c";
             } else if (op === "multipart_init") {
               httpMethod = "POST";

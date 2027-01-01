@@ -514,6 +514,69 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
         return 200, resp_ok
 
 
+def handle_handover_transfer_grant(cfg: dict[str, Any], req_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Server-side handler on PREVIOUS OWNER: re-sign a fresh transfer_grant for the already-committed new owner."""
+    req_id = str(req_body.get("requester_id") or "").strip()
+    manifest_sha = str(req_body.get("manifest_sha256") or "").strip().lower()
+    if not req_id:
+        return 400, {"ok": False, "msg": "Missing requester_id"}
+    my_id = str(cfg.get("node_id") or "").strip()
+    with cluster_mutex(timeout_seconds=10.0):
+        own = load_ownership(cfg)
+        if str(own.get("owner_id") or "") != req_id or str(own.get("transfer_state") or "idle") != "idle":
+            return 409, {"ok": False, "msg": "No completed handover committed to this requester"}
+        prev_grant = own.get("last_transfer_grant")
+        if not isinstance(prev_grant, dict):
+            return 404, {"ok": False, "msg": "No stored transfer grant available"}
+        if str(prev_grant.get("from_owner_id") or "") != my_id or str(prev_grant.get("to_owner_id") or "") != req_id:
+            return 403, {"ok": False, "msg": "Stored transfer grant does not match requester"}
+        prev_man = str(prev_grant.get("manifest_sha256") or "").strip().lower()
+        if manifest_sha and prev_man and manifest_sha != prev_man:
+            return 409, {"ok": False, "msg": "Manifest SHA-256 does not match committed handover"}
+        base_tid = str(own.get("transfer_id") or prev_grant.get("transfer_id") or "").strip()
+        if not base_tid:
+            return 409, {"ok": False, "msg": "Missing transfer_id for committed handover"}
+        fresh_tid = f"{base_tid}-r{secrets.token_hex(4)}"[:128]
+        from utils import ed25519
+        from utils.cluster_state import ensure_node_keypair
+        my_seed, _, _ = ensure_node_keypair()
+        fresh_grant = ed25519.sign_transfer_grant(
+            my_seed,
+            cluster_id=str(cfg.get("cluster_id") or ""),
+            from_owner_id=my_id,
+            to_owner_id=req_id,
+            manifest_sha256=(prev_man or manifest_sha),
+            transfer_id=fresh_tid,
+        )
+        own["last_transfer_grant"] = fresh_grant
+        save_ownership(own)
+        return 200, {"ok": True, "transfer_grant": fresh_grant}
+
+
+def _refresh_transfer_grant_from_peer(cfg: dict[str, Any], from_owner_id: str, manifest_sha256: str) -> dict[str, Any] | None:
+    """Ask the previous owner to re-sign a fresh transfer_grant after expiry/loss."""
+    pid = str(from_owner_id or "").strip()
+    if not pid or pid == str(cfg.get("node_id") or ""):
+        return None
+    for ep in peer_endpoints(cfg, pid):
+        try:
+            code, resp = _signed_post(
+                cfg,
+                ep,
+                "/v1/cluster/handover/transfer-grant",
+                {
+                    "requester_id": str(cfg["node_id"]),
+                    "manifest_sha256": str(manifest_sha256 or "").strip().lower(),
+                },
+                timeout=8.0,
+            )
+            if code == 200 and isinstance(resp, dict) and isinstance(resp.get("transfer_grant"), dict):
+                return dict(resp["transfer_grant"])
+        except Exception:
+            continue
+    return None
+
+
 def handle_handover_abort(cfg: dict[str, Any], req_body: dict[str, Any], *, sender_id: str = "") -> tuple[int, dict[str, Any]]:
     transfer_id = str(req_body.get("transfer_id") or "").strip()
     sender = str(sender_id or "").strip()
@@ -619,6 +682,13 @@ def _finalize_pending_handover_to_me_unlocked(
         }
         if exp_cloud_ep is not None:
             pending_info["expected_cloud_epoch"] = int(exp_cloud_ep)
+        peer_grant = peer_own.get("last_transfer_grant")
+        if (
+            isinstance(peer_grant, dict)
+            and str(peer_grant.get("to_owner_id") or "") == my_id
+            and str(peer_grant.get("from_owner_id") or "") == pending_info["from_owner_id"]
+        ):
+            pending_info["transfer_grant"] = dict(peer_grant)
         new_own["pending_cloud_commit"] = pending_info
     save_ownership(new_own)
 
@@ -711,6 +781,20 @@ def _finalize_pending_cloud_commit_unlocked(cfg: dict[str, Any]) -> tuple[bool, 
                 f"Cloud epoch advanced ({expected_cloud_ep} -> {c_epoch}) after handover; refusing stale overwrite.",
                 own,
             )
+        cur_grant = pending.get("transfer_grant") if isinstance(pending.get("transfer_grant"), dict) else None
+        if str(cstate.get("sync_state") or "") != "synced":
+            now_ts = int(time.time())
+            try:
+                g_exp = int(cur_grant.get("exp") or 0) if cur_grant else 0
+            except (TypeError, ValueError):
+                g_exp = 0
+            if cur_grant is None or g_exp <= now_ts + 15:
+                fresh = _refresh_transfer_grant_from_peer(cfg, pending["from_owner_id"], pending["manifest_sha256"])
+                if fresh is not None:
+                    cur_grant = fresh
+                    pending["transfer_grant"] = fresh
+                    own["pending_cloud_commit"] = pending
+                    save_ownership(own)
         ok, msg, cstate = commit_cloud_p2p_transfer(
             cfg,
             new_owner_id=my_id,
@@ -718,8 +802,23 @@ def _finalize_pending_cloud_commit_unlocked(cfg: dict[str, Any]) -> tuple[bool, 
             expected_epoch=c_epoch,
             manifest_sha256=pending["manifest_sha256"],
             from_owner_id=pending["from_owner_id"],
-            transfer_grant=(pending.get("transfer_grant") if isinstance(pending.get("transfer_grant"), dict) else None),
+            transfer_grant=cur_grant,
         )
+        if not ok and ("expired" in str(msg).lower() or "already been used" in str(msg).lower() or "transfer_grant" in str(msg).lower()):
+            fresh = _refresh_transfer_grant_from_peer(cfg, pending["from_owner_id"], pending["manifest_sha256"])
+            if fresh is not None and fresh != cur_grant:
+                pending["transfer_grant"] = fresh
+                own["pending_cloud_commit"] = pending
+                save_ownership(own)
+                ok, msg, cstate = commit_cloud_p2p_transfer(
+                    cfg,
+                    new_owner_id=my_id,
+                    new_owner_name=cfg["node_name"],
+                    expected_epoch=c_epoch,
+                    manifest_sha256=pending["manifest_sha256"],
+                    from_owner_id=pending["from_owner_id"],
+                    transfer_grant=fresh,
+                )
         if not ok:
             return False, msg, own
 

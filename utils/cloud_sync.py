@@ -52,7 +52,7 @@ from utils.sync_manifest import (
     write_staged_file_from_stream,
 )
 
-AZURE_API_VERSION = "2023-11-03"
+AZURE_API_VERSION = "2026-04-06"
 BLOCK_THRESHOLD_BYTES = 16 * 1024 * 1024
 BLOCK_CHUNK_BYTES = 8 * 1024 * 1024
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})

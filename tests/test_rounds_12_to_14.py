@@ -1261,9 +1261,86 @@ const rPre = await post("presign", b, signReq("bob", "presign", JSON.stringify(b
 if (rPre.status !== 200) throw new Error("azure presign put failed: " + JSON.stringify(rPre));
 const sasUrl = new URL(rPre.data.urls[0].url);
 if (sasUrl.searchParams.get("sp") !== "c") throw new Error(`expected sp=c, got sp=${sasUrl.searchParams.get("sp")}`);
+if (sasUrl.searchParams.get("sv") !== "2026-04-06") throw new Error(`expected sv=2026-04-06, got sv=${sasUrl.searchParams.get("sv")}`);
 
 console.log("WORKER_FOUR_FIXES_OK");
 """
     res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
     assert "WORKER_FOUR_FIXES_OK" in res.stdout
+
+
+def test_handover_lost_reply_preserves_transfer_grant_and_refreshes_expired(tmp_path: Path, monkeypatch):
+    """Lost commit reply carries last_transfer_grant; expired grant refreshes cleanly via previous owner."""
+    from utils import cloud_sync, cluster_state, handover
+
+    assert cloud_sync.AZURE_API_VERSION == "2026-04-06"
+
+    alice_dir = tmp_path / "alice_st"
+    bob_dir = tmp_path / "bob_st"
+    alice_dir.mkdir()
+    bob_dir.mkdir()
+    monkeypatch.setenv("MC_BASE_STATE_DIR", str(tmp_path / "base"))
+
+    sk_a, pk_a = ed25519.generate_keypair()
+    man_sha = "c" * 64
+    base_grant = ed25519.sign_transfer_grant(
+        sk_a, cluster_id="c-tg", from_owner_id="alice", to_owner_id="bob",
+        manifest_sha256=man_sha, transfer_id="tid-1", ttl_s=600,
+    )
+
+    # 1. _finalize_pending_handover_to_me_unlocked copies peer_own.last_transfer_grant to pending_cloud_commit
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(bob_dir))
+    cfg_bob = {
+        "enabled": True, "cluster_id": "c-tg", "cluster_secret": "s" * 48,
+        "node_id": "bob", "node_name": "Bob", "server_dir": str(tmp_path / "srv_b"),
+        "backups_dir": str(tmp_path / "bak_b"),
+        "cloud_coordinator_url": "https://coord.test", "cloud_auth_mode": "presign", "cloud_storage_type": "presign",
+        "peers": {"alice": {"name": "Alice", "endpoints": ["10.0.0.1:7842"], "public_key": ed25519.b64u_encode(pk_a)}},
+    }
+    cluster_state.save_cluster_config(cfg_bob)
+    own_bob = {
+        "cluster_id": "c-tg", "owner_id": "alice", "epoch": 1, "mc_state": "stopped",
+        "pending_handover_commit": {"from_owner_id": "alice", "manifest_sha256": man_sha, "expected_cloud_epoch": 1},
+    }
+    peer_own_a = {
+        "cluster_id": "c-tg", "owner_id": "bob", "owner_name": "Bob", "epoch": 2,
+        "transfer_state": "idle", "transfer_id": "tid-1", "last_manifest_sha256": man_sha,
+        "last_transfer_grant": base_grant,
+    }
+    seen_grants: list[dict | None] = []
+    with mock.patch("utils.cloud_sync.fetch_cloud_state", return_value=(True, "ok", {"owner_id": "alice", "epoch": 1, "mc_state": "stopped", "sync_state": "dirty"})), \
+         mock.patch("utils.cloud_sync.commit_cloud_p2p_transfer", side_effect=lambda _c, **kw: (seen_grants.append(kw.get("transfer_grant")) or (True, "ok", {"owner_id": "bob", "epoch": 2}))):
+        ok_f, msg_f, _ = handover._finalize_pending_handover_to_me_unlocked(cfg_bob, own_bob, "alice", peer_own_a, cloud_epoch_at_start=1)
+    assert ok_f, msg_f
+    assert seen_grants == [base_grant]
+
+    # 2. handle_handover_transfer_grant rejects wrong caller/manifest and re-signs fresh grant for committed owner
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(alice_dir))
+    (alice_dir / "node_ed25519.json").write_text(json.dumps({"seed": ed25519.b64u_encode(sk_a), "public_key": ed25519.b64u_encode(pk_a)}))
+    cfg_alice = dict(cfg_bob, node_id="alice", node_name="Alice")
+    cluster_state.save_cluster_config(cfg_alice)
+    cluster_state.save_ownership(peer_own_a)
+    assert handover.handle_handover_transfer_grant(cfg_alice, {"requester_id": "eve"})[0] == 409
+    assert handover.handle_handover_transfer_grant(cfg_alice, {"requester_id": "bob", "manifest_sha256": "d" * 64})[0] == 409
+    code_g, resp_g = handover.handle_handover_transfer_grant(cfg_alice, {"requester_id": "bob", "manifest_sha256": man_sha})
+    assert code_g == 200
+    fresh_g = resp_g["transfer_grant"]
+    assert fresh_g["transfer_id"].startswith("tid-1-r")
+    assert fresh_g["exp"] >= int(time.time()) + 500
+
+    # 3. _finalize_pending_cloud_commit_unlocked refreshes expired stored grant automatically before committing
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(bob_dir))
+    expired_g = dict(base_grant, exp=int(time.time()) - 60)
+    cluster_state.save_ownership({
+        "cluster_id": "c-tg", "owner_id": "bob", "epoch": 2, "mc_state": "stopped",
+        "pending_cloud_commit": {"from_owner_id": "alice", "manifest_sha256": man_sha, "expected_cloud_epoch": 1, "transfer_grant": expired_g},
+    })
+    seen_grants.clear()
+    with mock.patch("utils.cloud_sync.fetch_cloud_state", return_value=(True, "ok", {"owner_id": "alice", "epoch": 1, "mc_state": "stopped", "sync_state": "dirty"})), \
+         mock.patch("utils.handover._refresh_transfer_grant_from_peer", return_value=fresh_g) as m_ref, \
+         mock.patch("utils.cloud_sync.commit_cloud_p2p_transfer", side_effect=lambda _c, **kw: (seen_grants.append(kw.get("transfer_grant")) or (True, "ok", {"owner_id": "bob", "epoch": 2}))):
+        ok_r, msg_r, _ = handover._finalize_pending_cloud_commit_unlocked(cfg_bob)
+    assert ok_r, msg_r
+    m_ref.assert_called_once()
+    assert seen_grants == [fresh_g]

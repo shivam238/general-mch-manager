@@ -38,6 +38,7 @@ from utils.handover import (
     handle_handover_abort,
     handle_handover_commit,
     handle_handover_prepare,
+    handle_handover_transfer_grant,
 )
 from utils.process_guard import inspect_minecraft_runtime, pid_alive, wait_for_minecraft_stopped
 from utils.providers_win import WindowsProviderManager
@@ -800,6 +801,14 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             sender_abort = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
             code, resp = handle_handover_abort(cfg, body, sender_id=sender_abort)
+            _send_json(handler, resp, code=code)
+            return True
+
+        if path == "/v1/cluster/handover/transfer-grant":
+            ok_ho, _ = _verify_handover_caller(handler, path, body_bytes, body)
+            if not ok_ho:
+                return True
+            code, resp = handle_handover_transfer_grant(cfg, body)
             _send_json(handler, resp, code=code)
             return True
 
