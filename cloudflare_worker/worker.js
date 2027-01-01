@@ -140,7 +140,7 @@ function resolvePresignStorage(env, clusterId) {
   };
 }
 
-async function signS3PresignedUrl(storage, { method, relKey = "", queryParams = null, expiresS = 300, useAdminCreds = false, nowDate = null }) {
+async function signS3PresignedUrl(storage, { method, relKey = "", queryParams = null, expiresS = 300, useAdminCreds = false, immutablePut = false, nowDate = null }) {
   const now = nowDate || new Date();
   const isoCompact = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
   const amzDate = `${isoCompact.slice(0, 8)}T${isoCompact.slice(9, 15)}Z`;
@@ -154,25 +154,27 @@ async function signS3PresignedUrl(storage, { method, relKey = "", queryParams = 
   const rawPath = cleanKey ? `${basePath}/${storage.bucket}/${cleanKey}` : `${basePath}/${storage.bucket}`;
   const canonicalUri = rawPath.split("/").map((seg) => (seg ? rfc3986Encode(seg) : "")).join("/") || "/";
 
+  const signImmutable = Boolean(immutablePut && method.toUpperCase() === "PUT");
+  const signedHeaders = signImmutable ? "host;if-none-match" : "host";
   const scope = `${dateStamp}/${storage.region}/s3/aws4_request`;
   const qp = { ...(queryParams || {}) };
   qp["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256";
   qp["X-Amz-Credential"] = `${ak}/${scope}`;
   qp["X-Amz-Date"] = amzDate;
   qp["X-Amz-Expires"] = String(expiresS);
-  qp["X-Amz-SignedHeaders"] = "host";
+  qp["X-Amz-SignedHeaders"] = signedHeaders;
 
   const encodedPairs = Object.entries(qp).map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v)]);
   encodedPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)));
   const canonQuery = encodedPairs.map(([k, v]) => `${k}=${v}`).join("&");
 
-  const canonicalHeaders = `host:${ep.host}\n`;
+  const canonicalHeaders = signImmutable ? `host:${ep.host}\nif-none-match:*\n` : `host:${ep.host}\n`;
   const canonicalRequest = [
     method.toUpperCase(),
     canonicalUri,
     canonQuery,
     canonicalHeaders,
-    "host",
+    signedHeaders,
     "UNSIGNED-PAYLOAD",
   ].join("\n");
 
@@ -401,6 +403,7 @@ export class ClusterLockDO extends DurableObject {
       public_keys: {},
       peers: {},
       revoked_peers: [],
+      trusted_manifests: [],
       updated_at_utc: new Date().toISOString(),
       history: [],
     };
@@ -614,7 +617,7 @@ export class ClusterLockDO extends DurableObject {
 
     // Verify per-member Ed25519 signature whenever caller's public key is pinned (or self-registering)
     let edActor = "";
-    if (action === "acquire" || action === "remove-peer" || action === "set-admins" || action === "transfer-owner" || action === "set-permissions" || action === "recover" || action === "reserve" || action === "presign") {
+    if (action === "acquire" || action === "remove-peer" || action === "set-admins" || action === "transfer-owner" || action === "set-permissions" || action === "recover" || action === "reserve" || action === "presign" || action === "pin-manifest") {
       edActor = String(body.requester_id || (action === "remove-peer" ? body.node_id : "") || "").trim();
     } else if (action === "abort-start" || action === "mark-synced" || action === "mark-stopped" || action === "release-reserve") {
       edActor = String(body.node_id || "").trim();
@@ -632,6 +635,31 @@ export class ClusterLockDO extends DurableObject {
       if (action !== "register-peer" && revoked.includes(edActor)) {
         return jsonResp({ ok: false, msg: `Member '${edActor}' has been removed/revoked from this cluster` }, 403);
       }
+    }
+
+    if (action === "pin-manifest") {
+      const reqId = String(body.requester_id || "").trim();
+      const sha = String(body.manifest_sha256 || "").toLowerCase().trim();
+      const unpin = Boolean(body.unpin);
+      if (!reqId || !/^[0-9a-f]{64}$/.test(sha)) {
+        return jsonResp({ ok: false, msg: "requester_id and 64-hex manifest_sha256 required" }, 400);
+      }
+      const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      if (ownerIdNow && reqId !== ownerIdNow) {
+        return jsonResp({ ok: false, msg: `Only Cluster Owner (${ownerIdNow}) can pin/unpin trusted recovery manifests` }, 403);
+      }
+      const curPinned = Array.isArray(state.trusted_manifests)
+        ? state.trusted_manifests.map((x) => String(x || "").toLowerCase().trim()).filter((x) => /^[0-9a-f]{64}$/.test(x))
+        : [];
+      let nextPinned = curPinned;
+      if (unpin) {
+        nextPinned = curPinned.filter((x) => x !== sha);
+      } else if (!curPinned.includes(sha)) {
+        nextPinned = [...curPinned, sha].slice(-20);
+      }
+      state.trusted_manifests = nextPinned;
+      const saved = this._saveState(state, unpin ? "manifest_unpinned" : "manifest_pinned", `by=${reqId} manifest=${sha.slice(0, 12)}`);
+      return jsonResp({ ok: true, state: saved });
     }
 
     if (action === "presign") {
@@ -775,6 +803,10 @@ export class ClusterLockDO extends DurableObject {
             if (activeManifestRel && relRaw.toLowerCase() === activeManifestRel) {
               return jsonResp({ ok: false, msg: `Refused delete presign for active manifest '${relRaw}'` }, 409);
             }
+            const pinnedManifests = Array.isArray(state.trusted_manifests) ? state.trusted_manifests : [];
+            if (pinnedManifests.some((pSha) => `manifests/${String(pSha).toLowerCase().trim()}.json` === relRaw.toLowerCase())) {
+              return jsonResp({ ok: false, msg: `Refused delete presign for owner-pinned trusted manifest '${relRaw}'` }, 409);
+            }
             httpMethod = "DELETE";
             azPerm = "d";
             useAdmin = true;
@@ -785,6 +817,7 @@ export class ClusterLockDO extends DurableObject {
           cleanRel = `${scopedPrefix}${relRaw}`;
         }
 
+        const isImmutablePut = op === "put";
         const signed = storageCfg.type === "azure"
           ? await signAzureBlobSasUrl(storageCfg, {
               relKey: storageCfg.type === "azure" && azRes === "c" ? "" : cleanRel,
@@ -799,6 +832,7 @@ export class ClusterLockDO extends DurableObject {
               queryParams: extraQ,
               expiresS: itemExpRaw,
               useAdminCreds: useAdmin,
+              immutablePut: isImmutablePut,
             });
         outUrls.push({
           op,
@@ -806,6 +840,7 @@ export class ClusterLockDO extends DurableObject {
           scoped_key: cleanRel,
           method: httpMethod,
           url: signed.url,
+          required_headers: isImmutablePut ? { "If-None-Match": "*" } : {},
           expires_in_s: itemExpRaw,
           expires_at_utc: signed.expires_at_utc,
         });

@@ -89,6 +89,7 @@ from utils.cloud_sync import (
     is_presign_mode,
     mark_cloud_stopped,
     mark_cloud_synced,
+    pin_cloud_manifest,
     pull_server_from_cloud,
     push_server_to_cloud,
     redact_cloud_secrets,
@@ -651,6 +652,17 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         )
         print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}", file=(sys.stdout if ok_c else sys.stderr))
         return 0 if ok_c else 1
+    if cmd == "cloud-pin":
+        p = argparse.ArgumentParser()
+        p.add_argument("manifest_sha256", nargs="?", default="")
+        p.add_argument("--unpin", action="store_true")
+        ns = p.parse_args(rest)
+        if cfg.get("enabled") and not is_cluster_owner(cfg):
+            print("[FAIL] Only the Cluster Owner can pin/unpin trusted cloud recovery manifests.", file=sys.stderr)
+            return 1
+        ok_pin, msg_pin, _ = pin_cloud_manifest(cfg, ns.manifest_sha256, unpin=ns.unpin)
+        print(f"[{' OK ' if ok_pin else 'FAIL'}] {msg_pin}", file=(sys.stdout if ok_pin else sys.stderr))
+        return 0 if ok_pin else 1
     if cmd == "handover":
         if cfg.get("enabled") and not has_cluster_perm(cfg, "can_host"):
             print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)

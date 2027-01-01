@@ -723,7 +723,50 @@ def _blob_exists_with_size(sas_url: str, blob_name: str, expected_size: int | No
     return False
 
 
-def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: str = "application/octet-stream", *, direct_url: str = "") -> None:
+def pin_cloud_manifest(
+    cfg: dict[str, Any],
+    manifest_sha256: str = "",
+    *,
+    unpin: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Pin or unpin an owner-trusted Cloud recovery manifest so cleanup cannot evict it."""
+    if not cloud_configured(cfg):
+        return False, "Cloud coordinator / storage not configured", {}
+    sha = str(manifest_sha256 or "").lower().strip()
+    if not sha:
+        ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
+        if not ok_cs:
+            return False, f"Cloud coordinator unreachable: {msg_cs}", {}
+        sha = str(cstate.get("manifest_sha256") or "").lower().strip()
+    if not _HEX64_RE.match(sha):
+        return False, "Invalid or missing 64-hex manifest SHA-256 to pin", {}
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "pin-manifest",
+        payload={
+            "requester_id": str(cfg.get("node_id") or "").strip(),
+            "manifest_sha256": sha,
+            "unpin": bool(unpin),
+        },
+        timeout=10.0,
+    )
+    st = dict(data.get("state") or {})
+    if ok:
+        verb = "Unpinned" if unpin else "Pinned"
+        return True, f"{verb} trusted cloud recovery manifest {sha[:12]}", st
+    return False, str(data.get("msg") or f"pin-manifest failed (HTTP {code})"), st
+
+
+def _upload_blob_bytes(
+    sas_url: str,
+    blob_name: str,
+    data: bytes,
+    content_type: str = "application/octet-stream",
+    *,
+    direct_url: str = "",
+    extra_headers: dict[str, str] | None = None,
+) -> None:
     sess = _http_session()
     if sess is None:
         raise RuntimeError("requests missing")
@@ -733,6 +776,8 @@ def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: 
         "x-ms-blob-type": "BlockBlob",
         "Content-Type": content_type,
     }
+    if extra_headers:
+        headers.update(extra_headers)
     for attempt in range(3):
         try:
             r = sess.put(url, data=data, headers=headers, timeout=120.0)
@@ -748,14 +793,22 @@ def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: 
         time.sleep(0.4 * (attempt + 1))
 
 
-def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int, *, direct_url: str = "") -> None:
+def _upload_blob_file(
+    sas_url: str,
+    blob_name: str,
+    fp: Path,
+    expected_size: int,
+    *,
+    direct_url: str = "",
+    extra_headers: dict[str, str] | None = None,
+) -> None:
     sess = _http_session()
     if sess is None:
         raise RuntimeError("requests missing")
     if expected_size <= BLOCK_THRESHOLD_BYTES:
         with open(fp, "rb") as fh:
             data = fh.read()
-        _upload_blob_bytes(sas_url, blob_name, data, direct_url=direct_url)
+        _upload_blob_bytes(sas_url, blob_name, data, direct_url=direct_url, extra_headers=extra_headers)
         return
 
     # Chunked Put Block + Put Block List for large files (region/jar files)
@@ -1145,11 +1198,18 @@ def cleanup_cloud_storage(
         if active_blob not in manifest_blobs:
             return False, f"Fail-closed: active manifest {active_blob} missing from cloud storage.", {}
 
-        # Sort newest first; always preserve active_blob plus newest keep_n overall
+        # Sort newest first; always preserve active_blob + owner-pinned trusted_manifests + newest keep_n overall
         parsed_manifests.sort(key=lambda item: (item[0], item[1]), reverse=True)
         kept_blobs: set[str] = {active_blob}
+        for p_sha in (cstate.get("trusted_manifests") or []):
+            p_clean = str(p_sha or "").lower().strip()
+            if _HEX64_RE.match(p_clean):
+                p_blob = f"{manifest_prefix}{p_clean}.json"
+                if p_blob in manifest_blobs:
+                    kept_blobs.add(p_blob)
+        non_pinned_slots = max(keep_n, len(kept_blobs))
         for _, _, bname in parsed_manifests:
-            if len(kept_blobs) >= keep_n:
+            if len(kept_blobs) >= non_pinned_slots:
                 break
             kept_blobs.add(bname)
 
@@ -1446,14 +1506,17 @@ def push_server_to_cloud(
             to_upload.append((sha, fp, sz, rel_posix))
             upload_bytes += sz
 
-        presign_put_map: dict[str, str] = {}
+        presign_put_map: dict[str, tuple[str, dict[str, str]]] = {}
         if storage_kind == "presign" and to_upload:
             small_or_az = [f"{obj_prefix}{sha}" for sha, _fp, sz, _rel in to_upload if (presign_backend == "azure" or sz <= BLOCK_THRESHOLD_BYTES)]
             if small_or_az:
                 try:
                     p_up = request_presigned_urls(cfg, [{"op": "put", "key": k} for k in small_or_az], expires_s=_MAX_PRESIGN_EXPIRES_S)
                     presign_backend = p_up["storage_type"] or presign_backend
-                    presign_put_map = {k: p_up["urls"][i]["url"] for i, k in enumerate(small_or_az)}
+                    presign_put_map = {
+                        k: (p_up["urls"][i]["url"], dict(p_up["urls"][i].get("required_headers") or {}))
+                        for i, k in enumerate(small_or_az)
+                    }
                 except Exception as exc:
                     return False, f"Cloud push authorization failed ({redact_cloud_secrets(exc)}).", {}
 
@@ -1477,17 +1540,25 @@ def push_server_to_cloud(
             try:
                 if storage_kind == "presign":
                     if presign_backend == "azure":
-                        u_put = presign_put_map.get(bname) or request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
-                        _upload_blob_file("", bname, fp, sz, direct_url=u_put)
+                        if bname in presign_put_map:
+                            u_put, req_hdrs = presign_put_map[bname]
+                        else:
+                            pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
+                            u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
+                        _upload_blob_file("", bname, fp, sz, direct_url=u_put, extra_headers=req_hdrs)
                     elif sz <= BLOCK_THRESHOLD_BYTES:
-                        u_put = presign_put_map.get(bname) or request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
-                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, presigned_url=u_put)
+                        if bname in presign_put_map:
+                            u_put, req_hdrs = presign_put_map[bname]
+                        else:
+                            pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
+                            u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
+                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, presigned_url=u_put, extra_headers=req_hdrs)
                     else:
                         s3_client.upload_file(_http_session(), cfg, bname, fp, sz, sign_fn=_make_presign_s3_signer(cfg))
                 elif storage_kind == "s3":
-                    s3_client.upload_file(_http_session(), cfg, bname, fp, sz)
+                    s3_client.upload_file(_http_session(), cfg, bname, fp, sz, extra_headers={"If-None-Match": "*"})
                 else:
-                    _upload_blob_file(sas_url, bname, fp, sz)
+                    _upload_blob_file(sas_url, bname, fp, sz, extra_headers={"If-None-Match": "*"})
             except Exception as exc:
                 raise RuntimeError(f"Failed uploading '{rel_posix}': {redact_cloud_secrets(exc)}") from exc
             with lock:
@@ -1522,14 +1593,15 @@ def push_server_to_cloud(
                 p_man = request_presigned_urls(cfg, [{"op": "put", "key": manifest_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)
                 presign_backend = p_man["storage_type"] or presign_backend
                 m_put_url = p_man["urls"][0]["url"]
+                m_req_hdrs = dict(p_man["urls"][0].get("required_headers") or {})
                 if presign_backend == "azure":
-                    _upload_blob_bytes("", manifest_key, manifest_bytes, content_type="application/json", direct_url=m_put_url)
+                    _upload_blob_bytes("", manifest_key, manifest_bytes, content_type="application/json", direct_url=m_put_url, extra_headers=m_req_hdrs)
                 else:
-                    s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json", presigned_url=m_put_url)
+                    s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json", presigned_url=m_put_url, extra_headers=m_req_hdrs)
             elif storage_kind == "s3":
-                s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json")
+                s3_client.upload_bytes(_http_session(), cfg, manifest_key, manifest_bytes, content_type="application/json", extra_headers={"If-None-Match": "*"})
             else:
-                _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
+                _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json", extra_headers={"If-None-Match": "*"})
         except Exception as exc:
             return False, f"Cloud manifest upload failed ({redact_cloud_secrets(exc)}). Retry 'mcserver sync-push'.", {}
 

@@ -23,6 +23,7 @@ from utils.cluster_state import (
     get_startup_timeout_seconds,
     has_cluster_perm,
     is_console_allowed,
+    is_console_command_allowed,
     load_cluster_config,
     load_ownership,
     merge_remote_peers,
@@ -31,6 +32,7 @@ from utils.cluster_state import (
     sync_local_server_port_files,
     verify_cluster_ed25519,
     verify_cluster_headers,
+    verify_permission_policy,
 )
 from utils.handover import (
     handle_handover_abort,
@@ -642,7 +644,7 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
             return True
 
         if path.startswith("/v1/local/console/logs"):
-            if not is_console_allowed(cfg):
+            if not (is_console_allowed(cfg) or str(cfg.get("console_mode") or "").strip().lower() == "restricted"):
                 _send_json(handler, {"ok": False, "msg": "Console access is disabled on this host."}, code=403)
                 return True
             from urllib.parse import parse_qs, urlparse
@@ -839,6 +841,26 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     clean_admins.insert(0, cur_owner)
                 if not cur_owner and req_owner:
                     cur_cfg["cluster_owner"] = req_owner
+                signed_pol = body.get("signed_policy")
+                if signed_pol is not None:
+                    owner_check = cur_owner or req_owner
+                    owner_pk = (
+                        str(cur_cfg.get("public_key") or "").strip()
+                        if owner_check == str(cur_cfg.get("node_id") or "").strip()
+                        else str(((cur_cfg.get("peers") or {}).get(owner_check) or {}).get("public_key") or "").strip()
+                    )
+                    min_rev = int(((cur_cfg.get("signed_policy") or {}) if isinstance(cur_cfg.get("signed_policy"), dict) else {}).get("policy_revision") or 0)
+                    ok_pol, msg_pol = verify_permission_policy(
+                        signed_pol,
+                        expected_cluster_id=str(cur_cfg.get("cluster_id") or "").strip(),
+                        expected_owner_id=owner_check,
+                        expected_owner_pubkey=owner_pk,
+                        min_revision=min_rev,
+                    )
+                    if not ok_pol:
+                        _send_json(handler, {"ok": False, "msg": msg_pol}, code=403)
+                        return True
+                    cur_cfg["signed_policy"] = dict(signed_pol)
                 cur_cfg["admins"] = clean_admins
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "admins": clean_admins})
@@ -1380,12 +1402,14 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             return True
 
         if path == "/v1/local/console/send":
-            if not is_console_allowed(cfg):
-                _send_json(handler, {"ok": False, "msg": "Console access is disabled on this host."}, code=403)
-                return True
             cmd = str(body.get("cmd") or "").strip()
             if not cmd or len(cmd) > 300 or any(c in cmd for c in ("\n", "\r", "\0")):
                 _send_json(handler, {"ok": False, "msg": "Invalid command"}, code=400)
+                return True
+            ok_cmd, msg_cmd = is_console_command_allowed(cfg, cmd)
+            if not ok_cmd:
+                code_cmd = 400 if "Invalid command" in msg_cmd else 403
+                _send_json(handler, {"ok": False, "msg": msg_cmd}, code=code_cmd)
                 return True
             ok = mc_server.send_command(cmd)
             _send_json(handler, {"ok": bool(ok), "msg": "Sent" if ok else "Server offline"})

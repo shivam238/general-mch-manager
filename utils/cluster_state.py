@@ -425,11 +425,51 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+DEFAULT_RESTRICTED_CONSOLE_COMMANDS = ("list", "say")
+_CONSOLE_CHAIN_RE = re.compile(r"[;\r\n\0|`]|&&|\|\||\$\(")
+
+
 def is_console_allowed(cfg: dict[str, Any]) -> bool:
-    """Block console access by default on Windows hosts unless explicitly enabled in cluster_config."""
+    """Block full console access by default on Windows hosts unless explicitly enabled in cluster_config."""
     if "allow_console" in cfg:
         return bool(cfg.get("allow_console"))
     return platform.system() != "Windows"
+
+
+def normalize_console_command(cmd: str) -> tuple[bool, str, str]:
+    """Validate and normalize a Minecraft console command, returning (ok, base_verb, clean_cmd)."""
+    raw = str(cmd or "").strip()
+    if not raw or len(raw) > 300 or _CONSOLE_CHAIN_RE.search(raw):
+        return False, "", ""
+    clean = raw.lstrip("/").strip()
+    if not clean:
+        return False, "", ""
+    first_tok = clean.split(None, 1)[0].lower()
+    if ":" in first_tok:
+        first_tok = first_tok.split(":", 1)[1]
+    if not first_tok or not re.match(r"^[a-z0-9_-]+$", first_tok):
+        return False, "", ""
+    return True, first_tok, clean
+
+
+def is_console_command_allowed(cfg: dict[str, Any], cmd: str) -> tuple[bool, str]:
+    """Check whether cmd is permitted under full or restricted console policy."""
+    ok_fmt, verb, _clean = normalize_console_command(cmd)
+    if not ok_fmt:
+        return False, "Invalid command or disallowed shell/chaining characters"
+    if is_console_allowed(cfg):
+        return True, "OK"
+    mode = str(cfg.get("console_mode") or "").strip().lower()
+    if mode == "restricted":
+        raw_allow = cfg.get("console_allowlist")
+        if isinstance(raw_allow, list) and raw_allow:
+            allowed = {str(x).strip().lower().lstrip("/") for x in raw_allow if str(x).strip()}
+        else:
+            allowed = set(DEFAULT_RESTRICTED_CONSOLE_COMMANDS)
+        if verb in allowed:
+            return True, "OK"
+        return False, f"Command '{verb}' is denied in restricted console mode (allowed: {', '.join(sorted(allowed))})."
+    return False, "Console access is disabled on this host."
 
 
 _STATE_WRITE_LOCK = threading.RLock()
@@ -606,6 +646,9 @@ def load_cluster_config() -> dict[str, Any]:
         "pre_sync_backup": str(raw.get("pre_sync_backup") or "delta"),
         "auto_sync_offline_changes": bool(raw.get("auto_sync_offline_changes", True)),
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
+        "console_mode": str(raw.get("console_mode") or "").strip().lower(),
+        "console_allowlist": [str(x).strip().lower() for x in (raw.get("console_allowlist") or []) if str(x).strip()] if isinstance(raw.get("console_allowlist"), list) else [],
+        "signed_policy": raw.get("signed_policy") if isinstance(raw.get("signed_policy"), dict) else {},
         "portable_cli": bool(raw.get("portable_cli", False)),
         "peers": raw.get("peers") if isinstance(raw.get("peers"), dict) else {},
         "public_key": str(raw.get("public_key") or "").strip(),
@@ -1065,6 +1108,135 @@ def sign_worker_headers(
         NODE_PUBKEY_HEADER: kp_pub_b64,
         NODE_SIG_HEADER: sig_b64,
     }
+
+
+def _policy_canonical_bytes(policy_body: dict[str, Any]) -> bytes:
+    canonical = {
+        "cluster_id": str(policy_body.get("cluster_id") or "").strip(),
+        "owner_id": str(policy_body.get("owner_id") or "").strip(),
+        "owner_public_key": str(policy_body.get("owner_public_key") or "").strip(),
+        "policy_revision": int(policy_body.get("policy_revision") or 0),
+        "issued_at": int(policy_body.get("issued_at") or 0),
+        "expires_at": int(policy_body.get("expires_at") or 0),
+        "admins": normalize_admins_list(policy_body.get("admins")),
+        "member_permissions": normalize_member_permissions(policy_body.get("member_permissions")),
+        "console_mode": str(policy_body.get("console_mode") or "").strip().lower(),
+        "console_allowlist": sorted({str(x).strip().lower() for x in (policy_body.get("console_allowlist") or []) if str(x).strip()}),
+    }
+    return json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def sign_permission_policy(
+    cfg: dict[str, Any],
+    *,
+    revision: int | None = None,
+    ttl_seconds: int = 604800,
+    ed25519_seed: bytes | None = None,
+) -> dict[str, Any]:
+    """Create an Ed25519-signed permission policy bound to cluster_id and owner identity."""
+    from utils import ed25519
+
+    owner_id = effective_cluster_owner(cfg) or str(cfg.get("node_id") or "").strip()
+    if ed25519_seed is not None:
+        seed = ed25519_seed
+        pub_b64 = ed25519.b64u_encode(ed25519.public_key_from_seed(seed))
+    else:
+        seed, _pub, pub_b64 = ensure_node_keypair()
+    prev_rev = int(((cfg.get("signed_policy") or {}) if isinstance(cfg.get("signed_policy"), dict) else {}).get("policy_revision") or 0)
+    rev = int(revision) if revision is not None else (prev_rev + 1)
+    now_ts = int(time.time())
+    body = {
+        "cluster_id": str(cfg.get("cluster_id") or "").strip(),
+        "owner_id": owner_id,
+        "owner_public_key": pub_b64,
+        "policy_revision": rev,
+        "issued_at": now_ts,
+        "expires_at": now_ts + max(60, int(ttl_seconds)),
+        "admins": normalize_admins_list(cfg.get("admins")) or ([owner_id] if owner_id else []),
+        "member_permissions": normalize_member_permissions(cfg.get("member_permissions")),
+        "console_mode": str(cfg.get("console_mode") or "").strip().lower(),
+        "console_allowlist": sorted({str(x).strip().lower() for x in (cfg.get("console_allowlist") or []) if str(x).strip()}),
+    }
+    sig_b64 = ed25519.b64u_encode(ed25519.sign(seed, _policy_canonical_bytes(body)))
+    body["signature"] = sig_b64
+    return body
+
+
+def verify_permission_policy(
+    policy: Any,
+    *,
+    expected_cluster_id: str,
+    expected_owner_id: str,
+    expected_owner_pubkey: str,
+    min_revision: int = 0,
+    now: int | None = None,
+) -> tuple[bool, str]:
+    """Verify Ed25519 signature, cluster/owner binding, monotonic revision, and lease expiry."""
+    from utils import ed25519
+
+    if not isinstance(policy, dict) or not policy:
+        return False, "Missing or malformed permission policy"
+    sig_str = str(policy.get("signature") or "").strip()
+    if not sig_str:
+        return False, "Unsigned permission policy rejected"
+    if str(policy.get("cluster_id") or "").strip() != str(expected_cluster_id or "").strip():
+        return False, "Permission policy belongs to a different cluster"
+    if str(policy.get("owner_id") or "").strip() != str(expected_owner_id or "").strip():
+        return False, "Permission policy owner_id mismatch"
+    pol_pk = str(policy.get("owner_public_key") or "").strip()
+    exp_pk = str(expected_owner_pubkey or "").strip()
+    if not exp_pk or pol_pk != exp_pk:
+        return False, "Permission policy owner_public_key mismatch"
+    try:
+        rev = int(policy.get("policy_revision") or 0)
+        issued = int(policy.get("issued_at") or 0)
+        expires = int(policy.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return False, "Malformed policy revision or timestamps"
+    if rev < 1 or rev < int(min_revision):
+        return False, f"Stale or rolled-back policy revision ({rev} < {min_revision})"
+    now_ts = int(now if now is not None else time.time())
+    if issued > now_ts + 60:
+        return False, "Permission policy issued_at is in the future"
+    if expires <= now_ts:
+        return False, "Permission policy lease has expired"
+    try:
+        pub_bytes = ed25519.b64u_decode(exp_pk)
+        sig_bytes = ed25519.b64u_decode(sig_str)
+    except Exception:
+        return False, "Malformed Ed25519 policy key or signature"
+    if not ed25519.verify(pub_bytes, _policy_canonical_bytes(policy), sig_bytes):
+        return False, "Invalid Ed25519 permission policy signature"
+    return True, "OK"
+
+
+def apply_signed_policy(cfg: dict[str, Any], policy: dict[str, Any], *, now: int | None = None) -> tuple[bool, str, dict[str, Any]]:
+    """Verify and atomically apply an owner-signed permission policy into cfg."""
+    owner_id = effective_cluster_owner(cfg) or str(policy.get("owner_id") or "").strip()
+    if not owner_id:
+        return False, "Cluster owner identity unknown", cfg
+    if owner_id == str(cfg.get("node_id") or "").strip():
+        owner_pk = str(cfg.get("public_key") or "").strip()
+    else:
+        owner_pk = str(((cfg.get("peers") or {}).get(owner_id) or {}).get("public_key") or "").strip()
+    min_rev = int(((cfg.get("signed_policy") or {}) if isinstance(cfg.get("signed_policy"), dict) else {}).get("policy_revision") or 0)
+    ok, msg = verify_permission_policy(
+        policy,
+        expected_cluster_id=str(cfg.get("cluster_id") or "").strip(),
+        expected_owner_id=owner_id,
+        expected_owner_pubkey=owner_pk,
+        min_revision=min_rev,
+        now=now,
+    )
+    if not ok:
+        return False, msg, cfg
+    updated = dict(cfg)
+    updated["admins"] = normalize_admins_list(policy.get("admins"))
+    updated["member_permissions"] = normalize_member_permissions(policy.get("member_permissions"))
+    updated["console_mode"] = str(policy.get("console_mode") or "").strip().lower()
+    updated["console_allowlist"] = sorted({str(x).strip().lower() for x in (policy.get("console_allowlist") or []) if str(x).strip()})
+    updated["signed_policy"] = dict(policy)
+    return True, "OK", updated
 
 
 def verify_cluster_headers(

@@ -262,19 +262,23 @@ def upload_bytes(
     content_type: str = "application/octet-stream",
     *,
     presigned_url: str = "",
+    extra_headers: dict[str, str] | None = None,
 ) -> None:
     s3 = None if presigned_url else normalize_s3_config(cfg)
     payload_sha = hashlib.sha256(data).hexdigest()
+    hdrs_in = {"Content-Type": content_type}
+    if extra_headers:
+        hdrs_in.update(extra_headers)
     for attempt in range(3):
         if presigned_url:
-            url, hdrs = presigned_url, {"Content-Type": content_type}
+            url, hdrs = presigned_url, dict(hdrs_in)
         else:
             url, hdrs = _sign_s3_headers(
                 s3,
                 "PUT",
                 key,
                 payload_sha256=payload_sha,
-                extra_headers={"Content-Type": content_type},
+                extra_headers=hdrs_in,
             )
         try:
             r = sess.put(url, data=data, headers=hdrs, timeout=120.0)
@@ -299,13 +303,14 @@ def upload_file(
     *,
     sign_fn: Any = None,
     presigned_url: str = "",
+    extra_headers: dict[str, str] | None = None,
 ) -> None:
     if expected_size <= BLOCK_THRESHOLD_BYTES:
         data = fp.read_bytes()
         if not presigned_url and sign_fn is not None:
             url, _ = sign_fn("put", key, None, hashlib.sha256(data).hexdigest(), {"Content-Type": "application/octet-stream"})
             presigned_url = url
-        upload_bytes(sess, cfg, key, data, presigned_url=presigned_url)
+        upload_bytes(sess, cfg, key, data, presigned_url=presigned_url, extra_headers=extra_headers)
         return
 
     s3 = None if sign_fn is not None else normalize_s3_config(cfg)
