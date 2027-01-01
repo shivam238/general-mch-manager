@@ -274,7 +274,7 @@ class OfflineAutoSyncWatcher:
         return data
 
     def _expire_paused_session_if_due(self) -> str:
-        from utils.cloud_sync import cloud_configured, mark_cloud_stopped, push_server_to_cloud
+        from utils.cloud_sync import cloud_configured, mark_cloud_stopped, push_server_to_cloud, redact_cloud_secrets
 
         try:
             cfg = load_cluster_config()
@@ -376,18 +376,19 @@ class OfflineAutoSyncWatcher:
                 finally:
                     set_active_operation(state_dir, state="idle")
                 if not cloud_sync_ok:
+                    safe_err = redact_cloud_secrets(cloud_sync_err)[:200]
                     print(
                         f"[WARN ] [mc-agent] Pause timeout expired & providers stopped, "
-                        f"but Cloud sync FAILED ({cloud_sync_err}). Run 'mcserver sync-push' before shutting down PC.",
+                        f"but Cloud sync FAILED ({safe_err}). Run 'mcserver sync-push' before shutting down PC.",
                         flush=True,
                     )
                     try:
                         with cluster_mutex(timeout_seconds=2.0):
                             own_err = load_ownership(cfg)
                             own_err["pending_cloud_sync"] = True
-                            own_err["last_cloud_sync_error"] = cloud_sync_err[:200]
+                            own_err["last_cloud_sync_error"] = safe_err
                             own_err["last_cloud_sync_error_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                            append_history(own_err, "pause_expired_cloud_sync_failed", cloud_sync_err[:200])
+                            append_history(own_err, "pause_expired_cloud_sync_failed", safe_err)
                             save_ownership(own_err)
                     except Exception:
                         pass

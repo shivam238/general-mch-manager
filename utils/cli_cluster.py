@@ -552,7 +552,7 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                                 own["epoch"] = int(cs_stopped["epoch"])
                         if not own.get("owner_id") or own.get("owner_id") == cfg["node_id"]:
                             own["pending_cloud_sync"] = True
-                            own["last_cloud_sync_error"] = f"mark-stopped failed: {msg_ms}"[:200]
+                            own["last_cloud_sync_error"] = c.redact_cloud_secrets(f"mark-stopped failed: {msg_ms}")[:200]
                         c.save_ownership(own)
                         print(f"[FAIL] Refusing Cloud push: could not mark host stopped in Cloud ({msg_ms}).", file=sys.stderr)
                         return 1
@@ -574,7 +574,7 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                     if not ok_push:
                         own_pf = c.load_ownership(cfg)
                         own_pf["pending_cloud_sync"] = True
-                        own_pf["last_cloud_sync_error"] = str(msg_push or "Cloud push failed")[:200]
+                        own_pf["last_cloud_sync_error"] = c.redact_cloud_secrets(msg_push or "Cloud push failed")[:200]
                         c.save_ownership(own_pf)
                         print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
                         print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)

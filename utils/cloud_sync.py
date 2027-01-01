@@ -34,6 +34,7 @@ from utils.cluster_state import (
     sign_worker_headers,
 )
 from utils import s3_client
+from utils.s3_client import redact_cloud_secrets
 from utils.sync_manifest import (
     apply_staged_sync,
     build_manifest,
@@ -105,7 +106,7 @@ def _blob_url(sas_container_url: str, blob_name: str, extra_query: str = "") -> 
 
 
 def _short_network_error(exc: Exception) -> str:
-    s = str(exc or "").strip()
+    s = redact_cloud_secrets(str(exc or "").strip())
     low = s.lower()
     if any(k in low for k in ("nameresolutionerror", "failed to resolve", "getaddrinfo failed", "name or service not known")):
         return "No internet / DNS lookup failed"
@@ -661,7 +662,7 @@ def _upload_blob_bytes(sas_url: str, blob_name: str, data: bytes, content_type: 
             if r.status_code in (200, 201):
                 return
             if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
-                raise RuntimeError(f"Blob upload failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+                raise RuntimeError(f"Blob upload failed for {blob_name} (HTTP {r.status_code}): {redact_cloud_secrets(r.text)[:200]}")
         except Exception as exc:
             if isinstance(exc, RuntimeError) and "Blob upload failed" in str(exc):
                 raise
@@ -731,7 +732,7 @@ def _upload_blob_file(sas_url: str, blob_name: str, fp: Path, expected_size: int
             if r_fin.status_code in (200, 201):
                 return
             if r_fin.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
-                raise RuntimeError(f"Put Block List failed for {blob_name} (HTTP {r_fin.status_code}): {r_fin.text[:200]}")
+                raise RuntimeError(f"Put Block List failed for {blob_name} (HTTP {r_fin.status_code}): {redact_cloud_secrets(r_fin.text)[:200]}")
         except Exception as exc:
             if isinstance(exc, RuntimeError) and f"Put Block List failed for {blob_name}" in str(exc):
                 raise
@@ -761,7 +762,7 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
                 if r.status_code == 200:
                     break
                 if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
-                    raise RuntimeError(f"Azure Blob list ({prefix}) failed (HTTP {r.status_code}): {r.text[:200]}")
+                    raise RuntimeError(f"Azure Blob list ({prefix}) failed (HTTP {r.status_code}): {redact_cloud_secrets(r.text)[:200]}")
             except Exception as exc:
                 if isinstance(exc, RuntimeError) and f"Azure Blob list ({prefix}) failed" in str(exc):
                     raise
@@ -875,7 +876,7 @@ def _delete_blob(sas_url: str, blob_name: str) -> None:
             if r.status_code in (200, 202, 404):
                 return
             if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
-                raise RuntimeError(f"Blob delete failed for {blob_name} (HTTP {r.status_code}): {r.text[:200]}")
+                raise RuntimeError(f"Blob delete failed for {blob_name} (HTTP {r.status_code}): {redact_cloud_secrets(r.text)[:200]}")
         except Exception as exc:
             if isinstance(exc, RuntimeError) and f"Blob delete failed for {blob_name}" in str(exc):
                 raise
@@ -1247,7 +1248,7 @@ def push_server_to_cloud(
                 else:
                     _upload_blob_file(sas_url, bname, fp, sz)
             except Exception as exc:
-                raise RuntimeError(f"Failed uploading '{rel_posix}': {exc}") from exc
+                raise RuntimeError(f"Failed uploading '{rel_posix}': {redact_cloud_secrets(exc)}") from exc
             with lock:
                 done_bytes += sz
                 done_count += 1
@@ -1267,7 +1268,7 @@ def push_server_to_cloud(
                     for fut in concurrent.futures.as_completed(futs):
                         fut.result()
             except Exception as exc:
-                return False, f"Cloud upload failed ({exc}). Local files untouched; retry 'mcserver sync-push'.", {}
+                return False, f"Cloud upload failed ({redact_cloud_secrets(exc)}). Local files untouched; retry 'mcserver sync-push'.", {}
 
         if lease.lost_error:
             return False, f"Cloud push aborted: lost upload lease ({lease.lost_error}).", {}
@@ -1281,7 +1282,7 @@ def push_server_to_cloud(
             else:
                 _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json")
         except Exception as exc:
-            return False, f"Cloud manifest upload failed ({exc}). Retry 'mcserver sync-push'.", {}
+            return False, f"Cloud manifest upload failed ({redact_cloud_secrets(exc)}). Retry 'mcserver sync-push'.", {}
 
         progress(95, "Updating Cloudflare Durable Object lock state...")
         ok_m, msg_m, state = mark_cloud_synced(

@@ -89,6 +89,7 @@ from utils.cloud_sync import (
     mark_cloud_synced,
     pull_server_from_cloud,
     push_server_to_cloud,
+    redact_cloud_secrets,
     register_cloud_peer,
     release_cloud_reservation,
     remove_cloud_peer,

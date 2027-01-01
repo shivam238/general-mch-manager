@@ -18,6 +18,30 @@ BLOCK_CHUNK_BYTES = 8 * 1024 * 1024
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _TRANSIENT_S3_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
+_SECRET_QUERY_RE = re.compile(
+    r"([?&](?:sv|ss|srt|sp|se|st|spr|sr|sig|skoid|sktid|skt|ske|sks|skv|"
+    r"X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|token)=)[^&\s\"'<>]+",
+    re.IGNORECASE,
+)
+_SECRET_XML_RE = re.compile(
+    r"(<(?:AWSAccessKeyId|SignatureProvided|Signature)>)(.*?)(</(?:AWSAccessKeyId|SignatureProvided|Signature)>)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SECRET_CRED_RE = re.compile(r"(Credential=)[^/,\s\"']+(/[^,\s\"']*)", re.IGNORECASE)
+_SECRET_AUTH_RE = re.compile(r"(Authorization\s*:\s*)[^\r\n]+", re.IGNORECASE)
+
+
+def redact_cloud_secrets(text: Any) -> str:
+    """Redact SAS tokens, SigV4 query/header credentials, and DuckDNS tokens from error text."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _SECRET_QUERY_RE.sub(r"\1***", s)
+    s = _SECRET_XML_RE.sub(r"\1***\3", s)
+    s = _SECRET_CRED_RE.sub(r"\1***\2", s)
+    s = _SECRET_AUTH_RE.sub(r"\1***", s)
+    return s
+
 
 def infer_s3_region(endpoint: str, explicit_region: str = "") -> str:
     """Infer sensible S3 signing region for Backblaze B2, Cloudflare R2, or AWS endpoints."""
@@ -167,12 +191,12 @@ def list_objects(sess: Any, cfg: dict[str, Any], prefix: str = "objects/") -> di
                 if r.status_code == 200:
                     break
                 if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
-                    raise RuntimeError(f"S3 list ({prefix}) failed (HTTP {r.status_code}): {r.text[:200]}")
+                    raise RuntimeError(f"S3 list ({prefix}) failed (HTTP {r.status_code}): {redact_cloud_secrets(r.text)[:200]}")
             except Exception as exc:
                 if isinstance(exc, RuntimeError) and f"S3 list ({prefix}) failed" in str(exc):
                     raise
                 if attempt == 2:
-                    raise RuntimeError(f"S3 list ({prefix}) failed: {exc}") from exc
+                    raise RuntimeError(f"S3 list ({prefix}) failed: {redact_cloud_secrets(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
         try:
             root = ET.fromstring(r.content)
@@ -236,12 +260,12 @@ def upload_bytes(sess: Any, cfg: dict[str, Any], key: str, data: bytes, content_
             if r.status_code in (200, 201):
                 return
             if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
-                raise RuntimeError(f"S3 upload failed for {key} (HTTP {r.status_code}): {r.text[:200]}")
+                raise RuntimeError(f"S3 upload failed for {key} (HTTP {r.status_code}): {redact_cloud_secrets(r.text)[:200]}")
         except Exception as exc:
             if isinstance(exc, RuntimeError) and f"S3 upload failed for {key}" in str(exc):
                 raise
             if attempt == 2:
-                raise RuntimeError(f"S3 upload failed for {key}: {exc}") from exc
+                raise RuntimeError(f"S3 upload failed for {key}: {redact_cloud_secrets(exc)}") from exc
         time.sleep(0.4 * (attempt + 1))
 
 
@@ -266,12 +290,12 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
             if r_init.status_code in (200, 201):
                 break
             if r_init.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
-                raise RuntimeError(f"S3 multipart init failed for {key} (HTTP {r_init.status_code}): {r_init.text[:200]}")
+                raise RuntimeError(f"S3 multipart init failed for {key} (HTTP {r_init.status_code}): {redact_cloud_secrets(r_init.text)[:200]}")
         except Exception as exc:
             if isinstance(exc, RuntimeError) and f"S3 multipart init failed for {key}" in str(exc):
                 raise
             if attempt == 2:
-                raise RuntimeError(f"S3 multipart init failed for {key}: {exc}") from exc
+                raise RuntimeError(f"S3 multipart init failed for {key}: {redact_cloud_secrets(exc)}") from exc
         time.sleep(0.4 * (attempt + 1))
     try:
         init_root = ET.fromstring(r_init.content)
@@ -284,7 +308,7 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
             for el in init_root.iter()
             if _strip_ns(el.tag) == tag and el.text and el.text.strip()
         )
-        raise RuntimeError(f"S3 multipart init returned error for {key}: {err_msg or r_init.text[:200]}")
+        raise RuntimeError(f"S3 multipart init returned error for {key}: {redact_cloud_secrets(err_msg or r_init.text)[:200]}")
     upload_id = ""
     for el in init_root.iter():
         if _strip_ns(el.tag) == "UploadId" and el.text:
@@ -317,7 +341,7 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
                         if isinstance(exc, RuntimeError) and f"S3 UploadPart failed for {key}" in str(exc):
                             raise
                         if attempt == 2:
-                            raise RuntimeError(f"S3 UploadPart failed for {key} part {part_num}: {exc}") from exc
+                            raise RuntimeError(f"S3 UploadPart failed for {key} part {part_num}: {redact_cloud_secrets(exc)}") from exc
                     time.sleep(0.4 * (attempt + 1))
                 if not etag:
                     raise RuntimeError(f"S3 UploadPart missing ETag for {key} part {part_num}")
@@ -341,12 +365,12 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
                 if r_comp.status_code in (200, 201):
                     break
                 if r_comp.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
-                    raise RuntimeError(f"S3 multipart complete failed for {key} (HTTP {r_comp.status_code}): {r_comp.text[:200]}")
+                    raise RuntimeError(f"S3 multipart complete failed for {key} (HTTP {r_comp.status_code}): {redact_cloud_secrets(r_comp.text)[:200]}")
             except Exception as exc:
                 if isinstance(exc, RuntimeError) and f"S3 multipart complete failed for {key}" in str(exc):
                     raise
                 if attempt == 2:
-                    raise RuntimeError(f"S3 multipart complete failed for {key}: {exc}") from exc
+                    raise RuntimeError(f"S3 multipart complete failed for {key}: {redact_cloud_secrets(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
         try:
             comp_root = ET.fromstring(r_comp.content)
@@ -361,7 +385,7 @@ def upload_file(sess: Any, cfg: dict[str, Any], key: str, fp: Path, expected_siz
             )
             raise RuntimeError(
                 f"S3 multipart complete returned unexpected XML root '{_strip_ns(comp_root.tag)}' for {key}: "
-                f"{err_msg or r_comp.text[:200]}"
+                f"{redact_cloud_secrets(err_msg or r_comp.text)[:200]}"
             )
     except Exception:
         try:
@@ -387,10 +411,10 @@ def delete_object(sess: Any, cfg: dict[str, Any], key: str) -> None:
             if r.status_code in (200, 202, 204, 404):
                 return
             if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
-                raise RuntimeError(f"S3 delete failed for {key} (HTTP {r.status_code}): {r.text[:200]}")
+                raise RuntimeError(f"S3 delete failed for {key} (HTTP {r.status_code}): {redact_cloud_secrets(r.text)[:200]}")
         except Exception as exc:
             if isinstance(exc, RuntimeError) and f"S3 delete failed for {key}" in str(exc):
                 raise
             if attempt == 2:
-                raise RuntimeError(f"S3 delete failed for {key}: {exc}") from exc
+                raise RuntimeError(f"S3 delete failed for {key}: {redact_cloud_secrets(exc)}") from exc
         time.sleep(0.4 * (attempt + 1))

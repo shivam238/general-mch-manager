@@ -347,7 +347,10 @@ export class ClusterLockDO extends DurableObject {
       rawText = await request.text();
       body = rawText ? JSON.parse(rawText) : {};
     } catch {
-      body = {};
+      return jsonResp({ ok: false, msg: "Invalid JSON body" }, 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return jsonResp({ ok: false, msg: "JSON object required" }, 400);
     }
 
     let state;
