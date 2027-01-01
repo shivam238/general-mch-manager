@@ -29,6 +29,7 @@ from utils.cluster_state import (
     generate_cluster_secret,
     generate_default_node_id,
     get_active_profile_name,
+    get_base_state_dir,
     list_server_profiles,
     load_cluster_config,
     load_ownership,
@@ -468,7 +469,7 @@ def run_setup_wizard(
                     if prev_active_prof:
                         set_active_profile_name(prev_active_prof)
                     else:
-                        ap_path = base_state_dir() / "active_profile.txt"
+                        ap_path = get_base_state_dir() / "active_profile.txt"
                         if ap_path.is_file():
                             ap_path.unlink()
             except Exception:
