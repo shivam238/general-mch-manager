@@ -567,6 +567,7 @@ def commit_cloud_p2p_transfer(
     expected_epoch: int | None,
     manifest_sha256: str = "",
     from_owner_id: str = "",
+    transfer_grant: dict[str, Any] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     meta = _local_node_meta(cfg)
     payload: dict[str, Any] = {
@@ -581,6 +582,8 @@ def commit_cloud_p2p_transfer(
         payload["from_owner_id"] = from_owner_id
     if expected_epoch is not None:
         payload["expected_epoch"] = int(expected_epoch)
+    if isinstance(transfer_grant, dict) and transfer_grant:
+        payload["transfer_grant"] = dict(transfer_grant)
     ok, code, data = _do_request(cfg, "POST", "commit-transfer", payload=payload, timeout=10.0)
     st = dict(data.get("state") or {})
     _sync_peers_from_cloud_state(cfg, st)

@@ -434,7 +434,10 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
             and own.get("transfer_id") == transfer_id
             and own.get("transfer_state") == "idle"
         ):
-            return 200, {"ok": True, "ownership": own, "idempotent": True}
+            resp_idem: dict[str, Any] = {"ok": True, "ownership": own, "idempotent": True}
+            if isinstance(own.get("last_transfer_grant"), dict):
+                resp_idem["transfer_grant"] = own["last_transfer_grant"]
+            return 200, resp_idem
 
         if own.get("owner_id") != cfg["node_id"]:
             return 409, {"ok": False, "msg": "Host is no longer owner", "ownership": own}
@@ -488,8 +491,27 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
             if not cas_ok:
                 return 409, {"ok": False, "msg": cas_msg}
 
+        transfer_grant = None
+        try:
+            from utils import ed25519
+            from utils.cluster_state import ensure_node_keypair
+            my_seed, _, _ = ensure_node_keypair()
+            transfer_grant = ed25519.sign_transfer_grant(
+                my_seed,
+                cluster_id=str(cfg.get("cluster_id") or ""),
+                from_owner_id=str(cfg["node_id"]),
+                to_owner_id=new_owner_id,
+                manifest_sha256=manifest_sha,
+                transfer_id=transfer_id,
+            )
+            next_own["last_transfer_grant"] = transfer_grant
+        except Exception:
+            pass
         saved = save_ownership(next_own)
-        return 200, {"ok": True, "ownership": saved}
+        resp_ok: dict[str, Any] = {"ok": True, "ownership": saved}
+        if transfer_grant is not None:
+            resp_ok["transfer_grant"] = transfer_grant
+        return 200, resp_ok
 
 
 def handle_handover_abort(cfg: dict[str, Any], req_body: dict[str, Any], *, sender_id: str = "") -> tuple[int, dict[str, Any]]:
@@ -696,6 +718,7 @@ def _finalize_pending_cloud_commit_unlocked(cfg: dict[str, Any]) -> tuple[bool, 
             expected_epoch=c_epoch,
             manifest_sha256=pending["manifest_sha256"],
             from_owner_id=pending["from_owner_id"],
+            transfer_grant=(pending.get("transfer_grant") if isinstance(pending.get("transfer_grant"), dict) else None),
         )
         if not ok:
             return False, msg, own
@@ -1140,6 +1163,8 @@ def perform_handover_to_me(
             }
             if cloud_epoch_at_start is not None:
                 pending_info["expected_cloud_epoch"] = int(cloud_epoch_at_start)
+            if isinstance(commit_resp.get("transfer_grant"), dict):
+                pending_info["transfer_grant"] = commit_resp["transfer_grant"]
             new_own["pending_cloud_commit"] = pending_info
         save_ownership(new_own)
 

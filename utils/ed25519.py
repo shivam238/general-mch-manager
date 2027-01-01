@@ -176,6 +176,40 @@ def sign_invite_grant(
     }
 
 
+def sign_transfer_grant(
+    seed: bytes,
+    *,
+    cluster_id: str,
+    from_owner_id: str,
+    to_owner_id: str,
+    manifest_sha256: str = "",
+    transfer_id: str,
+    ttl_s: int = 600,
+    now_ts: int | None = None,
+) -> dict[str, object]:
+    """Mint an Ed25519-signed grant from the departing owner authorizing unsynced P2P commit-transfer."""
+    import time
+
+    cid = str(cluster_id or "").strip()
+    frm = str(from_owner_id or "").strip()
+    to = str(to_owner_id or "").strip()
+    msha = str(manifest_sha256 or "").strip().lower()
+    tid = str(transfer_id or "").strip()
+    cur = int(time.time() if now_ts is None else now_ts)
+    exp = cur + max(60, min(3600, int(ttl_s)))
+    canonical = f"TRANSFER\n{cid}\n{frm}\n{to}\n{msha}\n{tid}\n{exp}".encode("utf-8")
+    sig_b64 = b64u_encode(sign(seed, canonical))
+    return {
+        "cluster_id": cid,
+        "from_owner_id": frm,
+        "to_owner_id": to,
+        "manifest_sha256": msha,
+        "transfer_id": tid,
+        "exp": exp,
+        "sig": sig_b64,
+    }
+
+
 def generate_keypair() -> tuple[bytes, bytes]:
     """Return (seed_32_bytes, public_key_32_bytes)."""
     seed = secrets.token_bytes(32)

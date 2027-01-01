@@ -834,7 +834,9 @@ export class ClusterLockDO extends DurableObject {
             }
             if (op === "put") {
               httpMethod = "PUT";
-              azPerm = "cw";
+              // Create-only prevents overwriting existing objects/manifests when clients omit If-None-Match.
+              // (Note: Azure requires API version 2026-04-06+ for `c` on chunked Put Block / Put Block List.)
+              azPerm = "c";
             } else if (op === "multipart_init") {
               httpMethod = "POST";
               extraQ = { uploads: "" };
@@ -1163,6 +1165,62 @@ export class ClusterLockDO extends DurableObject {
       if (state.mc_state === "running" && state.owner_id && state.owner_id !== newId) {
         return jsonResp({ ok: false, msg: `Cannot commit-transfer while Minecraft is running on '${state.owner_id}'` }, 409);
       }
+      const prevOwnerTransfer = String(state.owner_id || "").trim();
+      if (prevOwnerTransfer && prevOwnerTransfer !== newId && state.sync_state !== "synced") {
+        const tGrant = body.transfer_grant && typeof body.transfer_grant === "object" && !Array.isArray(body.transfer_grant)
+          ? body.transfer_grant
+          : null;
+        if (!tGrant) {
+          return jsonResp({
+            ok: false,
+            msg: `Refused commit-transfer: '${prevOwnerTransfer}' has unsynced state (${state.sync_state || "dirty"}); signed transfer_grant from previous owner required`,
+            state,
+          }, 409);
+        }
+        const tgCluster = String(tGrant.cluster_id || "").trim();
+        const tgFrom = String(tGrant.from_owner_id || "").trim();
+        const tgTo = String(tGrant.to_owner_id || "").trim();
+        const tgMan = String(tGrant.manifest_sha256 || "").trim().toLowerCase();
+        const tgId = String(tGrant.transfer_id || "").trim();
+        const tgExp = tGrant.exp;
+        const tgSig = String(tGrant.sig || "").trim();
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (
+          tgCluster !== clusterId ||
+          tgFrom !== prevOwnerTransfer ||
+          tgTo !== newId ||
+          !tgId || tgId.length > 128 || /[\r\n\0]/.test(tgId) ||
+          !tgSig
+        ) {
+          return jsonResp({ ok: false, msg: "Invalid transfer_grant for unsynced commit-transfer" }, 403);
+        }
+        if (tgMan && !VALID_HEX64_RE.test(tgMan)) {
+          return jsonResp({ ok: false, msg: "Invalid manifest_sha256 in transfer_grant" }, 403);
+        }
+        if (body.manifest_sha256 && tgMan && tgMan !== String(body.manifest_sha256).toLowerCase()) {
+          return jsonResp({ ok: false, msg: "transfer_grant manifest_sha256 mismatch" }, 403);
+        }
+        if (typeof tgExp !== "number" || !Number.isInteger(tgExp) || tgExp < nowSec || tgExp > nowSec + 3600) {
+          return jsonResp({ ok: false, msg: "transfer_grant expired or invalid expiry" }, 403);
+        }
+        const prevOwnerPk = state.public_keys && Object.prototype.hasOwnProperty.call(state.public_keys, prevOwnerTransfer)
+          ? String(state.public_keys[prevOwnerTransfer] || "").trim()
+          : "";
+        if (!prevOwnerPk) {
+          return jsonResp({ ok: false, msg: `Previous owner '${prevOwnerTransfer}' has no pinned Ed25519 key to verify transfer_grant` }, 403);
+        }
+        const xferKey = `xfer:${tgId}:${tgFrom}:${tgTo}`;
+        const usedXfer = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", xferKey).toArray();
+        if (usedXfer.length > 0) {
+          return jsonResp({ ok: false, msg: "transfer_grant has already been used" }, 403);
+        }
+        const xferCanonical = `TRANSFER\n${tgCluster}\n${tgFrom}\n${tgTo}\n${tgMan}\n${tgId}\n${tgExp}`;
+        const xferValid = await verifyEd25519(prevOwnerPk, tgSig, xferCanonical);
+        if (!xferValid) {
+          return jsonResp({ ok: false, msg: "Invalid transfer_grant signature" }, 403);
+        }
+        this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", xferKey, tgExp + 5);
+      }
       state.epoch = Number(state.epoch || 0) + 1;
       state.owner_id = newId;
       state.owner_name = newName;
@@ -1309,6 +1367,9 @@ export class ClusterLockDO extends DurableObject {
       const nodeId = String(body.node_id || "").trim();
       const reqId = String(body.requester_id || "").trim();
       if (!nodeId || !isSafeMemberId(nodeId)) return jsonResp({ ok: false, msg: "Valid node_id required" }, 400);
+      if (rolesActive && (!reqId || verifiedEdActor !== reqId)) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId || "anonymous"}' on remove-peer` }, 403);
+      }
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsList = Array.isArray(state.admins) ? state.admins : [];
       if (ownerId && nodeId === ownerId) {
@@ -1448,6 +1509,16 @@ export class ClusterLockDO extends DurableObject {
       const reqName = String(body.requester_name || reqId).trim();
       if (!reqId || !isSafeMemberId(reqId) || !body.confirm_peer_offline) {
         return jsonResp({ ok: false, msg: "Valid requester_id and confirm_peer_offline=true required" }, 400);
+      }
+      if (rolesActive && verifiedEdActor !== reqId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' on recover` }, 403);
+      }
+      if (body.manifest_sha256 != null && body.manifest_sha256 !== "") {
+        const recSha = String(body.manifest_sha256).trim().toLowerCase();
+        if (!VALID_HEX64_RE.test(recSha)) {
+          return jsonResp({ ok: false, msg: "Invalid 64-hex manifest_sha256 on recover" }, 400);
+        }
+        body.manifest_sha256 = recSha;
       }
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsList = Array.isArray(state.admins) ? state.admins : [];

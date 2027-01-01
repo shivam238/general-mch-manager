@@ -1148,3 +1148,122 @@ console.log("WORKER_SELF_LEASE_LOCK_OK");
     res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
     assert "WORKER_SELF_LEASE_LOCK_OK" in res.stdout
+
+
+@pytest.mark.skipif(not _node_supports_sqlite(), reason="node:sqlite not supported in current Node.js runtime")
+def test_worker_unsynced_transfer_recover_remove_peer_and_azure_create_only():
+    """Verify: unsynced commit-transfer requires signed grant, recover validates hex64 & Ed25519, remove-peer enforces Ed25519, Azure SAS uses sp=c."""
+    js = r"""
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs";
+
+let src = fs.readFileSync("cloudflare_worker/worker.js", "utf8");
+src = src.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }');
+const modUrl = "data:text/javascript;base64," + Buffer.from(src).toString("base64");
+const { ClusterLockDO } = await import(modUrl);
+
+const db = new DatabaseSync(":memory:");
+const sql = {
+  exec(q, ...args) {
+    const stmt = db.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => stmt.all(...args) };
+    stmt.run(...args);
+    return { toArray: () => [] };
+  }
+};
+const azEnv = { AZURE_STORAGE_ACCOUNT: "acct", AZURE_STORAGE_CONTAINER: "cont", AZURE_STORAGE_KEY: Buffer.from("k".repeat(32)).toString("base64") };
+const d = new ClusterLockDO({ storage: { sql }, blockConcurrencyWhile: (fn) => fn() }, azEnv);
+function mkKey() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  return { sk: privateKey, pk: Buffer.from(publicKey.export({ type: "spki", format: "der" }).subarray(-32)).toString("base64url") };
+}
+function signReq(id, action, bodyStr, key) {
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomBytes(12).toString("hex");
+  const bh = crypto.createHash("sha256").update(bodyStr).digest("hex");
+  const sig = crypto.sign(null, Buffer.from(`${ts}\n${nonce}\n${id}\nPOST\n${action}\n${bh}`), key.sk);
+  return { "X-MC-Node-Id": id, "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce, "X-MC-Node-PubKey": key.pk, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url") };
+}
+function mkInvite(issuerId, issuerKey, targetId) {
+  const gid = crypto.randomBytes(12).toString("hex");
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const sig = crypto.sign(null, Buffer.from(`INVITE\nc1\n${issuerId}\n${targetId}\n${gid}\n${exp}`), issuerKey.sk);
+  return { grant_id: gid, cluster_id: "c1", issuer_id: issuerId, target_node_id: targetId, exp, sig: Buffer.from(sig).toString("base64url") };
+}
+function mkTransfer(fromId, fromKey, toId, manSha, tid, expOffset = 600) {
+  const exp = Math.floor(Date.now() / 1000) + expOffset;
+  const sig = crypto.sign(null, Buffer.from(`TRANSFER\nc1\n${fromId}\n${toId}\n${manSha}\n${tid}\n${exp}`), fromKey.sk);
+  return { cluster_id: "c1", from_owner_id: fromId, to_owner_id: toId, manifest_sha256: manSha, transfer_id: tid, exp, sig: Buffer.from(sig).toString("base64url") };
+}
+async function post(action, body, hdrs = {}) {
+  const r = await d.fetch(new Request(`https://do.internal/c1/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json", ...hdrs }, body: JSON.stringify(body),
+  }));
+  return { status: r.status, data: await r.json() };
+}
+
+const kAlice = mkKey();
+const kBob = mkKey();
+let b = { node_id: "alice", admins: ["alice"], cluster_owner: "alice", public_key: kAlice.pk };
+await post("register-peer", b, signReq("alice", "register-peer", JSON.stringify(b), kAlice));
+b = { node_id: "bob", public_key: kBob.pk, invite_grant: mkInvite("alice", kAlice, "bob") };
+if ((await post("register-peer", b, signReq("bob", "register-peer", JSON.stringify(b), kBob))).status !== 200) throw new Error("bob reg failed");
+
+// 1. Alice starts & marks stopped -> sync_state is 'dirty'
+b = { requester_id: "alice" };
+await post("acquire", b, signReq("alice", "acquire", JSON.stringify(b), kAlice));
+b = { node_id: "alice" };
+await post("mark-stopped", b, signReq("alice", "mark-stopped", JSON.stringify(b), kAlice));
+
+// Bob cannot steal unsynced world without transfer_grant (409)
+b = { new_owner_id: "bob" };
+if ((await post("commit-transfer", b, signReq("bob", "commit-transfer", JSON.stringify(b), kBob))).status !== 409) throw new Error("unsynced commit-transfer allowed without grant");
+
+// Forged transfer_grant signed by Bob -> 403
+const manSha = "a".repeat(64);
+b = { new_owner_id: "bob", manifest_sha256: manSha, transfer_grant: mkTransfer("alice", kBob, "bob", manSha, "tid-1") };
+if ((await post("commit-transfer", b, signReq("bob", "commit-transfer", JSON.stringify(b), kBob))).status !== 403) throw new Error("forged transfer_grant allowed");
+
+// Expired transfer_grant -> 403
+b = { new_owner_id: "bob", manifest_sha256: manSha, transfer_grant: mkTransfer("alice", kAlice, "bob", manSha, "tid-exp", -10) };
+if ((await post("commit-transfer", b, signReq("bob", "commit-transfer", JSON.stringify(b), kBob))).status !== 403) throw new Error("expired transfer_grant allowed");
+
+// Valid transfer_grant from Alice -> 200, replay -> 403 (or 409 now that synced)
+const goodGrant = mkTransfer("alice", kAlice, "bob", manSha, "tid-ok");
+b = { new_owner_id: "bob", manifest_sha256: manSha, transfer_grant: goodGrant };
+if ((await post("commit-transfer", b, signReq("bob", "commit-transfer", JSON.stringify(b), kBob))).status !== 200) throw new Error("valid transfer_grant rejected");
+
+// 2. recover rejects junk manifest_sha256 (400)
+b = { requester_id: "alice", confirm_peer_offline: true, manifest_sha256: "junk" };
+if ((await post("recover", b, signReq("alice", "recover", JSON.stringify(b), kAlice))).status !== 400) throw new Error("recover accepted junk manifest_sha256");
+
+// 3. Legacy unpinned owner/admin cannot call recover or remove-peer unsigned (403)
+const dbL = new DatabaseSync(":memory:");
+const sqlL = { exec(q, ...args) { const s = dbL.prepare(q); return /^\s*SELECT/i.test(q) ? { toArray: () => s.all(...args) } : (s.run(...args), { toArray: () => [] }); } };
+const dL = new ClusterLockDO({ storage: { sql: sqlL }, blockConcurrencyWhile: (fn) => fn() }, {});
+async function postL(action, body, hdrs = {}) {
+  const r = await dL.fetch(new Request(`https://do.internal/leg2/${action}`, { method: "POST", headers: { "Content-Type": "application/json", ...hdrs }, body: JSON.stringify(body) }));
+  return { status: r.status, data: await r.json() };
+}
+await postL("register-peer", { node_id: "o1" });
+await postL("register-peer", { node_id: "m1" });
+await postL("set-admins", { requester_id: "o1", admins: ["o1"] });
+if ((await postL("recover", { requester_id: "o1", confirm_peer_offline: true })).status !== 403) throw new Error("unsigned recover allowed for unpinned owner");
+if ((await postL("remove-peer", { requester_id: "o1", node_id: "m1" })).status !== 403) throw new Error("unsigned remove-peer allowed for unpinned owner");
+
+// 4. Azure presigned PUT uses create-only sp=c (NOT cw)
+const objKey = "objects/" + "f".repeat(64);
+b = { requester_id: "bob", phase: "pushing", lease_id: "l-az" };
+await post("reserve", b, signReq("bob", "reserve", JSON.stringify(b), kBob));
+b = { requester_id: "bob", requests: [{ op: "put", key: objKey }] };
+const rPre = await post("presign", b, signReq("bob", "presign", JSON.stringify(b), kBob));
+if (rPre.status !== 200) throw new Error("azure presign put failed: " + JSON.stringify(rPre));
+const sasUrl = new URL(rPre.data.urls[0].url);
+if (sasUrl.searchParams.get("sp") !== "c") throw new Error(`expected sp=c, got sp=${sasUrl.searchParams.get("sp")}`);
+
+console.log("WORKER_FOUR_FIXES_OK");
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert "WORKER_FOUR_FIXES_OK" in res.stdout
