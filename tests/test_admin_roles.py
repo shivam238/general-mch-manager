@@ -542,6 +542,31 @@ console.log("OK");
         self.assertIn("kick_peer", seen_adv_keys[0])
         self.assertIn("rotate_secret", seen_adv_keys[0])
 
+        # Owner TUI manage_perms toggles cleanly with header status without crash
+        cfg_own = load_cluster_config()
+        cfg_own.update({
+            "enabled": True,
+            "node_id": "owner-a",
+            "cluster_owner": "owner-a",
+            "admins": ["owner-a"],
+            "peers": {"friend-b": {"name": "FriendB", "endpoints": ["100.64.0.2:7842"]}},
+            "server_dir": str(self.srv),
+        })
+        save_cluster_config(cfg_own)
+        seq = iter(["manage_perms", "friend-b", "can_invite", "__back__", "__back__"])
+        seen_headers: list[list[str]] = []
+
+        def fake_perms_prompt(title, opts, **kwargs):
+            if kwargs.get("header_fn"):
+                seen_headers.append(kwargs["header_fn"]())
+            return next(seq)
+
+        with mock.patch("mc_cli.prompt_menu_tui", side_effect=fake_perms_prompt), \
+             mock.patch("utils.cli_pairing._post_to_peers_parallel", return_value=[]):
+            cli_lifecycle._menu_run_advanced(cfg_own, nav_state={})
+        self.assertTrue(any("Saved: can_invite = ON" in " ".join(h) for h in seen_headers))
+        self.assertTrue(load_cluster_config()["member_permissions"]["friend-b"]["can_invite"])
+
 
 if __name__ == "__main__":
     unittest.main()

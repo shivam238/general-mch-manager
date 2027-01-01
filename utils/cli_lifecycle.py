@@ -1,6 +1,8 @@
 """Native server start/stop/restart, backup/restore, and console command handlers."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -1572,6 +1574,8 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
             target_pid = c.prompt_menu_tui("PASSMYWORLD • SELECT MEMBER", p_opts, allow_back=True)
             if not target_pid or target_pid == "__back__":
                 continue
+            target_role = "Admin" if target_pid in admins else "Member"
+            status_note = "Select any permission and press Enter to toggle."
             while True:
                 cur_cfg = c.load_cluster_config()
                 eff = c.get_member_permissions(cur_cfg, target_pid)
@@ -1580,11 +1584,26 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
                     val = bool(eff.get(pk, False))
                     perm_opts.append((pk, f"[{'ON ' if val else 'OFF'}] {label}", f"Toggle {pk}"))
                 perm_opts.append(("__back__", "Done", "Return"))
-                picked_p = c.prompt_menu_tui(f"PASSMYWORLD • PERMS ({target_pid})", perm_opts, allow_back=True)
+                picked_p = c.prompt_menu_tui(
+                    f"PASSMYWORLD • PERMS ({target_pid})",
+                    perm_opts,
+                    header_fn=lambda r=target_role, s=status_note: [
+                        f"  Member: {target_pid} ({r})",
+                        f"  Status: {s}",
+                    ],
+                    allow_back=True,
+                )
                 if not picked_p or picked_p == "__back__":
                     break
                 next_val = "off" if eff.get(picked_p, False) else "on"
-                c.main(["perms", "set", target_pid, f"{picked_p}={next_val}"])
+                cap_out, cap_err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(cap_out), contextlib.redirect_stderr(cap_err):
+                    rc_p = c.main(["perms", "set", target_pid, f"{picked_p}={next_val}"])
+                if rc_p == 0:
+                    status_note = f"Saved: {picked_p} = {next_val.upper()}"
+                else:
+                    err_txt = (cap_err.getvalue() or cap_out.getvalue() or "Permission update failed").strip().splitlines()[-1]
+                    status_note = f"Failed: {err_txt}"
             continue
 
         if choice == "manage_admins":

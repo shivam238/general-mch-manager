@@ -533,7 +533,7 @@ def prompt_menu_tui(
             hdr_rows = list(header_fn() or []) if header_fn is not None else []
             opt_rows: list[str] = [""]
             for idx, (_key, label, desc) in enumerate(options):
-                num_tag = f"[{idx + 1}]" if idx < 9 else "[ ]"
+                num_tag = f"[{idx + 1}]" if idx < 9 else " · "
                 padded = f"{num_tag} {label:<22}"
                 if idx == cursor:
                     ptr = f"{CYAN}{BOLD}{ch['ptr']}{RESET}"
