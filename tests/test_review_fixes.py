@@ -4247,12 +4247,15 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                         gone = True
                         break
                     stat_p = Path(f"/proc/{child_pid}/stat")
-                    if stat_p.is_file():
+                    try:
                         st_txt = stat_p.read_text(encoding="utf-8", errors="replace")
-                        rparen = st_txt.rfind(")")
-                        if rparen != -1 and len(st_txt) > rparen + 2 and st_txt[rparen + 2] == "Z":
-                            gone = True
-                            break
+                    except FileNotFoundError:
+                        gone = True
+                        break
+                    rparen = st_txt.rfind(")")
+                    if rparen != -1 and len(st_txt) > rparen + 2 and st_txt[rparen + 2] == "Z":
+                        gone = True
+                        break
                     time.sleep(0.05)
                 self.assertTrue(gone, f"Child PID {child_pid} still alive after process-tree kill")
 
