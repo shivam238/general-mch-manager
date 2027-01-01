@@ -1022,3 +1022,129 @@ def test_apply_staged_sync_refuses_stale_plan_after_recovery_and_cloud_pull_reco
     assert planned_downloads == [1], planned_downloads
     assert not rb_dir.exists()
     assert (srv / "world" / "level.dat").read_bytes() == b"OLD_WORLD"
+
+
+def test_upload_verifies_sha256_before_commit_for_s3_and_azure(tmp_path: Path, monkeypatch):
+    """Same-size or resized mutations between manifest scan and upload abort BEFORE committing corrupt objects."""
+    import hashlib
+    from utils import cloud_sync, s3_client
+
+    orig_bytes = b"A" * 32
+    mutated_bytes = b"B" * 32
+    wrong_sha = hashlib.sha256(orig_bytes).hexdigest()
+    fp = tmp_path / "r.0.0.mca"
+    fp.write_bytes(mutated_bytes)
+
+    s3_cfg = {
+        "cloud_s3_endpoint": "https://s3.invalid",
+        "cloud_s3_bucket": "bkt",
+        "cloud_s3_region": "auto",
+        "cloud_s3_access_key": "ak",
+        "cloud_s3_secret_key": "sk",
+    }
+
+    class FakeResp:
+        def __init__(self, status=200, content=b"", headers=None, text=""):
+            self.status_code = status
+            self.content = content
+            self.headers = headers or {}
+            self.text = text
+
+    class RecordingSess:
+        def __init__(self):
+            self.calls = []
+        def post(self, url, data=None, headers=None, timeout=None):
+            self.calls.append(("POST", url))
+            if "uploads=" in url:
+                return FakeResp(200, b"<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>")
+            return FakeResp(200, b"<CompleteMultipartUploadResult/>")
+        def put(self, url, data=None, headers=None, timeout=None):
+            self.calls.append(("PUT", url))
+            return FakeResp(200, b"", headers={"ETag": '"etag-1"'})
+        def delete(self, url, headers=None, timeout=None):
+            self.calls.append(("DELETE", url))
+            return FakeResp(204)
+
+    # 1. S3 small file mutation -> refused with zero PUTs
+    sess_s1 = RecordingSess()
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        s3_client.upload_file(sess_s1, s3_cfg, f"objects/{wrong_sha}", fp, len(orig_bytes), expected_sha256=wrong_sha)
+    assert sess_s1.calls == []
+
+    # 2. S3 multipart mutation -> aborts uploadId and NEVER calls CompleteMultipartUpload
+    monkeypatch.setattr(s3_client, "BLOCK_THRESHOLD_BYTES", 8)
+    monkeypatch.setattr(s3_client, "BLOCK_CHUNK_BYTES", 16)
+    sess_s2 = RecordingSess()
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        s3_client.upload_file(sess_s2, s3_cfg, f"objects/{wrong_sha}", fp, len(orig_bytes), expected_sha256=wrong_sha)
+    assert any(m == "DELETE" and "uploadId=u1" in u for m, u in sess_s2.calls), sess_s2.calls
+    assert not any(m == "POST" and "uploadId=u1" in u for m, u in sess_s2.calls), sess_s2.calls
+
+    # 3. Azure small file mutation -> refused with zero PUTs
+    sess_az1 = RecordingSess()
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: sess_az1)
+    sas = "https://acct.blob.core.windows.net/cont?sv=2023&sig=fake"
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        cloud_sync._upload_blob_file(sas, f"objects/{wrong_sha}", fp, len(orig_bytes), expected_sha256=wrong_sha)
+    assert sess_az1.calls == []
+
+    # 4. Azure chunked mutation -> NEVER calls Put Block List (comp=blocklist)
+    monkeypatch.setattr(cloud_sync, "BLOCK_THRESHOLD_BYTES", 8)
+    monkeypatch.setattr(cloud_sync, "BLOCK_CHUNK_BYTES", 16)
+    sess_az2 = RecordingSess()
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: sess_az2)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        cloud_sync._upload_blob_file(sas, f"objects/{wrong_sha}", fp, len(orig_bytes), expected_sha256=wrong_sha)
+    assert not any("comp=blocklist" in u for _, u in sess_az2.calls), sess_az2.calls
+
+    # 5. Matching SHA-256 commits cleanly on Azure chunked path
+    good_sha = hashlib.sha256(mutated_bytes).hexdigest()
+    sess_az3 = RecordingSess()
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: sess_az3)
+    cloud_sync._upload_blob_file(sas, f"objects/{good_sha}", fp, len(mutated_bytes), expected_sha256=good_sha)
+    assert any("comp=blocklist" in u for m, u in sess_az3.calls if m == "PUT")
+
+
+@pytest.mark.skipif(not _node_supports_sqlite(), reason="node:sqlite not supported in current Node.js runtime")
+def test_worker_acquire_blocks_same_node_during_pushing_and_cleanup():
+    """Worker acquire must reject same-node start while pushing or cloud_cleanup lease is active."""
+    js = r"""
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+
+let src = fs.readFileSync("cloudflare_worker/worker.js", "utf8");
+src = src.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }');
+const modUrl = "data:text/javascript;base64," + Buffer.from(src).toString("base64");
+const { ClusterLockDO } = await import(modUrl);
+
+const db = new DatabaseSync(":memory:");
+const sql = {
+  exec(q, ...args) {
+    const stmt = db.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => stmt.all(...args) };
+    stmt.run(...args);
+    return { toArray: () => [] };
+  }
+};
+const d = new ClusterLockDO({ storage: { sql }, blockConcurrencyWhile: (fn) => fn() }, {});
+async function post(action, body) {
+  const r = await d.fetch(new Request(`https://do.internal/acqlock/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }));
+  return { status: r.status, data: await r.json() };
+}
+
+for (const phase of ["pushing", "cloud_cleanup"]) {
+  if ((await post("reserve", { requester_id: "n1", phase, lease_id: `l-${phase}` })).status !== 200) throw new Error(`reserve ${phase} failed`);
+  const rAcq = await post("acquire", { requester_id: "n1" });
+  if (rAcq.status !== 409) throw new Error(`expected 409 same-node acquire during ${phase}, got ${rAcq.status}`);
+  await post("release-reserve", { node_id: "n1", lease_id: `l-${phase}` });
+}
+// Same node transitioning from 'starting' reservation into acquire MUST still succeed (200)
+if ((await post("reserve", { requester_id: "n1", phase: "starting", lease_id: "l-start" })).status !== 200) throw new Error("reserve starting failed");
+if ((await post("acquire", { requester_id: "n1" })).status !== 200) throw new Error("same-node acquire from starting should succeed");
+console.log("WORKER_SELF_LEASE_LOCK_OK");
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert "WORKER_SELF_LEASE_LOCK_OK" in res.stdout

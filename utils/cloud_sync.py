@@ -851,26 +851,36 @@ def _upload_blob_file(
     fp: Path,
     expected_size: int,
     *,
+    expected_sha256: str = "",
     direct_url: str = "",
     extra_headers: dict[str, str] | None = None,
 ) -> None:
     sess = _http_session()
     if sess is None:
         raise RuntimeError("requests missing")
+    exp_sha = str(expected_sha256 or "").strip().lower()
     if expected_size <= BLOCK_THRESHOLD_BYTES:
         with open(fp, "rb") as fh:
             data = fh.read()
+        if len(data) != expected_size:
+            raise RuntimeError(f"{fp.name} size changed during upload (expected {expected_size}, got {len(data)}); retry push")
+        if exp_sha and hashlib.sha256(data).hexdigest() != exp_sha:
+            raise RuntimeError(f"{fp.name} changed during upload (SHA-256 mismatch); retry push")
         _upload_blob_bytes(sas_url, blob_name, data, direct_url=direct_url, extra_headers=extra_headers)
         return
 
     # Chunked Put Block + Put Block List for large files (region/jar files)
     block_ids: list[str] = []
     idx = 0
+    stream_hash = hashlib.sha256()
+    total_bytes = 0
     with open(fp, "rb") as fh:
         while True:
             chunk = fh.read(BLOCK_CHUNK_BYTES)
             if not chunk:
                 break
+            stream_hash.update(chunk)
+            total_bytes += len(chunk)
             raw_id = f"{idx:08d}".encode("ascii")
             b64_id = base64.b64encode(raw_id).decode("ascii")
             block_ids.append(b64_id)
@@ -897,6 +907,11 @@ def _upload_blob_file(
                         ) from exc
                 time.sleep(0.4 * (attempt + 1))
             idx += 1
+
+    if total_bytes != expected_size:
+        raise RuntimeError(f"{fp.name} size changed during upload (expected {expected_size}, got {total_bytes}); retry push")
+    if exp_sha and stream_hash.hexdigest() != exp_sha:
+        raise RuntimeError(f"{fp.name} changed during upload (SHA-256 mismatch); retry push")
 
     xml_parts = ["<?xml version='1.0' encoding='utf-8'?><BlockList>"]
     for bid in block_ids:
@@ -1601,20 +1616,20 @@ def push_server_to_cloud(
                         else:
                             pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
                             u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
-                        _upload_blob_file("", bname, fp, sz, direct_url=u_put, extra_headers=req_hdrs)
+                        _upload_blob_file("", bname, fp, sz, expected_sha256=sha, direct_url=u_put, extra_headers=req_hdrs)
                     elif sz <= BLOCK_THRESHOLD_BYTES:
                         if bname in presign_put_map:
                             u_put, req_hdrs = presign_put_map[bname]
                         else:
                             pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
                             u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
-                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, presigned_url=u_put, extra_headers=req_hdrs)
+                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, presigned_url=u_put, extra_headers=req_hdrs)
                     else:
-                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, sign_fn=_make_presign_s3_signer(cfg))
+                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, sign_fn=_make_presign_s3_signer(cfg))
                 elif storage_kind == "s3":
-                    s3_client.upload_file(_http_session(), cfg, bname, fp, sz, extra_headers={"If-None-Match": "*"})
+                    s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, extra_headers={"If-None-Match": "*"})
                 else:
-                    _upload_blob_file(sas_url, bname, fp, sz, extra_headers={"If-None-Match": "*"})
+                    _upload_blob_file(sas_url, bname, fp, sz, expected_sha256=sha, extra_headers={"If-None-Match": "*"})
             except Exception as exc:
                 raise RuntimeError(f"Failed uploading '{rel_posix}': {redact_cloud_secrets(exc)}") from exc
             with lock:

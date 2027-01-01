@@ -301,14 +301,21 @@ def upload_file(
     fp: Path,
     expected_size: int,
     *,
+    expected_sha256: str = "",
     sign_fn: Any = None,
     presigned_url: str = "",
     extra_headers: dict[str, str] | None = None,
 ) -> None:
+    exp_sha = str(expected_sha256 or "").strip().lower()
     if expected_size <= BLOCK_THRESHOLD_BYTES:
         data = fp.read_bytes()
+        if len(data) != expected_size:
+            raise RuntimeError(f"{fp.name} size changed during upload (expected {expected_size}, got {len(data)}); retry push")
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if exp_sha and actual_sha != exp_sha:
+            raise RuntimeError(f"{fp.name} changed during upload (SHA-256 mismatch); retry push")
         if not presigned_url and sign_fn is not None:
-            url, _ = sign_fn("put", key, None, hashlib.sha256(data).hexdigest(), {"Content-Type": "application/octet-stream"})
+            url, _ = sign_fn("put", key, None, actual_sha, {"Content-Type": "application/octet-stream"})
             presigned_url = url
         upload_bytes(sess, cfg, key, data, presigned_url=presigned_url, extra_headers=extra_headers)
         return
@@ -362,11 +369,15 @@ def upload_file(
     parts_xml: list[str] = ["<CompleteMultipartUpload>"]
     try:
         part_num = 1
+        stream_hash = hashlib.sha256()
+        total_bytes = 0
         with open(fp, "rb") as fh:
             while True:
                 chunk = fh.read(BLOCK_CHUNK_BYTES)
                 if not chunk:
                     break
+                stream_hash.update(chunk)
+                total_bytes += len(chunk)
                 c_sha = hashlib.sha256(chunk).hexdigest()
                 qp = {"partNumber": str(part_num), "uploadId": upload_id}
                 etag = ""
@@ -393,6 +404,10 @@ def upload_file(
                     raise RuntimeError(f"S3 UploadPart missing ETag for {key} part {part_num}")
                 parts_xml.append(f"<Part><PartNumber>{part_num}</PartNumber><ETag>{_xml_escape(etag)}</ETag></Part>")
                 part_num += 1
+        if total_bytes != expected_size:
+            raise RuntimeError(f"{fp.name} size changed during upload (expected {expected_size}, got {total_bytes}); retry push")
+        if exp_sha and stream_hash.hexdigest() != exp_sha:
+            raise RuntimeError(f"{fp.name} changed during upload (SHA-256 mismatch); retry push")
         parts_xml.append("</CompleteMultipartUpload>")
         comp_body = "".join(parts_xml).encode("utf-8")
         comp_sha = hashlib.sha256(comp_body).hexdigest()

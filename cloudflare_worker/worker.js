@@ -964,7 +964,7 @@ export class ClusterLockDO extends DurableObject {
       }
 
       const pending = this._activePendingStart(state);
-      if (pending && pending.node_id !== reqId) {
+      if (pending && (pending.node_id !== reqId || pending.phase === "pushing" || pending.phase === "cloud_cleanup")) {
         return jsonResp({
           ok: false,
           msg: `${pending.node_name || pending.node_id} is currently ${pending.phase || "starting"} (${pending.detail || "sync in progress"}). Wait until they finish.`,
