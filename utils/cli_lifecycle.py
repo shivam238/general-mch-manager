@@ -250,6 +250,9 @@ def _execute_local_start(
 
 def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
     c = _cli()
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_host"):
+        print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+        return 1
     skip_backup = False
     clean_args: list[str] = []
     for a in args:
@@ -366,6 +369,9 @@ def _format_duration_short(seconds: int | None) -> str:
 def cmd_win_pause(cfg: dict[str, Any], args: list[str] | None = None) -> int:
     """Stop only the Minecraft process while keeping active network services/providers running."""
     c = _cli()
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_host"):
+        print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+        return 1
     force_pause = False
     for a in list(args or []):
         tok = a.strip().lower()
@@ -486,6 +492,9 @@ def cmd_win_pause(cfg: dict[str, Any], args: list[str] | None = None) -> int:
 def cmd_win_resume(cfg: dict[str, Any], args: list[str] | None = None) -> int:
     """Resume a paused Minecraft server reusing its kept active services/providers."""
     c = _cli()
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_host"):
+        print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+        return 1
     if args:
         print("Usage: mcserver resume", file=sys.stderr)
         return 2
@@ -573,6 +582,9 @@ def _stop_systemd_playit_if_needed() -> bool:
 
 def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int:
     c = _cli()
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_host"):
+        print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+        return 1
     ok_ag, msg_ag = c.ensure_local_agent(cfg)
     if not ok_ag:
         print(f"[FAIL] {msg_ag}", file=sys.stderr)
@@ -698,6 +710,9 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
 def cmd_restart(cfg: dict[str, Any]) -> int:
     """Stop Minecraft cleanly and bring it back up with previously active providers."""
     c = _cli()
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_host"):
+        print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+        return 1
     code_st, st = c._local_get(cfg, "/v1/local/status") if c._agent_alive(cfg) else (500, {})
     provs = ((st.get("ownership") or {}).get("active_providers")) or []
     rc = c.cmd_win_off(cfg, skip_backup_prompt=True)
@@ -708,6 +723,9 @@ def cmd_restart(cfg: dict[str, Any]) -> int:
 
 def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
     c = _cli()
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_backup"):
+        print("[FAIL] Backup permission ('can_backup') is disabled for this member.", file=sys.stderr)
+        return 1
     args_list = list(rest or [])
     mode = "diff"
     if len(args_list) == 1 and args_list[0].lower() in ("all", "--all", "full", "--full"):
@@ -771,6 +789,9 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
 
 def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
     c = _cli()
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_backup"):
+        print("[FAIL] Backup/restore permission ('can_backup') is disabled for this member.", file=sys.stderr)
+        return 1
     rt = c.inspect_minecraft_runtime(
         cfg["server_dir"],
         server_jar=cfg.get("server_jar", "server.jar"),
@@ -1973,6 +1994,10 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
                 c.cmd_status(cur_cfg, brief=False, watch=True)
                 _pause_before_menu()
             elif choice == "handover":
+                if cur_cfg.get("enabled") and not c.has_cluster_perm(cur_cfg, "can_host"):
+                    print("[FAIL] Hosting permission ('can_host') is disabled for this member.")
+                    _pause_before_menu()
+                    continue
                 ok_h, msg_h, _ = c.run_handover_and_sync_cloud(
                     cur_cfg,
                     progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
@@ -1980,6 +2005,10 @@ def cmd_menu(cfg: dict[str, Any]) -> int:
                 print(f"[{' OK ' if ok_h else 'FAIL'}] {msg_h}")
                 _pause_before_menu()
             elif choice == "backup":
+                if cur_cfg.get("enabled") and not c.has_cluster_perm(cur_cfg, "can_backup"):
+                    print("[FAIL] Backup permission ('can_backup') is disabled for this member.")
+                    _pause_before_menu()
+                    continue
                 b_pick = c.prompt_menu_tui(
                     "PASSMYWORLD • BACKUP TYPE",
                     [

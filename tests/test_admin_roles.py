@@ -517,6 +517,69 @@ class AdminRolesTests(unittest.TestCase):
         self.assertEqual(h_real_alex._status, 200)
         self.assertEqual(load_cluster_config()["cluster_owner"], "sam")
 
+        # 2e. Handover prepare enforces Ed25519 + sender match + can_host
+        cfg2 = load_cluster_config()
+        cfg2["cluster_owner"] = "alex"
+        cfg2["admins"] = ["alex"]
+        cfg2["member_permissions"] = {"sam": {"can_host": False}}
+        save_cluster_config(cfg2)
+        b_ho_sam = json.dumps({"requester_id": "sam"}).encode("utf-8")
+        h_ho_denied = _make_handler(
+            "POST",
+            "/v1/cluster/handover/prepare",
+            b_ho_sam,
+            headers=sign_cluster_headers(shared_secret, "POST", "/v1/cluster/handover/prepare", b_ho_sam, sender_id="sam", ed25519_seed=sk_sam),
+        )
+        handle_cluster_post(h_ho_denied, "/v1/cluster/handover/prepare", self.srv)
+        self.assertEqual(h_ho_denied._status, 403)
+
+        b_ho_mismatch = json.dumps({"requester_id": "sam"}).encode("utf-8")
+        h_ho_mis = _make_handler(
+            "POST",
+            "/v1/cluster/handover/prepare",
+            b_ho_mismatch,
+            headers=sign_cluster_headers(shared_secret, "POST", "/v1/cluster/handover/prepare", b_ho_mismatch, sender_id="alex", ed25519_seed=sk_alex),
+        )
+        handle_cluster_post(h_ho_mis, "/v1/cluster/handover/prepare", self.srv)
+        self.assertEqual(h_ho_mis._status, 403)
+
+        # 2f. Third-party non-admin member cannot abort another peer's ongoing handover -> 403
+        sk_bob, pk_bob = ed25519.generate_keypair()
+        cfg3 = load_cluster_config()
+        cfg3["node_id"] = "alex"
+        cfg3["cluster_owner"] = "alex"
+        cfg3["admins"] = ["alex"]
+        cfg3["member_permissions"] = {}
+        cfg3["peers"]["bob"] = {"name": "Bob", "endpoints": ["100.64.0.3:7842"], "public_key": ed25519.b64u_encode(pk_bob)}
+        save_cluster_config(cfg3)
+        from utils.cluster_state import load_ownership, save_ownership
+        own3 = load_ownership(cfg3)
+        own3.update({"owner_id": "alex", "transfer_state": "transferring", "pending_new_owner": "bob", "transfer_id": "tid-bob-1"})
+        save_ownership(own3)
+        b_abort = json.dumps({"transfer_id": "tid-bob-1"}).encode("utf-8")
+        h_abort_sam = _make_handler(
+            "POST",
+            "/v1/cluster/handover/abort",
+            b_abort,
+            headers=sign_cluster_headers(shared_secret, "POST", "/v1/cluster/handover/abort", b_abort, sender_id="sam", ed25519_seed=sk_sam),
+        )
+        handle_cluster_post(h_abort_sam, "/v1/cluster/handover/abort", self.srv)
+        self.assertEqual(h_abort_sam._status, 403)
+        self.assertEqual(load_ownership(cfg3)["transfer_state"], "transferring")
+        h_abort_bob = _make_handler(
+            "POST",
+            "/v1/cluster/handover/abort",
+            b_abort,
+            headers=sign_cluster_headers(shared_secret, "POST", "/v1/cluster/handover/abort", b_abort, sender_id="bob", ed25519_seed=sk_bob),
+        )
+        handle_cluster_post(h_abort_bob, "/v1/cluster/handover/abort", self.srv)
+        self.assertEqual(h_abort_bob._status, 200)
+        self.assertEqual(load_ownership(cfg3)["transfer_state"], "idle")
+
+        # Restore cfg2 for Worker tests below
+        cfg2["node_id"] = "bob"
+        save_cluster_config(cfg2)
+
         # 3. Cloudflare Worker DO: Ed25519 prevents requester_id spoofing
         node = shutil.which("node")
         if not node:
@@ -593,10 +656,170 @@ if (r.status !== 200 || r.data.state.cluster_owner !== "sam") throw new Error("e
 // Replay same alex Ed25519 nonce -> 403
 r = await postRaw("transfer-owner", tc.b_do_take, tc.hdr_do_real_alex);
 if (r.status !== 403) throw new Error("expected 403 replay got " + r.status);
-console.log("OK");
+// Now sam is owner; sam restricts alex can_host=false -> alex blocked from acquire/reserve (403)
+const bPerm = JSON.stringify({{ requester_id: "sam", target_id: "alex", permissions: {{ can_host: false }} }});
+console.log("PART1_OK");
 """
         res = subprocess.run([node, "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # Also test Worker can_host enforcement and unpinned privileged key injection block
+        b_perm_alex = json.dumps({"requester_id": "sam", "target_id": "alex", "permissions": {"can_host": False}}).encode("utf-8")
+        hdr_perm_sam = sign_worker_headers("sam", "set-permissions", b_perm_alex, ed25519_seed=sk_sam)
+        b_acq_alex = json.dumps({"requester_id": "alex"}).encode("utf-8")
+        hdr_acq_alex = sign_worker_headers("alex", "acquire", b_acq_alex, ed25519_seed=sk_alex)
+        b_res_alex = json.dumps({"requester_id": "alex", "phase": "starting"}).encode("utf-8")
+        hdr_res_alex = sign_worker_headers("alex", "reserve", b_res_alex, ed25519_seed=sk_alex)
+        b_res_clean = json.dumps({"requester_id": "alex", "phase": "cleanup"}).encode("utf-8")
+        hdr_res_clean = sign_worker_headers("alex", "reserve", b_res_clean, ed25519_seed=sk_alex)
+        b_res_push = json.dumps({"requester_id": "alex", "phase": "pushing"}).encode("utf-8")
+        hdr_res_push = sign_worker_headers("alex", "reserve", b_res_push, ed25519_seed=sk_alex)
+        b_set_clean = json.dumps({"requester_id": "sam", "target_id": "alex", "permissions": {"can_host": False, "can_cleanup": False}}).encode("utf-8")
+        hdr_set_clean = sign_worker_headers("sam", "set-permissions", b_set_clean, ed25519_seed=sk_sam)
+        b_demote_alex = json.dumps({"requester_id": "sam", "admins": ["sam"]}).encode("utf-8")
+        hdr_demote_sam = sign_worker_headers("sam", "set-admins", b_demote_alex, ed25519_seed=sk_sam)
+        b_inject_adm = json.dumps({"node_id": "unreg-adm", "public_key": pk_sam_b64}).encode("utf-8")
+        hdr_inject_alex = sign_worker_headers("alex", "register-peer", b_inject_adm, ed25519_seed=sk_alex)
+        # Outer Worker fetch() test data (HMAC + Ed25519 headers forwarded through worker default export)
+        w_body_reg = json.dumps({"node_id": "alex", "node_name": "Alex", "admins": ["alex"], "cluster_owner": "alex", "public_key": pk_alex_b64}).encode("utf-8")
+        w_hdrs_reg = {
+            **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/register-peer", w_body_reg),
+            **sign_worker_headers("alex", "register-peer", w_body_reg, ed25519_seed=sk_alex),
+        }
+        w_body_xfer = json.dumps({"requester_id": "alex", "new_owner": "sam"}).encode("utf-8")
+        w_hdrs_xfer_bad = {
+            **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/transfer-owner", w_body_xfer),
+            **sign_worker_headers("alex", "transfer-owner", w_body_xfer, ed25519_seed=sk_sam),
+        }
+        w_hdrs_xfer_ok = {
+            **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/transfer-owner", w_body_xfer),
+            **sign_worker_headers("alex", "transfer-owner", w_body_xfer, ed25519_seed=sk_alex),
+        }
+        tc2 = json.dumps({
+            "b_reg_alex": b_reg_alex.decode("utf-8"),
+            "hdr_reg_alex": hdr_reg_alex,
+            "b_reg_sam": b_reg_sam.decode("utf-8"),
+            "hdr_reg_sam": hdr_reg_sam,
+            "b_do_take": b_do_take.decode("utf-8"),
+            "hdr_do_real_alex": hdr_do_real_alex,
+            "b_demote_alex": b_demote_alex.decode("utf-8"),
+            "hdr_demote_sam": hdr_demote_sam,
+            "b_perm_alex": b_perm_alex.decode("utf-8"),
+            "hdr_perm_sam": hdr_perm_sam,
+            "b_set_clean": b_set_clean.decode("utf-8"),
+            "hdr_set_clean": hdr_set_clean,
+            "b_acq_alex": b_acq_alex.decode("utf-8"),
+            "hdr_acq_alex": hdr_acq_alex,
+            "b_res_alex": b_res_alex.decode("utf-8"),
+            "hdr_res_alex": hdr_res_alex,
+            "b_res_clean": b_res_clean.decode("utf-8"),
+            "hdr_res_clean": hdr_res_clean,
+            "b_res_push": b_res_push.decode("utf-8"),
+            "hdr_res_push": hdr_res_push,
+            "b_inject_adm": b_inject_adm.decode("utf-8"),
+            "hdr_inject_alex": hdr_inject_alex,
+            "shared_secret": shared_secret,
+            "w_body_reg": w_body_reg.decode("utf-8"),
+            "w_hdrs_reg": w_hdrs_reg,
+            "w_body_xfer": w_body_xfer.decode("utf-8"),
+            "w_hdrs_xfer_bad": w_hdrs_xfer_bad,
+            "w_hdrs_xfer_ok": w_hdrs_xfer_ok,
+        })
+        js2 = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc2};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const modUrl = "data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64");
+const {{ default: workerDefault, ClusterLockDO }} = await import(modUrl);
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{
+    sql: {{
+      exec: (sql, ...args) => {{
+        if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+        if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+        if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+        if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+        return {{ toArray: () => [] }};
+      }}
+    }}
+  }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function postRaw(action, rawBody, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/c1/" + action, {{ method: "POST", body: rawBody, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+await postRaw("register-peer", tc.b_reg_alex, tc.hdr_reg_alex);
+await postRaw("register-peer", tc.b_reg_sam, tc.hdr_reg_sam);
+await postRaw("transfer-owner", tc.b_do_take, tc.hdr_do_real_alex);
+await postRaw("set-admins", tc.b_demote_alex, tc.hdr_demote_sam);
+// Non-admin alex cannot inject a public_key for another node via unsigned body
+let r = await postRaw("register-peer", tc.b_inject_adm, tc.hdr_inject_alex);
+if (r.data.state && r.data.state.public_keys && r.data.state.public_keys["unreg-adm"]) throw new Error("unexpected unpinned key injection by non-self");
+// Restrict alex can_host=false & can_cleanup=false -> acquire, reserve starting/cleanup/pushing must return 403
+r = await postRaw("set-permissions", tc.b_set_clean, tc.hdr_set_clean);
+if (r.status !== 200) throw new Error("set-permissions failed: " + JSON.stringify(r));
+r = await postRaw("acquire", tc.b_acq_alex, tc.hdr_acq_alex);
+if (r.status !== 403) throw new Error("expected 403 acquire when can_host=false got " + r.status);
+r = await postRaw("reserve", tc.b_res_alex, tc.hdr_res_alex);
+if (r.status !== 403) throw new Error("expected 403 reserve when can_host=false got " + r.status);
+r = await postRaw("reserve", tc.b_res_clean, tc.hdr_res_clean);
+if (r.status !== 403) throw new Error("expected 403 reserve cleanup when can_cleanup=false got " + r.status);
+r = await postRaw("reserve", tc.b_res_push, tc.hdr_res_push);
+if (r.status !== 403) throw new Error("expected 403 reserve pushing when can_host=false got " + r.status);
+
+// Also test outer workerDefault.fetch forwarding HMAC + Ed25519 headers to DO
+saved = null;
+seen.clear();
+const doObj2 = new ClusterLockDO(fakeCtx, {{}});
+const env2 = {{
+  CLUSTER_SECRET: tc.shared_secret,
+  CLUSTER_DO: {{ getByName: () => ({{ fetch: (req) => doObj2.fetch(req) }}) }},
+}};
+let wr = await workerDefault.fetch(new Request("https://worker.test/v1/cluster/c1/register-peer", {{ method: "POST", body: tc.w_body_reg, headers: tc.w_hdrs_reg }}), env2);
+if (wr.status !== 200) throw new Error("outer worker reg failed " + wr.status);
+wr = await workerDefault.fetch(new Request("https://worker.test/v1/cluster/c1/transfer-owner", {{ method: "POST", body: tc.w_body_xfer, headers: tc.w_hdrs_xfer_bad }}), env2);
+if (wr.status !== 403) throw new Error("expected 403 forwarded spoof through outer worker got " + wr.status);
+wr = await workerDefault.fetch(new Request("https://worker.test/v1/cluster/c1/transfer-owner", {{ method: "POST", body: tc.w_body_xfer, headers: tc.w_hdrs_xfer_ok }}), env2);
+if (wr.status !== 200) throw new Error("expected 200 forwarded valid ed25519 through outer worker got " + wr.status);
+console.log("OK");
+"""
+        res2 = subprocess.run([node, "--input-type=module", "-e", js2], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+
+        # 4. TUI cmd_menu enforces can_host and can_backup cleanly without bypassing mc_cli
+        import mc_cli
+        from utils import cli_lifecycle
+
+        m_cfg = load_cluster_config()
+        m_cfg.update({
+            "enabled": True,
+            "node_id": "sam",
+            "cluster_owner": "alex",
+            "admins": ["alex"],
+            "member_permissions": {"sam": {"can_host": False, "can_backup": False}},
+            "server_dir": str(self.srv),
+        })
+        save_cluster_config(m_cfg)
+        self.assertEqual(cli_lifecycle.cmd_win_on(m_cfg, ["local"]), 1)
+        self.assertEqual(cli_lifecycle.cmd_win_backup(m_cfg, []), 1)
+
+        menu_picks = iter(["handover", "backup", "quit"])
+        with mock.patch("mc_cli.ui_is_live", return_value=True), \
+             mock.patch("mc_cli.load_cluster_config", return_value=m_cfg), \
+             mock.patch("mc_cli.load_ownership", return_value={"mc_state": "stopped", "owner_id": "alex"}), \
+             mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}), \
+             mock.patch("mc_cli.prompt_menu_tui", side_effect=lambda *_a, **_kw: next(menu_picks)), \
+             mock.patch("mc_cli.run_handover_and_sync_cloud") as m_ho, \
+             mock.patch("mc_cli.cmd_win_backup") as m_bk, \
+             mock.patch("utils.cli_lifecycle._pause_before_menu"):
+            self.assertEqual(cli_lifecycle.cmd_menu(m_cfg), 0)
+        m_ho.assert_not_called()
+        m_bk.assert_not_called()
 
     def test_worker_do_admin_enforcement(self):
         node = shutil.which("node")

@@ -614,6 +614,10 @@ def load_cluster_config() -> dict[str, Any]:
         "revoked_peers": [str(x) for x in (raw.get("revoked_peers") or []) if str(x).strip()] if isinstance(raw.get("revoked_peers"), list) else [],
         "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {},
     }
+    if not cfg["public_key"]:
+        kp = load_node_keypair_if_exists()
+        if kp is not None:
+            cfg["public_key"] = kp[2]
     return cfg
 
 

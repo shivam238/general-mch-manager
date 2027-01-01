@@ -21,6 +21,7 @@ from utils.cluster_state import (
     get_cluster_state_dir,
     get_or_create_local_token,
     get_startup_timeout_seconds,
+    has_cluster_perm,
     is_console_allowed,
     load_cluster_config,
     load_ownership,
@@ -687,6 +688,26 @@ def _verify_sender_identity_ed25519(
     return verify_cluster_ed25519(method, path, handler.headers, body_bytes, reg_pk)
 
 
+def _verify_handover_caller(handler, path: str, body_bytes: bytes, body: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Enforce Ed25519 sender identity and `can_host` permission on P2P handover routes."""
+    sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+    claim_id = str(body.get("requester_id") or body.get("new_owner_id") or "").strip()
+    if sender and claim_id and sender != claim_id:
+        _send_json(handler, {"ok": False, "msg": "Sender identity mismatch on handover"}, code=403)
+        return False, {}
+    cur_cfg = load_cluster_config()
+    actor_id = sender or claim_id
+    if actor_id:
+        ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, actor_id)
+        if not ok_ed:
+            _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+            return False, {}
+        if cur_cfg.get("enabled") and not has_cluster_perm(cur_cfg, "can_host", actor_id):
+            _send_json(handler, {"ok": False, "msg": f"Hosting permission ('can_host') is disabled for '{actor_id}'"}, code=403)
+            return False, {}
+    return True, cur_cfg
+
+
 def handle_cluster_post(handler, path: str, mc_server) -> bool:
     if path.startswith("/v1/cluster/"):
         try:
@@ -710,6 +731,9 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             return True
 
         if path == "/v1/cluster/handover/prepare":
+            ok_ho, _ = _verify_handover_caller(handler, path, body_bytes, body)
+            if not ok_ho:
+                return True
             code, resp = handle_handover_prepare(cfg, body, mc_controller=mc_server)
             if code == 200:
                 win_providers.stop_all()
@@ -717,12 +741,19 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             return True
 
         if path == "/v1/cluster/handover/commit":
+            ok_ho, _ = _verify_handover_caller(handler, path, body_bytes, body)
+            if not ok_ho:
+                return True
             code, resp = handle_handover_commit(cfg, body)
             _send_json(handler, resp, code=code)
             return True
 
         if path == "/v1/cluster/handover/abort":
-            code, resp = handle_handover_abort(cfg, body)
+            ok_ho, _ = _verify_handover_caller(handler, path, body_bytes, body)
+            if not ok_ho:
+                return True
+            sender_abort = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            code, resp = handle_handover_abort(cfg, body, sender_id=sender_abort)
             _send_json(handler, resp, code=code)
             return True
 

@@ -175,6 +175,29 @@ export class ClusterLockDO extends DurableObject {
     };
   }
 
+  _canHost(state, reqId) {
+    const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+    const adminsList = Array.isArray(state.admins) ? state.admins : [];
+    if (!ownerId && adminsList.length === 0) return true;
+    if (ownerId && reqId === ownerId) return true;
+    const perms = state.member_permissions && state.member_permissions[reqId];
+    if (perms && Object.prototype.hasOwnProperty.call(perms, "can_host")) {
+      return Boolean(perms.can_host);
+    }
+    return true;
+  }
+
+  _canCleanup(state, reqId) {
+    const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+    const adminsList = Array.isArray(state.admins) ? state.admins : [];
+    if (!ownerId && adminsList.length === 0) return true;
+    if (ownerId && reqId === ownerId) return true;
+    const isAdmin = adminsList.includes(reqId);
+    const perms = state.member_permissions && state.member_permissions[reqId];
+    const hasExplicit = Boolean(perms && Object.prototype.hasOwnProperty.call(perms, "can_cleanup"));
+    return isAdmin ? (!hasExplicit || Boolean(perms.can_cleanup)) : Boolean(perms && perms.can_cleanup);
+  }
+
   _activePendingStart(state) {
     const p = state.pending_start;
     if (!p || typeof p !== "object") return null;
@@ -357,6 +380,9 @@ export class ClusterLockDO extends DurableObject {
       const reqName = String(body.requester_name || reqId).trim();
       const expectedEpoch = body.expected_epoch;
       if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+      if (!this._canHost(state, reqId)) {
+        return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${reqId}'`, state }, 403);
+      }
 
       if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
         return jsonResp({
@@ -518,6 +544,9 @@ export class ClusterLockDO extends DurableObject {
       const fromOwner = String(body.from_owner_id || "").trim();
       const expectedEpoch = body.expected_epoch;
       if (!newId) return jsonResp({ ok: false, msg: "new_owner_id required" }, 400);
+      if (!this._canHost(state, newId)) {
+        return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${newId}'`, state }, 403);
+      }
       if (fromOwner && state.owner_id && state.owner_id !== fromOwner) {
         return jsonResp({ ok: false, msg: `Owner mismatch (${state.owner_id} != ${fromOwner})`, state }, 409);
       }
@@ -568,7 +597,8 @@ export class ClusterLockDO extends DurableObject {
           return jsonResp({ ok: false, msg: `Only '${nodeId}' or an admin can update '${nodeId}' registration` }, 403);
         }
       }
-      if (!existingPk && hdrNode === nodeId && reqPk) {
+      let allowedPk = "";
+      if (hdrNode === nodeId && reqPk) {
         if (!hdrSig) {
           return jsonResp({ ok: false, msg: `Ed25519 signature required to register '${nodeId}' key` }, 403);
         }
@@ -576,8 +606,18 @@ export class ClusterLockDO extends DurableObject {
         if (!selfReg.ok) {
           return jsonResp({ ok: false, msg: selfReg.msg }, 403);
         }
+        allowedPk = reqPk;
+      } else if (!existingPk && reqPk) {
+        const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+        const adminsNow = Array.isArray(state.admins) ? state.admins : [];
+        const hasRoles = Boolean(ownerIdNow || adminsNow.length > 0);
+        const callerIsAdmin = Boolean(hdrNode && (hdrNode === ownerIdNow || adminsNow.includes(hdrNode)));
+        const targetIsPrivileged = Boolean((ownerIdNow && nodeId === ownerIdNow) || adminsNow.includes(nodeId));
+        if (!hasRoles || (callerIsAdmin && !targetIsPrivileged)) {
+          allowedPk = reqPk;
+        }
       }
-      this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "", reqPk);
+      this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "", allowedPk);
       if (Array.isArray(body.admins) && (!Array.isArray(state.admins) || state.admins.length === 0)) {
         const cleanAdmins = [...new Set(body.admins.map((x) => String(x || "").trim()).filter(Boolean))];
         if (cleanAdmins.length > 0) state.admins = cleanAdmins;
@@ -737,6 +777,17 @@ export class ClusterLockDO extends DurableObject {
       const safeTtlSec = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 1200;
       const ttlMs = Math.max(15000, Math.min(1800000, safeTtlSec * 1000));
       if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+      if (phase === "cleanup") {
+        if (!this._canCleanup(state, reqId)) {
+          return jsonResp({ ok: false, msg: `Cleanup permission ('can_cleanup') required for '${reqId}'`, state }, 403);
+        }
+      } else if (phase === "pushing") {
+        if (state.owner_id !== reqId && !this._canHost(state, reqId)) {
+          return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${reqId}'`, state }, 403);
+        }
+      } else if (!this._canHost(state, reqId)) {
+        return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${reqId}'`, state }, 403);
+      }
 
       if (phase !== "handover" && state.mc_state === "running" && state.owner_id && state.owner_id !== reqId) {
         return jsonResp({ ok: false, msg: `Minecraft is currently running on ${state.owner_name || state.owner_id}`, state }, 409);

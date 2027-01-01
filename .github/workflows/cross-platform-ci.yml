@@ -1,0 +1,112 @@
+name: Cross-Platform CI (Trust Model Hardening)
+
+on:
+  push:
+    branches: [feat/trust-model-hardening]
+  pull_request:
+    branches: [feat/trust-model-hardening]
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      - name: Install Python test and lint dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt pytest pytest-xdist flake8 ruff
+
+      - name: Set up Node.js 20 (Cloudflare Worker Ed25519 + syntax checks)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Ubuntu static checks (Bash, ShellCheck, Node, Flake8, compileall)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in setup.sh uninstall.sh update.sh linux/install-linux.sh linux/mcserver linux/passmyworld-launch.sh linux/uninstall-mch-manager.sh; do
+            bash -n "$f"
+          done
+          shellcheck -S warning setup.sh uninstall.sh update.sh linux/*.sh
+          node --check cloudflare_worker/worker.js
+          flake8 --select=E999,F821,F822,F823 mc_agent.py mc_cli.py setup_wizard.py utils/ tests/
+          ruff check --select F821 .
+          python -m compileall -q mc_cli.py mc_agent.py setup_wizard.py utils tests
+
+      - name: Windows static & CRLF checks (PowerShell AST, Batch CRLF, Node, Flake8, compileall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node --check cloudflare_worker/worker.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m flake8 --select=E999,F821,F822,F823 mc_agent.py mc_cli.py setup_wizard.py utils/ tests/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m ruff check --select F821 .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m compileall -q mc_cli.py mc_agent.py setup_wizard.py utils tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Verify PowerShell script syntax AST cleanly
+          foreach ($psFile in @("windows/install-windows.ps1", "windows/mcserver.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psFile).Path, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | Format-List
+              throw "PowerShell syntax error in $psFile"
+            }
+          }
+
+          # Verify CRLF line endings on all Windows batch / cmd wrappers
+          python -c "from pathlib import Path; files=('update.bat','setup.bat','uninstall.bat','windows/setup.bat','windows/uninstall-mch-manager.bat','windows/mcserver.cmd','windows/passmyworld-launch.cmd'); bad=[f for f in files if b'\r\n' not in Path(f).read_bytes() or b'\n' in Path(f).read_bytes().replace(b'\r\n',b'')]; assert not bad, f'Bad CRLF: {bad}'; print('WIN_CRLF_OK')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows-specific tests explicitly (NTFS, CMD, 8.3 paths, PowerShell guard)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pytest -v -rs -k "test_rollback_hop_exists_prunes_empty_renamed_case_parent or test_windows_uninstaller_safe_delete_guard_in_powershell or test_windows_mcserver_cmd_fast_path_and_fallback or test_windows_short_long_path_cross_profile_match or test_windows_path_validation_blocks_ads_reserved_and_bad_segments" tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run full pytest suite (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python -m pytest -n 4 --dist load -v -rs --junitxml="pytest-results-${{ runner.os }}-py${{ matrix.python-version }}.xml" tests
+
+      - name: Run full pytest suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pytest -n 2 --dist load -v -rs --junitxml="pytest-results-${{ runner.os }}-py${{ matrix.python-version }}.xml" tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload test results and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ runner.os }}-py${{ matrix.python-version }}
+          path: pytest-results-*.xml
+          if-no-files-found: warn
+          retention-days: 14

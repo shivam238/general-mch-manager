@@ -29,6 +29,7 @@ from utils.cluster_state import (
     evaluate_local_start_safety,
     fetch_coordinator_state,
     get_or_create_local_token,
+    is_cluster_admin,
     load_cluster_config,
     load_ownership,
     merge_remote_peers,
@@ -490,10 +491,16 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
         return 200, {"ok": True, "ownership": saved}
 
 
-def handle_handover_abort(cfg: dict[str, Any], req_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+def handle_handover_abort(cfg: dict[str, Any], req_body: dict[str, Any], *, sender_id: str = "") -> tuple[int, dict[str, Any]]:
     transfer_id = str(req_body.get("transfer_id") or "").strip()
+    sender = str(sender_id or "").strip()
     with cluster_mutex(timeout_seconds=10.0):
         own = load_ownership(cfg)
+        pending_new = str(own.get("pending_new_owner") or "").strip()
+        if sender and pending_new and sender != pending_new and sender != str(cfg.get("node_id") or "").strip():
+            cur_cfg = load_cluster_config()
+            if not is_cluster_admin(cur_cfg, sender):
+                return 403, {"ok": False, "msg": f"Only '{pending_new}' or a cluster admin can abort this handover"}
         if own.get("owner_id") == cfg["node_id"] and (not transfer_id or own.get("transfer_id") == transfer_id):
             own["transfer_state"] = "idle"
             own["pending_new_owner"] = ""
