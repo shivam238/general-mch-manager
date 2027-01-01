@@ -121,7 +121,7 @@ PassMyWorld is built for small groups who trust each other:
 - **Mods and plugins are code.** Synced JARs run on every host's PC.
 - **Invite tokens are passwords.** They contain the cluster secret, and cloud credentials if cloud mode is on—share only via private DM.
 - **Use Tailscale for peer-to-peer.** Direct sync uses plain HTTP, so avoid public networks and exposed ports.
-- **Signed requests & responses:** Peer requests are HMAC-SHA256 signed with replay protection, handover manifest responses are HMAC-bound to the request nonce, and local control routes (`/v1/local/*`) require a private token + loopback `Host`/`Origin` validation. If a token leaks, run `mcserver rotate-secret` and replace your cloud keys.
+- **Signed requests and handover manifests:** Peer requests are HMAC-SHA256 signed with replay protection, handover manifest responses are HMAC-bound to the request nonce, and local control routes (`/v1/local/*`) require a private token + loopback `Host`/`Origin` validation. If a token leaks, run `mcserver rotate-secret` and replace your cloud keys.
 
 ---
 
