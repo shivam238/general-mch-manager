@@ -39,5 +39,19 @@ exit /b %PMW_MENU_RC%
 :do_update
 set "PMW_TMP_UPD=%TEMP%\pmw-auto-update-%RANDOM%%RANDOM%.bat"
 copy /y "%PMW_REPO%\update.bat" "%PMW_TMP_UPD%" >nul
+if errorlevel 1 (
+    echo [FAIL] Could not stage updater script.
+    goto status
+)
 echo [AUTO-UPDATE] Updating passmyworld-cli to latest version...
-(call "%PMW_TMP_UPD%" --no-pause && (for /f "tokens=1,2" %%a in ("%PMW_LINE%") do if "%%a"=="UPDATE" if not "%%b"=="" call "%PMW_MC%" launch-check --record "%%b" >nul 2>nul)) & del /q "%PMW_TMP_UPD%" 2>nul & call "%PMW_MC%" menu & (if errorlevel 20 cmd /k) & exit /b
+call "%PMW_TMP_UPD%" --no-pause
+set "PMW_UPD_RC=%ERRORLEVEL%"
+del /q "%PMW_TMP_UPD%" 2>nul
+if "%PMW_UPD_RC%"=="0" call "%PMW_MC%" launch-check --record-current >nul 2>nul
+call "%PMW_MC%" menu
+set "PMW_MENU_RC=%ERRORLEVEL%"
+if "%PMW_MENU_RC%"=="20" (
+    echo.
+    cmd /k
+)
+exit /b %PMW_MENU_RC%

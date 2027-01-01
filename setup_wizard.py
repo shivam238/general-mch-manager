@@ -318,8 +318,12 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         "public_key": my_pub,
     }
 
-    from utils.cloud_sync import is_presign_mode
+    from utils.cloud_sync import fetch_cloud_capabilities, is_presign_mode
     is_presign = is_presign_mode(cfg)
+    if not is_presign and cloud_configured(cfg) and str(cfg.get("cloud_auth_mode") or "").strip().lower() != "legacy":
+        ok_cap, _, caps = fetch_cloud_capabilities(cfg)
+        if ok_cap and caps.get("cloud_presign"):
+            is_presign = True
     payload: dict[str, Any] = {
         "v": 3 if is_presign else 2,
         "cluster_id": cfg["cluster_id"],
@@ -485,6 +489,15 @@ def _run_setup_wizard_impl(
     is_new_profile = bool(new_profile)
     explicit_prof = str(profile or "").strip()
 
+    def _unique_new_slug(raw_name: str) -> str:
+        base = _slugify_profile(raw_name) or "second-smp"
+        cand = base
+        idx = 2
+        while find_profile(cand) is not None:
+            cand = f"{base[:44]}-{idx}"
+            idx += 1
+        return cand
+
     if explicit_prof:
         migrate_legacy_root_profile()
         is_new_profile = (find_profile(explicit_prof) is None)
@@ -493,7 +506,7 @@ def _run_setup_wizard_impl(
     elif is_new_profile and existing_profiles:
         migrate_legacy_root_profile()
         cand_name = cluster_name or ("new-smp" if non_interactive else _prompt("New server profile name (e.g. skyblock, modded)", "second-smp"))
-        slug = set_active_profile_name(cand_name)
+        slug = set_active_profile_name(_unique_new_slug(cand_name))
         os.environ["MC_SERVER_PROFILE"] = slug
     elif (not non_interactive) and existing_profiles:
         active_now = get_active_profile_name() or existing_profiles[0]["profile"]
@@ -505,7 +518,7 @@ def _run_setup_wizard_impl(
             migrate_legacy_root_profile()
             is_new_profile = True
             cand_name = cluster_name or _prompt("New profile name (e.g. skyblock, pixelmon)", "second-smp")
-            slug = set_active_profile_name(cand_name)
+            slug = set_active_profile_name(_unique_new_slug(cand_name))
             os.environ["MC_SERVER_PROFILE"] = slug
 
     cfg = load_cluster_config()
@@ -515,6 +528,8 @@ def _run_setup_wizard_impl(
         cfg["cluster_secret"] = ""
         cfg["peers"] = {}
         cfg["cloud_prefix"] = ""
+        cfg["duckdns_domain"] = ""
+        cfg["duckdns_token"] = ""
         cfg["agent_port"] = allocate_next_agent_port()
         cfg["profile_name"] = get_active_profile_name() or _slugify_profile(cluster_name or "second-smp")
 
@@ -549,16 +564,21 @@ def _run_setup_wizard_impl(
             cur_cid = str(cfg.get("cluster_id") or "")
             if cfg.get("enabled") and cur_cid and cur_cid != cid:
                 migrate_legacy_root_profile()
-                new_slug = set_active_profile_name(cid)
+                new_slug = set_active_profile_name(_unique_new_slug(cid))
                 os.environ["MC_SERVER_PROFILE"] = new_slug
                 cfg = load_cluster_config()
                 cfg["peers"] = {}
+                cfg["cloud_prefix"] = ""
+                cfg["duckdns_domain"] = ""
+                cfg["duckdns_token"] = ""
                 cfg["agent_port"] = allocate_next_agent_port()
                 cfg["profile_name"] = new_slug
                 print(f"[INFO] Preserved existing server(s); joining '{cid}' as new profile '{new_slug}' (agent port {cfg['agent_port']}).")
+        peer_obj = payload.get("peer") if isinstance(payload.get("peer"), dict) else {}
+        all_peers_obj = payload.get("all_peers") if isinstance(payload.get("all_peers"), dict) else {}
         peers_preview = sorted(set(
-            ([str((payload.get("peer") or {}).get("node_id") or "")] if (payload.get("peer") or {}).get("node_id") else [])
-            + [str(k) for k in (payload.get("all_peers") or {}).keys()]
+            ([str(peer_obj.get("node_id") or "")] if peer_obj.get("node_id") else [])
+            + [str(k) for k in all_peers_obj.keys()]
         ))
         has_cloud = bool(
             payload.get("cloud_coordinator_url")
@@ -671,13 +691,17 @@ def _run_setup_wizard_impl(
             cfg["cloud_s3_access_key"] = str(payload.get("cloud_s3_access_key") or "").strip()
             cfg["cloud_s3_secret_key"] = str(payload.get("cloud_s3_secret_key") or "").strip()
             cfg["cloud_prefix"] = str(payload.get("cloud_prefix") or "").strip("/")
-        if payload.get("duckdns_domain") and payload.get("duckdns_token"):
+        if payload.get("duckdns_domain") and payload.get("duckdns_token") and auth_mode_wiz != "presign":
             cfg["duckdns_domain"] = str(payload["duckdns_domain"]).strip().lower()
             cfg["duckdns_token"] = str(payload["duckdns_token"]).strip()
+        else:
+            cfg["duckdns_domain"] = ""
+            cfg["duckdns_token"] = ""
         if not cfg.get("profile_name"):
             cfg["profile_name"] = get_active_profile_name() or _slugify_profile(cid)
+        prof_slug_j = str(cfg.get("profile_name") or _slugify_profile(cid))
         if not cfg.get("agent_port") or (len(list_server_profiles()) > 1 and int(cfg["agent_port"]) == 7842):
-            cfg["agent_port"] = allocate_next_agent_port()
+            cfg["agent_port"] = allocate_next_agent_port(exclude_profile=prof_slug_j)
         cfg["node_id"] = d_id
         cfg["node_name"] = d_name
         cfg["smp_root"] = str(smp_root)
@@ -686,17 +710,33 @@ def _run_setup_wizard_impl(
         cfg["min_ram"] = chosen_min
         cfg["max_ram"] = chosen_max
         if payload.get("server_jar"):
-            cfg["server_jar"] = str(payload["server_jar"])
+            raw_jar = str(payload["server_jar"]).strip()
+            if not raw_jar or any(ch in raw_jar for ch in ("/", "\\", "\0")) or raw_jar in (".", "..") or Path(raw_jar).name != raw_jar:
+                print(f"[FAIL] Unsafe server_jar filename in invite token: {raw_jar!r}", file=sys.stderr)
+                return 1
+            cfg["server_jar"] = raw_jar
         if payload.get("mc_port") is not None:
-            raw_mc_p = int(payload["mc_port"])
-            prof_slug_j = str(cfg.get("profile_name") or _slugify_profile(cid))
+            try:
+                raw_mc_p = int(payload["mc_port"])
+            except (TypeError, ValueError):
+                print(f"[FAIL] Invalid mc_port in invite token: {payload.get('mc_port')!r}", file=sys.stderr)
+                return 1
+            if not (1 <= raw_mc_p <= 65535):
+                print(f"[FAIL] Out-of-range mc_port in invite token: {raw_mc_p}", file=sys.stderr)
+                return 1
             free_mc_p = allocate_next_mc_port(raw_mc_p, exclude_profile=prof_slug_j)
             if free_mc_p != raw_mc_p:
                 print(f"[INFO] Port {raw_mc_p} already assigned to another profile; using local TCP port {free_mc_p} for '{prof_slug_j}'.")
             cfg["mc_port"] = free_mc_p
         if payload.get("voicechat_port") is not None:
-            raw_vc_p = int(payload["voicechat_port"])
-            prof_slug_j = str(cfg.get("profile_name") or _slugify_profile(cid))
+            try:
+                raw_vc_p = int(payload["voicechat_port"])
+            except (TypeError, ValueError):
+                print(f"[FAIL] Invalid voicechat_port in invite token: {payload.get('voicechat_port')!r}", file=sys.stderr)
+                return 1
+            if not (0 <= raw_vc_p <= 65535):
+                print(f"[FAIL] Out-of-range voicechat_port in invite token: {raw_vc_p}", file=sys.stderr)
+                return 1
             free_vc_p = allocate_next_vc_port(raw_vc_p, exclude_profile=prof_slug_j)
             if free_vc_p != raw_vc_p:
                 print(f"[INFO] VoiceChat port {raw_vc_p} already assigned to another profile; using local UDP port {free_vc_p}.")
@@ -916,7 +956,15 @@ def _run_setup_wizard_impl(
     c_s3_sk = str(s3_secret_key or cfg.get("cloud_s3_secret_key") or "").strip()
     has_explicit_cloud_args = bool(cloud_url.strip() or cloud_sas.strip() or s3_endpoint.strip())
     if not non_interactive and not has_explicit_cloud_args:
-        has_existing_cloud = bool(c_url and (c_sas or (c_s3_ep and c_s3_bk)))
+        has_existing_cloud = bool(
+            c_url
+            and (
+                c_store == "presign"
+                or str(cfg.get("cloud_auth_mode") or "").strip().lower() == "presign"
+                or c_sas
+                or (c_s3_ep and c_s3_bk)
+            )
+        )
         print("\nCoordination / Sync Mode:")
         print("  [1] P2P Direct via Tailscale (100% Free, zero cloud accounts — current host stays online during handover)")
         print("  [2] Always-On Cloud (Cloudflare Worker + Free S3 B2/R2 or Azure Blob — host even when friends' PCs are OFF!)")
@@ -941,6 +989,7 @@ def _run_setup_wizard_impl(
             elif st_ch == "2":
                 from utils.s3_client import infer_s3_region
                 c_store = "s3"
+                c_sas = ""
                 c_s3_ep = _prompt("S3 Endpoint URL (e.g. https://s3.us-west-004.backblazeb2.com or https://<id>.r2.cloudflarestorage.com)", c_s3_ep).rstrip("/")
                 c_s3_bk = _prompt("S3 Bucket Name", c_s3_bk).strip("/")
                 def_rg = infer_s3_region(c_s3_ep, c_s3_rg)
@@ -949,6 +998,11 @@ def _run_setup_wizard_impl(
                 c_s3_sk = _prompt("S3 Secret Access Key", c_s3_sk)
             else:
                 c_store = "azure"
+                c_s3_ep = ""
+                c_s3_bk = ""
+                c_s3_rg = ""
+                c_s3_ak = ""
+                c_s3_sk = ""
                 c_sas = _prompt("Azure Blob Container SAS URL (rcwl permissions)", c_sas)
         elif m_ch == "1":
             c_url = ""
@@ -977,7 +1031,11 @@ def _run_setup_wizard_impl(
     cfg["cluster_secret"] = secret
     cfg["cloud_coordinator_url"] = c_url.rstrip("/")
     cfg["cloud_storage_type"] = c_store
-    cfg["cloud_auth_mode"] = "presign" if c_store == "presign" else (str(cfg.get("cloud_auth_mode") or "") if (c_url and (c_sas or (c_s3_ep and c_s3_bk))) else "")
+    cfg["cloud_auth_mode"] = (
+        "presign"
+        if c_store == "presign"
+        else ("legacy" if (c_url and (c_sas or (c_s3_ep and c_s3_bk))) else "")
+    )
     cfg["cloud_blob_sas_url"] = c_sas
     cfg["cloud_s3_endpoint"] = c_s3_ep
     cfg["cloud_s3_bucket"] = c_s3_bk

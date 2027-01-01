@@ -247,14 +247,20 @@ def find_playit_exe(cfg: dict[str, Any]) -> str | None:
     on_path = shutil.which("playit") or shutil.which("playit.exe")
     if on_path:
         return on_path
-    for cand in (
+    candidates = [
         Path.home() / ".local" / "bin" / "playit",
         Path("/usr/local/bin/playit"),
         Path("/usr/bin/playit"),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "mc-host-manager" / "bin" / "playit.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "playit_gg" / "playit.exe",
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "playit_gg" / "playit.exe",
-    ):
+    ]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(Path(local_app) / "mc-host-manager" / "bin" / "playit.exe")
+            candidates.append(Path(local_app) / "Programs" / "playit_gg" / "playit.exe")
+        prog_files = os.environ.get("ProgramFiles", "").strip()
+        if prog_files:
+            candidates.append(Path(prog_files) / "playit_gg" / "playit.exe")
+    for cand in candidates:
         if cand.is_file():
             return str(cand)
     return None
@@ -487,7 +493,11 @@ def _query_systemd_playit_address(fallback: str = "") -> str:
     log_path = Path("/var/log/playit/playit.log")
     try:
         if log_path.is_file():
-            txt = log_path.read_text(encoding="utf-8", errors="replace")
+            with open(log_path, "rb") as lfh:
+                lfh.seek(0, os.SEEK_END)
+                sz = lfh.tell()
+                lfh.seek(max(0, sz - 65536), os.SEEK_SET)
+                txt = lfh.read().decode("utf-8", errors="replace")
             matches = _PLAYIT_HOST_RE.findall(txt)
             if matches:
                 return matches[-1]
@@ -645,9 +655,9 @@ class WindowsProviderManager:
             addr = self.playit_address or fallback_addr or "Check Playit dashboard / output"
         return True, f"Playit active ({addr})"
 
-    def stop_playit(self, *, keep_if_shared: bool = True) -> tuple[bool, str]:
+    def stop_playit(self, *, keep_if_shared: bool = True, exclude_state_dir: str | Path | None = None) -> tuple[bool, str]:
         if has_systemd_playit() and _systemd_playit_active():
-            if keep_if_shared and other_profiles_using_playit():
+            if keep_if_shared and other_profiles_using_playit(exclude_state_dir=exclude_state_dir):
                 return True, "playit.service kept active (used by another running profile)"
             try:
                 r = subprocess.run(
@@ -661,6 +671,8 @@ class WindowsProviderManager:
                     check=False,
                 )
                 if r.returncode == 0:
+                    with self._lock:
+                        self.playit_address = ""
                     return True, "playit.service stopped"
                 return False, f"Could not stop playit.service: {(r.stderr or r.stdout or '').strip()}"
             except Exception as e:
@@ -668,6 +680,7 @@ class WindowsProviderManager:
         with self._lock:
             proc = self.playit_proc
             self.playit_proc = None
+            self.playit_address = ""
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -786,8 +799,9 @@ class WindowsProviderManager:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=4)
                 except Exception:
-                    pass
+                    return False, "Could not stop Relay process"
         return True, "Relay stopped"
 
     def apply_providers(self, cfg: dict[str, Any], providers: list[str]) -> dict[str, Any]:

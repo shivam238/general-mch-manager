@@ -58,7 +58,9 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         '^--no-pause$'   { $env:MCH_UPDATE_NOPAUSE = '1' }
         '^(-SkipWizard|-NonInteractive|--skip-wizard|--non-interactive)$' {
             $noElevate = $true
-            $installArgs.Add($tok)
+            if ($tok -ieq '--skip-wizard') { $installArgs.Add('-SkipWizard') }
+            elseif ($tok -ieq '--non-interactive') { $installArgs.Add('-NonInteractive') }
+            else { $installArgs.Add($tok) }
         }
         default          { $installArgs.Add($tok) }
     }
@@ -90,8 +92,17 @@ if (-not $alreadyInstalled -and -not $isAdmin -and -not $noElevate -and [Environ
     $ans = Read-Host 'Run first-time Windows setup as Administrator? [Y/n] (recommended for Firewall, Tailscale & clock sync)'
     if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Yy]') {
         try {
-            $elevArgs = "/c `"`"$env:SELF`" $($env:MCH_UPDATE_ARGS) --no-elevate`""
-            $p = Start-Process -FilePath 'cmd.exe' -ArgumentList $elevArgs -Verb RunAs -Wait -PassThru
+            if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.StartsWith('-')) { Write-Err "Invalid branch name: $branch"; exit 1 }
+            $safeElevArgs = New-Object System.Collections.Generic.List[string]
+            $safeElevArgs.Add('--no-elevate')
+            if ($branch -ne 'main') { $safeElevArgs.Add('--branch'); $safeElevArgs.Add($branch) }
+            if ($noRestart) { $safeElevArgs.Add('--no-restart') }
+            if ($forceInstall) { $safeElevArgs.Add('--install') }
+            if ($env:MCH_UPDATE_NOPAUSE -eq '1') { $safeElevArgs.Add('--no-pause') }
+            foreach ($ia in $installArgs) { if ($ia -match '^[-A-Za-z0-9._]+$') { $safeElevArgs.Add($ia) } }
+            $psCmd = "& { `$env:SELF = '$($env:SELF.Replace("'", "''"))'; `$env:MCH_UPDATE_ARGS = '$((($safeElevArgs -join ' ')).Replace("'", "''"))'; `$t = Get-Content -Raw -Encoding UTF8 -LiteralPath `$env:SELF; `$c = (`$t -split ('#PS' + '_START'), 2)[1]; & ([scriptblock]::Create(`$c)) }"
+            $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCmd))
+            $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc) -Verb RunAs -Wait -PassThru
             exit $p.ExitCode
         } catch {
             Write-Warn 'Continuing in standard user mode (some firewall/system steps may be skipped).'
@@ -175,6 +186,7 @@ $tmpStage = Join-Path ([System.IO.Path]::GetTempPath()) ("mch-update-" + [guid]:
 New-Item -ItemType Directory -Force -Path $tmpStage | Out-Null
 $stagedSrc = ''
 $commitLabel = ''
+$commitFullSha = ''
 $agentStoppedForUpdate = $false
 $swap = @{ Pending = $false }
 $runningExtraProfiles = New-Object System.Collections.Generic.List[string]
@@ -371,27 +383,49 @@ for t in targets:
 
     if ($normStaged -ne $normRepo) {
         Write-Step "Updating installed repo atomically at '$repoLink'..."
-        $pulledGit = $false
         if ((Test-Path -LiteralPath (Join-Path $repoLink '.git')) -and $hasGit -and -not $sourceOverride) {
+            if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.StartsWith('-')) {
+                throw "Invalid branch name: $branch"
+            }
+            $repoBak = "$repoLink.bak"
+            if (Test-Path -LiteralPath $repoBak) { Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue }
+            Copy-Item -LiteralPath $repoLink -Destination $repoBak -Recurse -Force
+            $swap.Pending = $true
             $prevPref = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
+            $pullRc = 1
             try {
-                & git -C $repoLink pull --ff-only origin $branch 2>$null
+                & git -C $repoLink pull --ff-only -- origin $branch 2>$null
                 $pullRc = $LASTEXITCODE
-                if ($pullRc -eq 0) {
-                    $pulledGit = $true
-                    if (-not $commitLabel) {
-                        $revOut = & git -C $repoLink rev-parse --short HEAD 2>$null
-                        if ($LASTEXITCODE -eq 0 -and $revOut) { $commitLabel = "$revOut".Trim() }
-                    }
-                }
             } catch {
             } finally {
                 $ErrorActionPreference = $prevPref
             }
-        }
-        if (-not $pulledGit) {
+            if ($pullRc -ne 0) {
+                Write-Err "git pull --ff-only failed in '$repoLink' (local changes, diverged commits, or network error)."
+                Write-Err 'Refusing to overwrite your .git history or local commits with a GitHub archive.'
+                $swap.Pending = $false
+                if (Test-Path -LiteralPath $repoBak) { Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue }
+                exit 1
+            }
+            if (-not (Test-StagedPython $repoLink)) {
+                throw 'Updated files failed Python verification after git pull; rolling back...'
+            }
+            $revFull = & git -C $repoLink rev-parse HEAD 2>$null
+            if ($LASTEXITCODE -eq 0 -and $revFull) {
+                [System.IO.File]::WriteAllText((Join-Path $repoLink '.pmw_commit'), "$revFull".Trim(), (New-Object System.Text.UTF8Encoding($false)))
+            }
+            if (-not $commitLabel) {
+                $revOut = & git -C $repoLink rev-parse --short HEAD 2>$null
+                if ($LASTEXITCODE -eq 0 -and $revOut) { $commitLabel = "$revOut".Trim() }
+            }
+        } else {
             Invoke-AtomicRepoSwap $stagedSrc
+            if ($commitFullSha) {
+                [System.IO.File]::WriteAllText((Join-Path $repoLink '.pmw_commit'), $commitFullSha, (New-Object System.Text.UTF8Encoding($false)))
+            } elseif ($pythonExe -and (Test-Path -LiteralPath (Join-Path $repoLink 'mc_cli.py'))) {
+                try { & $pythonExe (Join-Path $repoLink 'mc_cli.py') launch-check --record-current 2>$null | Out-Null } catch {}
+            }
         }
     }
 
@@ -415,7 +449,7 @@ for t in targets:
                     $lnk.Arguments = "/c `"$launchCmd`""
                 } else {
                     $lnk.TargetPath = 'cmd.exe'
-                    $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"
+                    $lnk.Arguments = "/k `"`"$(Join-Path $binDir 'mcserver.cmd')`" status`""
                 }
                 $lnk.WorkingDirectory = $installBase
                 $lnk.IconLocation = "$iconFile,0"
@@ -508,6 +542,9 @@ finally {
             }
             if (Test-Path -LiteralPath (Join-Path $repoLink 'windows\mcserver.cmd')) {
                 Copy-Item -LiteralPath (Join-Path $repoLink 'windows\mcserver.cmd') -Destination (Join-Path $binDir 'mcserver.cmd') -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath (Join-Path $repoLink 'windows\passmyworld-launch.cmd')) {
+                Copy-Item -LiteralPath (Join-Path $repoLink 'windows\passmyworld-launch.cmd') -Destination (Join-Path $binDir 'passmyworld-launch.cmd') -Force -ErrorAction SilentlyContinue
             }
         } catch {}
     }

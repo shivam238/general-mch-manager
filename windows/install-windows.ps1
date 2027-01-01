@@ -38,12 +38,13 @@ if (-not $isCurrentlyAdmin -and -not $NonInteractive -and -not $SkipElevate) {
             if ($v -is [System.Management.Automation.SwitchParameter]) {
                 if ($v.IsPresent) { $argList += "-$k" }
             } else {
-                $argList += @("-$k", "`"$v`"")
+                $escV = ("$v" -replace '(\\+)"', '$1$1"' -replace '(\\+)$', '$1$1' -replace '"', '\"')
+                $argList += @("-$k", "`"$escV`"")
             }
         }
         $argList += "-SkipElevate"
-        Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait
-        exit $LASTEXITCODE
+        $elevProc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+        exit $elevProc.ExitCode
     } catch {
         Write-Host "[WARN ] Elevation declined or unavailable; continuing in standard user mode (core CLI + Playit + Cloud sync still work)." -ForegroundColor Yellow
     }
@@ -472,8 +473,9 @@ Write-Step "Installing mcserver CLI to '$binDir'..."
 try {
     $scopedRepo = [System.IO.Path]::GetFullPath($repoLink).TrimEnd('\')
     Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -like "*mc_agent.py*" -and $_.CommandLine -like "*$scopedRepo*" } |
+        Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf('mc_agent.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($_.CommandLine.IndexOf($scopedRepo, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Seconds 1
 } catch {}
 
 $resolvedRepoRoot = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
@@ -481,11 +483,32 @@ $resolvedRepoLink = [System.IO.Path]::GetFullPath($repoLink).TrimEnd('\')
 if ($resolvedRepoRoot -ieq $resolvedRepoLink) {
     Write-Warn "Running installer directly from installed location ($repoLink); preserving repo files."
 } else {
-    if (Test-Path $repoLink) {
-        Remove-Item -Force -Recurse $repoLink -ErrorAction SilentlyContinue
+    $repoNew = "$repoLink.new"
+    $repoBak = "$repoLink.bak"
+    if (Test-Path -LiteralPath $repoNew) { Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $repoBak) { Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $repoNew | Out-Null
+    Get-ChildItem -LiteralPath $repoRoot -Force | Where-Object { $_.Name -ne '.git' } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $repoNew -Recurse -Force
     }
-    New-Item -ItemType Directory -Force -Path $repoLink | Out-Null
-    Copy-Item -Path (Join-Path $repoRoot "*") -Destination $repoLink -Recurse -Force
+    if (-not (Test-Path -LiteralPath (Join-Path $repoNew 'mc_cli.py'))) {
+        Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue
+        throw "Failed to stage mc_cli.py into '$repoNew'; existing installation untouched."
+    }
+    if (Test-Path -LiteralPath $repoLink) {
+        Move-Item -LiteralPath $repoLink -Destination $repoBak -Force
+    }
+    try {
+        Move-Item -LiteralPath $repoNew -Destination $repoLink -Force
+    } catch {
+        if ((Test-Path -LiteralPath $repoBak) -and -not (Test-Path -LiteralPath $repoLink)) {
+            Move-Item -LiteralPath $repoBak -Destination $repoLink -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    if (Test-Path -LiteralPath $repoBak) {
+        Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue
+    }
 }
 if (-not (Test-Path (Join-Path $repoLink "mc_cli.py"))) {
     throw "Failed to copy mc_cli.py into '$repoLink'."
@@ -510,7 +533,7 @@ if (Test-Path -LiteralPath $iconFile) {
                 $lnk.Arguments = "/c `"$launchCmd`""
             } else {
                 $lnk.TargetPath = "cmd.exe"
-                $lnk.Arguments = "/k `"$(Join-Path $binDir 'mcserver.cmd')`" status"
+                $lnk.Arguments = "/k `"`"$(Join-Path $binDir 'mcserver.cmd')`" status`""
             }
             $lnk.WorkingDirectory = $installBase
             $lnk.IconLocation = "$iconFile,0"

@@ -28,6 +28,12 @@ function Test-SafeDeleteDir {
         return $null
     }
     if ([string]::IsNullOrWhiteSpace($full)) { return $null }
+    try {
+        if (Test-Path -LiteralPath $full) {
+            $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+        }
+    } catch { return $null }
     $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
     if ($full -ieq $root) { return $null }
     $relParts = ($full.Substring($root.Length).TrimStart('\', '/')) -split '[\\/]' | Where-Object { $_ }
@@ -50,7 +56,13 @@ function Test-SafeDeleteDir {
         (Join-Path $userHome 'Pictures'),
         (Join-Path $userHome 'Videos'),
         (Join-Path $userHome 'Music'),
-        (Join-Path $userHome 'Games')
+        (Join-Path $userHome 'Games'),
+        ([Environment]::GetFolderPath('Desktop')),
+        ([Environment]::GetFolderPath('MyDocuments')),
+        ([Environment]::GetFolderPath('MyPictures')),
+        ([Environment]::GetFolderPath('ApplicationData')),
+        ([Environment]::GetFolderPath('LocalApplicationData')),
+        ($env:OneDrive)
     )
     $protectedPrefixes = @()
     if ($env:SystemRoot) {
@@ -267,7 +279,7 @@ try {
 try {
     $scopedBase = [System.IO.Path]::GetFullPath($installBase).TrimEnd('\')
     Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$scopedBase*" } |
+        Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf('mc_agent.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($_.CommandLine.IndexOf($scopedBase, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 1
 } catch {}

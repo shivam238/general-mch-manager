@@ -650,6 +650,7 @@ def load_cluster_config() -> dict[str, Any]:
         "pre_sync_backup": str(raw.get("pre_sync_backup") or "delta"),
         "auto_sync_offline_changes": bool(raw.get("auto_sync_offline_changes", True)),
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
+        "invite_allow_console": bool(raw.get("invite_allow_console", False)),
         "console_mode": str(raw.get("console_mode") or "").strip().lower(),
         "console_allowlist": [str(x).strip().lower() for x in (raw.get("console_allowlist") or []) if str(x).strip()] if isinstance(raw.get("console_allowlist"), list) else [],
         "signed_policy": raw.get("signed_policy") if isinstance(raw.get("signed_policy"), dict) else {},

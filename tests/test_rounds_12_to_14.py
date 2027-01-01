@@ -1455,3 +1455,100 @@ console.log("TRANSFER_OWNER_KEY_GUARD_OK");
         res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
         assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
         assert "TRANSFER_OWNER_KEY_GUARD_OK" in res.stdout
+
+
+def test_python_and_windows_deep_audit_fixes(tmp_path: Path, monkeypatch):
+    """Verify Batch 1 (setup_wizard, cluster_state, tui, providers_win) and Batch 2 (Windows scripts) audit fixes."""
+    import setup_wizard
+    from utils import cluster_state, providers_win, tui
+
+    # 1. cluster_state preserves invite_allow_console across reload
+    st_dir = tmp_path / "st_cfg"
+    st_dir.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_dir))
+    monkeypatch.setenv("MC_BASE_STATE_DIR", str(tmp_path / "base_cfg"))
+    cfg = cluster_state.load_cluster_config()
+    cfg["invite_allow_console"] = True
+    cluster_state.save_cluster_config(cfg)
+    assert cluster_state.load_cluster_config()["invite_allow_console"] is True
+
+    # 2. setup_wizard rejects unsafe server_jar traversal and out-of-range mc_port from invite token
+    import base64
+    for bad_fields in (
+        {"server_jar": "../../evil.jar"},
+        {"mc_port": 99999},
+        {"mc_port": "abc"},
+        {"voicechat_port": -1},
+    ):
+        tok_p = {
+            "cluster_id": "bad-tok", "cluster_secret": "s" * 48,
+            "initial_owner_id": "o1", "peer": {"node_id": "o1", "endpoints": ["10.0.0.1:7842"]},
+            **bad_fields,
+        }
+        tok = "MCHOST-PAIR-v1:" + base64.urlsafe_b64encode(json.dumps(tok_p).encode()).decode()
+        rc = setup_wizard.run_setup_wizard(
+            role="join", invite_token=tok, non_interactive=True,
+            server_path=str(tmp_path / "smp_bad"), profile="bad-p",
+        )
+        assert rc == 1, f"expected rc=1 for {bad_fields}, got {rc}"
+
+    # 3. tui preserves voicechat_port=0, rejects non-100.* LAN IP as Tailscale, handles non-numeric elapsed_s
+    cfg_t = {
+        "node_id": "me", "node_name": "Me", "os": "linux", "server_dir": str(tmp_path / "srv_t"),
+        "mc_port": 25565, "voicechat_port": 0,
+        "providers": {"playit_address": "abc.playit.gg"},
+    }
+    res_lan = tui.resolve_active_host_info(
+        cfg_t, {}, {"running": False}, None, None,
+        [("p1", True, "ok", {"runtime": {"running": True, "udp_voicechat_open": True}, "ownership": {}, "_endpoint": "192.168.1.9:7842"})],
+    )
+    assert res_lan is not None
+    assert "tailscale" not in res_lan["addresses"]
+
+    # Non-numeric elapsed_s & ts=None with Playit should not crash and should render Playit
+    tui.print_status_box(
+        cfg_t,
+        {"owner_id": "me", "owner_name": "Me", "epoch": 1, "mc_state": "stopped"},
+        {"running": False, "tcp_open": False, "udp_voicechat_open": False},
+        ts=None,
+        cstate=None,
+        peer_rows=[("p1", True, "ok", {"runtime": {"running": False}, "ownership": {"owner_id": "me", "epoch": 1}, "active_operation": {"state": "syncing", "elapsed_s": "abc"}, "_endpoint": "10.0.0.2:7842"})],
+        playit_running=True,
+        playit_address="abc.playit.gg",
+    )
+
+    # 4. providers_win.find_playit_exe ignores empty LOCALAPPDATA (no CWD relative path)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(providers_win.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(providers_win.Path, "is_file", lambda self: str(self).startswith("mc-host-manager"))
+    assert providers_win.find_playit_exe({}) is None
+
+    # 5. Windows scripts invariants + CRLF + BOM verification
+    for rel, need_bom in (
+        ("update.bat", False),
+        ("windows/install-windows.ps1", True),
+        ("windows/uninstall-mch-manager.bat", False),
+        ("windows/passmyworld-launch.cmd", False),
+        ("windows/setup.bat", False),
+    ):
+        raw = (REPO_ROOT / rel).read_bytes()
+        assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""), f"CRLF violation in {rel}"
+        if need_bom:
+            assert raw.startswith(b"\xef\xbb\xbf"), f"Missing UTF-8 BOM in {rel}"
+    upd_txt = (REPO_ROOT / "update.bat").read_text(encoding="utf-8")
+    assert "Refusing to overwrite your .git history" in upd_txt
+    assert "-SkipWizard" in upd_txt and "-NonInteractive" in upd_txt
+    assert ".pmw_commit" in upd_txt
+    assert "-EncodedCommand" in upd_txt
+    uni_txt = (REPO_ROOT / "windows/uninstall-mch-manager.bat").read_text(encoding="utf-8")
+    assert "ReparsePoint" in uni_txt
+    assert "OneDrive" in uni_txt
+    assert "mc_agent.py" in uni_txt
+    inst_txt = (REPO_ROOT / "windows/install-windows.ps1").read_text(encoding="utf-8-sig")
+    assert "-PassThru" in inst_txt and "$elevProc.ExitCode" in inst_txt
+    assert "$repoNew = \"$repoLink.new\"" in inst_txt
+    lch_txt = (REPO_ROOT / "windows/passmyworld-launch.cmd").read_text(encoding="utf-8")
+    assert "if errorlevel 20" not in lch_txt
+    assert "--record-current" in lch_txt
+    set_txt = (REPO_ROOT / "windows/setup.bat").read_text(encoding="utf-8")
+    assert "PMW_SETUP_RC" in set_txt

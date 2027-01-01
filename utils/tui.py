@@ -705,7 +705,7 @@ def print_startup_summary(
     """Print clean boxed STARTUP COMPLETE + JOINING ADDRESSES summary."""
     results = (prov_res or {}).get("results") or {}
     mc_port = int(cfg.get("mc_port") or 25565)
-    vc_port = int(cfg.get("voicechat_port") or 24454)
+    vc_port = 0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)
     addrs = (prov_res or {}).get("addresses") or {}
 
     status_rows = [
@@ -812,7 +812,7 @@ def resolve_active_host_info(
 ) -> dict[str, Any] | None:
     """Resolve who is actively hosting Minecraft right now and which joining addresses players should use."""
     mc_port = int(cfg.get("mc_port") or 25565)
-    vc_port = int(cfg.get("voicechat_port") or 24454)
+    vc_port = 0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)
 
     if rt.get("running"):
         addrs = dict(own.get("joining_addresses") or {})
@@ -860,7 +860,7 @@ def resolve_active_host_info(
             ep_raw = str(pdata.get("_endpoint") or "")
             ep_ip = ep_raw.rsplit(":", 1)[0] if ":" in ep_raw else ep_raw
             ts_ip = str((p_meta or {}).get("tailscale_ip") or "").strip()
-            best_ip = ts_ip or (ep_ip if ep_ip.startswith("100.") else ep_ip)
+            best_ip = ts_ip or (ep_ip if ep_ip.startswith("100.") else "")
             if best_ip:
                 addrs["tailscale"] = f"{best_ip}:{mc_port}"
                 if pr.get("udp_voicechat_open"):
@@ -1010,6 +1010,7 @@ def print_status_box(
         f"  {DIM}{('Java TCP ' + str(cfg['mc_port']) + ':'):<{lbl_w}}{RESET}" + (f"{GREEN}listening{RESET}" if tcp_ok else f"{DIM}not listening{RESET}"),
         f"  {DIM}{('Voice UDP ' + str(cfg['voicechat_port']) + ':'):<{lbl_w}}{RESET}" + (f"{GREEN}listening{RESET}" if udp_ok else f"{DIM}not listening{RESET}"),
     ]
+    remote_hosting = bool(active_host is not None and not active_host["is_self"])
     if ts is not None:
         if ts.get("connected"):
             if ts.get("online") is False:
@@ -1018,6 +1019,9 @@ def print_status_box(
                 ts_str = f"{GREEN}Connected ({ts['ipv4']}){RESET}"
         else:
             ts_str = f"{YELLOW}{ts.get('backend_state')}{RESET}"
+        ts_lbl = "Local Tailscale:" if remote_hosting else "Tailscale:"
+        port_rows.append(f"  {DIM}{ts_lbl:<{lbl_w}}{RESET}{ts_str}")
+    if playit_running is not None or playit_address is not None or ((cfg.get("providers") or {}).get("playit_address") if ts is not None else False):
         saved_pl = str(playit_address if playit_address is not None else ((cfg.get("providers") or {}).get("playit_address") or "")).strip()
         if playit_running is True:
             pl_str = f"{GREEN}Running ({saved_pl}){RESET}" if saved_pl else f"{GREEN}Running{RESET}"
@@ -1025,10 +1029,7 @@ def print_status_box(
             pl_str = f"{DIM}Stopped ({saved_pl}){RESET}" if saved_pl else f"{DIM}Stopped{RESET}"
         else:
             pl_str = saved_pl or "Local agent"
-        remote_hosting = bool(active_host is not None and not active_host["is_self"])
-        ts_lbl = "Local Tailscale:" if remote_hosting else "Tailscale:"
         pl_lbl = "Local Playit:" if remote_hosting else "Playit.gg:"
-        port_rows.append(f"  {DIM}{ts_lbl:<{lbl_w}}{RESET}{ts_str}")
         port_rows.extend(_kv_wrapped_rows(pl_lbl, str(pl_str), inner_width=inner, label_col=lbl_w))
 
     sections.append(port_rows)
@@ -1073,7 +1074,10 @@ def print_status_box(
                 ep_host = ep_raw.rsplit(":", 1)[0] if ":" in ep_raw else ep_raw
                 via = f" ({ep_host})" if ep_host else ""
                 if op_state not in ("", "idle") and not pr.get("running"):
-                    el_s = int(op.get("elapsed_s") or 0)
+                    try:
+                        el_s = int(op.get("elapsed_s") or 0)
+                    except (TypeError, ValueError):
+                        el_s = 0
                     el_str = f"{el_s // 60}m {el_s % 60}s" if el_s >= 60 else f"{el_s}s"
                     op_det = str(op.get("detail") or op_state)
                     badge_col = YELLOW
