@@ -1548,7 +1548,7 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
             m_opts: list[tuple[str, str, str]] = []
             for mid in member_ids:
                 pinfo = peers.get(mid) if isinstance(peers.get(mid), dict) else {}
-                mname = str((pinfo or {}).get("name") or (cur_cfg.get("display_name") if mid == my_id else mid))
+                mname = str((pinfo or {}).get("name") or ((cur_cfg.get("node_name") or cur_cfg.get("display_name") or mid) if mid == my_id else mid))
                 is_adm = mid in admins
                 role_tag = "Admin" if is_adm else "Member"
                 you_tag = " (you)" if mid == my_id else ""
