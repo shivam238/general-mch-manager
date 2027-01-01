@@ -1142,10 +1142,11 @@ def _fetch_remote_branch_sha(repo: str, branch: str, timeout: float = 2.5) -> st
     c = _cli()
     if c.requests is None:
         return ""
+    req_timeout = (min(1.0, float(timeout)), float(timeout))
     try:
         r = c.requests.get(
             f"https://github.com/{repo}.git/info/refs?service=git-upload-pack",
-            timeout=timeout,
+            timeout=req_timeout,
         )
         if r.status_code == 200:
             m = _re.search(rf"([0-9a-f]{{40}})[ \t]+refs/heads/{_re.escape(branch)}(?:[\x00\s]|$)", r.text or "", _re.I)
@@ -1153,11 +1154,13 @@ def _fetch_remote_branch_sha(repo: str, branch: str, timeout: float = 2.5) -> st
                 return m.group(1).lower()
     except Exception:
         pass
+    if float(timeout) <= 2.0:
+        return ""
     try:
         r_api = c.requests.get(
             f"https://api.github.com/repos/{repo}/commits/{branch}",
             headers={"Accept": "application/vnd.github.sha"},
-            timeout=timeout,
+            timeout=req_timeout,
         )
         if r_api.status_code == 200:
             cand = (r_api.text or "").strip().lower()
@@ -1470,19 +1473,31 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
     nav = nav_state if nav_state is not None else {}
     while True:
         cur_cfg = c.load_cluster_config()
-        opts = [
-            ("invite", "Invite Friend (Pair)", "Generate invite token or add a peer (pair-init / peer-add)"),
+        is_admin = c.is_cluster_admin(cur_cfg)
+        opts = []
+        if is_admin:
+            opts.extend([
+                ("invite", "Invite Friend (Pair)", "Generate invite token or add a peer (pair-init / peer-add)"),
+                ("manage_admins", "Manage Admins", "Promote or demote co-host admins (admin)"),
+            ])
+        opts.extend([
             ("sync_push", "Sync Push to Cloud", "Force upload current world snapshot (sync-push)"),
             ("set_path", "Set Server Folder", "Change or relink server folder path (set-path)"),
             ("agent", "Host Agent Control", "Check, start, or stop background agent (agent)"),
-            ("kick_peer", "Kick / Remove Peer", "Disconnect & remove a member (kick / peer-remove)"),
-            ("rotate_secret", "Rotate Cluster Secret", "Regenerate auth secret after a kick (rotate-secret)"),
+        ])
+        if is_admin:
+            opts.extend([
+                ("kick_peer", "Kick / Remove Peer", "Disconnect & remove a member (kick / peer-remove)"),
+                ("rotate_secret", "Rotate Cluster Secret", "Regenerate auth secret after a kick (rotate-secret)"),
+            ])
+        opts.extend([
             ("server_remove", "Remove Server Profile", "Delete a saved profile (server-remove)"),
             ("leave", "Leave Cluster", "Unlink this PC from shared cluster (leave)"),
             ("__back__", "Back", "Return to Cluster & Tools"),
-        ]
+        ])
+        title = "PASSMYWORLD • ADVANCED & ADMIN" if is_admin else "PASSMYWORLD • HOST & MEMBER TOOLS"
         choice = c.prompt_menu_tui(
-            "PASSMYWORLD • ADVANCED & ADMIN",
+            title,
             opts,
             default_key=nav.get("adv", ""),
             allow_back=True,
@@ -1519,6 +1534,39 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
                         else:
                             c.main(["peer-add", "--id", pid, "--name", pname, "--ip", pip])
                 _pause_before_menu()
+            continue
+
+        if choice == "manage_admins":
+            admins = c.normalize_admins_list(cur_cfg.get("admins"))
+            my_id = str(cur_cfg.get("node_id") or "")
+            peers = dict(cur_cfg.get("peers") or {})
+            member_ids = sorted({x for x in ([my_id] + list(peers.keys()) + admins) if x})
+            if not member_ids:
+                print("\n[INFO] No cluster members found.")
+                _pause_before_menu()
+                continue
+            m_opts: list[tuple[str, str, str]] = []
+            for mid in member_ids:
+                pinfo = peers.get(mid) if isinstance(peers.get(mid), dict) else {}
+                mname = str((pinfo or {}).get("name") or (cur_cfg.get("display_name") if mid == my_id else mid))
+                is_adm = mid in admins
+                role_tag = "Admin" if is_adm else "Member"
+                you_tag = " (you)" if mid == my_id else ""
+                action_hint = "Demote from Admin" if is_adm else "Promote to Admin"
+                m_opts.append((mid, f"{mname}{you_tag} [{role_tag}]", action_hint))
+            m_opts.append(("__back__", "Back", "Cancel"))
+            target_mid = c.prompt_menu_tui("PASSMYWORLD • MANAGE ADMINS", m_opts, allow_back=True)
+            if not target_mid or target_mid == "__back__":
+                continue
+            if target_mid in admins:
+                if len(admins) <= 1:
+                    print("\n[WARN] Cannot demote the last remaining cluster admin.")
+                    _pause_before_menu()
+                    continue
+                c.main(["admin", "remove", target_mid])
+            else:
+                c.main(["admin", "add", target_mid])
+            _pause_before_menu()
             continue
 
         if choice == "sync_push":
@@ -1645,17 +1693,27 @@ def _menu_run_tools(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = 
     nav = nav_state if nav_state is not None else {}
     while True:
         cur_cfg = c.load_cluster_config()
+        is_admin = c.is_cluster_admin(cur_cfg)
         opts = [
             ("update", "Update PassMyWorld", "Update CLI & agent cleanly (keeps worlds)"),
             ("setup", "Setup Wizard", "Configure new server or join with invite token"),
             ("domain", "DuckDNS Domain", "View or set constant tailscale/DDNS domain"),
             ("peers", "Cluster Peers", "Show configured peers & addresses"),
-            ("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"),
-            ("recover", "Break-Glass Recover", "Take ownership if peer PC is confirmed OFF"),
-            ("advanced", "Advanced / Admin", "Invite/Kick peers, Sync Push, Set Path, Agent, Leave"),
+        ]
+        if is_admin:
+            opts.extend([
+                ("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"),
+                ("recover", "Break-Glass Recover", "Take ownership if peer PC is confirmed OFF"),
+                ("advanced", "Advanced / Admin", "Invite/Kick peers, Manage Admins, Sync Push, Set Path, Agent, Leave"),
+            ])
+        else:
+            opts.append(
+                ("host_tools", "Host & Member Tools", "Sync Push, Set Path, Host Agent, Remove Profile, Leave"),
+            )
+        opts.extend([
             ("uninstall", "Uninstall Tool", "Remove PassMyWorld (worlds safe by default)"),
             ("__back__", "Back", "Return to main menu"),
-        ]
+        ])
         choice = c.prompt_menu_tui(
             "PASSMYWORLD • CLUSTER & TOOLS",
             opts,
@@ -1675,7 +1733,7 @@ def _menu_run_tools(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = 
             if rc == 0:
                 return "uninstalled"
             _pause_before_menu()
-        elif choice == "advanced":
+        elif choice in ("advanced", "host_tools"):
             _menu_run_advanced(cur_cfg, nav_state=nav)
         elif choice == "setup":
             from setup_wizard import run_setup_wizard

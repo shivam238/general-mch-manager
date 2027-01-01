@@ -138,12 +138,23 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
                 "port": port,
             }
 
+    if cfg.get("enabled") and not c.is_cluster_admin(cfg):
+        print("[FAIL] Admin permission required to generate cluster invites.", file=sys.stderr)
+        return 1
+
     cfg["enabled"] = True
     cfg["node_id"] = my_id
     cfg["node_name"] = my_name
     cfg["agent_port"] = port
     cfg["cluster_secret"] = secret
     cfg["peers"] = existing_peers
+    cur_admins = c.normalize_admins_list(cfg.get("admins"))
+    if not append_mode:
+        cfg["admins"] = [my_id]
+    elif not cur_admins:
+        cfg["admins"] = [my_id]
+    elif my_id not in cur_admins:
+        cfg["admins"] = cur_admins + [my_id]
     if args.coordinator_url is not None:
         cfg["coordinator_url"] = args.coordinator_url
     c.save_cluster_config(cfg)
@@ -202,6 +213,7 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
+        "admins": c.normalize_admins_list(cfg.get("admins")) or [my_id],
         "peer": {
             "node_id": my_id,
             "name": my_name,
@@ -418,6 +430,13 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
     if isinstance(payload.get("all_peers"), dict):
         c.merge_remote_peers(cfg, payload["all_peers"], persist=False)
     cfg["peers"].pop(my_id, None)
+    tok_admins = c.normalize_admins_list(payload.get("admins"))
+    if tok_admins:
+        cfg["admins"] = tok_admins
+    elif payload.get("initial_owner_id"):
+        cfg["admins"] = [str(payload["initial_owner_id"]).strip()]
+    elif peer.get("node_id"):
+        cfg["admins"] = [str(peer["node_id"]).strip()]
     c.save_cluster_config(cfg)
     try:
         c.ensure_server_marker(cfg)
@@ -720,6 +739,9 @@ def _rotate_cluster_secret_and_sync(cfg: dict[str, Any], *, revoked_node_id: str
             cur_peers = dict(cur_cfg.get("peers") or {})
             cur_peers.pop(revoked_node_id, None)
             cur_cfg["peers"] = cur_peers
+            cur_admins = [a for a in c.normalize_admins_list(cur_cfg.get("admins")) if a != revoked_node_id]
+            if cur_admins:
+                cur_cfg["admins"] = cur_admins
             rev = list(cur_cfg.get("revoked_peers") or [])
             if revoked_node_id not in rev:
                 rev.append(revoked_node_id)
@@ -746,8 +768,12 @@ def _print_post_rotation_steps(cfg: dict[str, Any], rotated_ok: list[str], rotat
 
 def cmd_rotate_secret(cfg: dict[str, Any]) -> int:
     """Rotate shared cluster_secret across online peers without kicking any peer ID."""
+    c = _cli()
     if not cfg.get("enabled") or not cfg.get("cluster_secret"):
         print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+    if not c.is_cluster_admin(cfg):
+        print("[FAIL] Admin permission required to rotate cluster_secret.", file=sys.stderr)
         return 1
     rotated_ok, rotate_offline = _rotate_cluster_secret_and_sync(cfg)
     print("\n[ OK ] Rotated shared cluster_secret.")
@@ -767,6 +793,9 @@ def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int
         return 1
     if not cfg.get("enabled") or not cfg.get("cluster_secret"):
         print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+    if not c.is_cluster_admin(cfg):
+        print("[FAIL] Admin permission required to kick a cluster member.", file=sys.stderr)
         return 1
 
     own = c.load_ownership(cfg)
@@ -861,6 +890,7 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         cur_cfg["cloud_prefix"] = ""
         cur_cfg["coordinator_url"] = ""
         cur_cfg["peers"] = {}
+        cur_cfg["admins"] = []
         cur_cfg["revoked_peers"] = []
         saved_cfg = c.save_cluster_config(cur_cfg)
         own_clr = c.load_ownership(saved_cfg)
@@ -880,4 +910,86 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         print(f"  - Unregistered from peers: {', '.join(notified)}")
     print("  - Cleared cluster secret & cloud tokens locally (Minecraft world/backups preserved).")
     print("  - Run 'uninstall.sh' (Linux) or 'uninstall.bat' (Windows) anytime if you also want to uninstall mcserver.")
+    return 0
+
+
+def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
+    """View or update cluster admin roles (promote/demote co-hosts)."""
+    c = _cli()
+    if not cfg.get("enabled"):
+        print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+    sub = str(rest[0]).strip().lower() if rest else "list"
+    admins = c.normalize_admins_list(cfg.get("admins"))
+    peers = dict(cfg.get("peers") or {})
+    my_id = str(cfg.get("node_id") or "").strip()
+
+    if sub in ("list", "ls", "show"):
+        print("\n========== CLUSTER ADMINS ==========")
+        if not admins:
+            print("  (Legacy open cluster — all paired members currently have admin access)")
+            print(f"  To lock down admin roles to this host, run: mcserver admin add {my_id}")
+        else:
+            for aid in admins:
+                tag = " [YOU]" if aid == my_id else ""
+                p_name = cfg.get("node_name") if aid == my_id else str((peers.get(aid) or {}).get("name") or aid)
+                print(f"  [ADMIN] {p_name} ({aid}){tag}")
+            co_hosts = [pid for pid in sorted(peers.keys()) if pid not in admins]
+            for pid in co_hosts:
+                p_name = str((peers.get(pid) or {}).get("name") or pid)
+                print(f"  [HOST ] {p_name} ({pid})")
+        return 0
+
+    if sub not in ("add", "promote", "remove", "demote") or len(rest) < 2 or not str(rest[1]).strip():
+        print("Usage: mcserver admin [list | add <node_id> | remove <node_id>]", file=sys.stderr)
+        return 2
+
+    if not c.is_cluster_admin(cfg):
+        print("[FAIL] Admin permission required to change cluster admin roles.", file=sys.stderr)
+        return 1
+
+    target_id = str(rest[1]).strip()
+    if not admins:
+        admins = [my_id]
+
+    if sub in ("add", "promote"):
+        if target_id != my_id and target_id not in peers:
+            print(f"[FAIL] Unknown peer '{target_id}'. Add or pair them first.", file=sys.stderr)
+            return 1
+        if target_id in admins:
+            print(f"[INFO] '{target_id}' is already a cluster admin.")
+            return 0
+        new_admins = admins + [target_id]
+    else:
+        if target_id not in admins:
+            print(f"[INFO] '{target_id}' is not an admin.")
+            return 0
+        if len(admins) <= 1:
+            print("[FAIL] Cannot remove the last remaining cluster admin.", file=sys.stderr)
+            return 1
+        new_admins = [a for a in admins if a != target_id]
+
+    with c.cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = c.load_cluster_config()
+        cur_cfg["admins"] = new_admins
+        c.save_cluster_config(cur_cfg)
+
+    if c.cloud_configured(cfg):
+        ok_ca, msg_ca, _ = c.set_cloud_admins(cfg, new_admins)
+        if not ok_ca:
+            print(f"[WARN] Local admins updated, but Cloud update failed: {msg_ca}")
+
+    secret = str(cfg.get("cluster_secret") or "")
+    peer_list = sorted(peers.keys())
+    if secret and peer_list:
+        res_p = _post_to_peers_parallel(cfg, secret, peer_list, "/v1/cluster/admins-sync", {"admins": new_admins})
+        ok_peers = [pid for pid, ok_r, _ in res_p if ok_r]
+        off_peers = [pid for pid, ok_r, _ in res_p if not ok_r]
+        if ok_peers:
+            print(f"  - Synced admin list to online peers: {', '.join(ok_peers)}")
+        if off_peers:
+            print(f"  - Offline peers will sync automatically when Cloud/peer reconnects: {', '.join(off_peers)}")
+
+    verb = "Promoted" if sub in ("add", "promote") else "Demoted"
+    print(f"[ OK ] {verb} '{target_id}'. Current admins: {', '.join(new_admins)}")
     return 0

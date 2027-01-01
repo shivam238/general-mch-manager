@@ -592,6 +592,7 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
             "node_id": cfg["node_id"],
             "node_name": cfg["node_name"],
             "os": cfg["os"],
+            "admins": [str(x).strip() for x in (cfg.get("admins") or []) if str(x).strip()],
             "ownership": own,
             "runtime": rt,
             "active_operation": get_active_operation(get_cluster_state_dir()),
@@ -696,6 +697,7 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             return True
 
         if path == "/v1/cluster/rotate-secret":
+            sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
             new_secret = str(body.get("new_secret") or "").strip()
             revoked_id = str(body.get("revoked_node_id") or "").strip()
             if len(new_secret) < 32:
@@ -706,17 +708,50 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                if cur_admins and sender not in cur_admins:
+                    _send_json(handler, {"ok": False, "msg": "Only a cluster admin can rotate cluster_secret"}, code=403)
+                    return True
                 cur_cfg["cluster_secret"] = new_secret
                 if revoked_id:
                     peers = dict(cur_cfg.get("peers") or {})
                     peers.pop(revoked_id, None)
                     cur_cfg["peers"] = peers
+                    if cur_admins:
+                        rem_admins = [a for a in cur_admins if a != revoked_id]
+                        if rem_admins:
+                            cur_cfg["admins"] = rem_admins
                     rev = list(cur_cfg.get("revoked_peers") or [])
                     if revoked_id not in rev:
                         rev.append(revoked_id)
                     cur_cfg["revoked_peers"] = rev
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "node_id": cfg["node_id"]})
+            return True
+
+        if path == "/v1/cluster/admins-sync":
+            sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            raw_admins = body.get("admins")
+            if not isinstance(raw_admins, list):
+                _send_json(handler, {"ok": False, "msg": "admins must be a list"}, code=400)
+                return True
+            clean_admins: list[str] = []
+            for item in raw_admins:
+                nid = str(item or "").strip()
+                if nid and nid not in clean_admins:
+                    clean_admins.append(nid)
+            if not clean_admins:
+                _send_json(handler, {"ok": False, "msg": "admins cannot be empty"}, code=400)
+                return True
+            with cluster_mutex(timeout_seconds=10.0):
+                cur_cfg = load_cluster_config()
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                if cur_admins and sender not in cur_admins:
+                    _send_json(handler, {"ok": False, "msg": "Only a cluster admin can update admin roles"}, code=403)
+                    return True
+                cur_cfg["admins"] = clean_admins
+                save_cluster_config(cur_cfg)
+            _send_json(handler, {"ok": True, "admins": clean_admins})
             return True
 
         if path == "/v1/cluster/peer-join":

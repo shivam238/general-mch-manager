@@ -57,6 +57,7 @@ from utils.cli_lifecycle import (
 from utils.cli_pairing import (
     _detect_local_endpoints,
     _post_signed_to_peer,
+    cmd_admin,
     cmd_kick,
     cmd_leave,
     cmd_pair_init,
@@ -89,6 +90,7 @@ from utils.cloud_sync import (
     release_cloud_reservation,
     remove_cloud_peer,
     reserve_cloud_start,
+    set_cloud_admins,
 )
 from utils.cluster_state import (
     CorruptStateError,
@@ -112,11 +114,13 @@ from utils.cluster_state import (
     get_active_profile_name,
     get_cluster_state_dir,
     get_or_create_local_token,
+    is_cluster_admin,
     is_console_allowed,
     list_server_profiles,
     load_cluster_config,
     load_ownership,
     merge_remote_peers,
+    normalize_admins_list,
     migrate_legacy_root_profile,
     peer_endpoints,
     profiles_root_dir,
@@ -586,6 +590,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         return cmd_kick(cfg, target, force=("--force" in rest))
     if cmd == "rotate-secret":
         return cmd_rotate_secret(cfg)
+    if cmd == "admin":
+        return cmd_admin(cfg, rest)
     if cmd == "leave":
         return cmd_leave(cfg, force_abandon=("--force-abandon" in rest))
     if cmd == "pair-join":
@@ -606,6 +612,9 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("--admin-key", default="")
         p.add_argument("--admin-secret", default="")
         ns = p.parse_args(rest)
+        if not ns.dry_run and cfg.get("enabled") and not is_cluster_admin(cfg):
+            print("[FAIL] Admin permission required for 'mcserver cloud-cleanup' (use '--dry-run' to preview).", file=sys.stderr)
+            return 1
         ok_c, msg_c, _ = cleanup_cloud_storage(
             cfg,
             keep_manifests=ns.keep,
@@ -624,6 +633,9 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if cmd == "recover":
+        if cfg.get("enabled") and not is_cluster_admin(cfg):
+            print("[FAIL] Admin permission required for 'mcserver recover'. Ask a cluster admin.", file=sys.stderr)
+            return 1
         ok, msg, _ = recover_ownership(cfg, confirm_peer_offline=("--confirm-peer-offline" in rest))
         print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1

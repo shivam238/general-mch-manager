@@ -3983,6 +3983,19 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 self.assertEqual(mc_cli.load_ownership(load_cluster_config()).get("owner_id"), "vm-linux")
                 self.assertIn("vm-linux", load_cluster_config().get("peers") or {})
 
+                # Non-admin paired friend cannot run pair-init until promoted to admin
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.2:7842"]),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                    mock.patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-init"]), 1)
+
+                # Once promoted to admin, bare `pair-init` preserves host peer & ownership
+                f_promoted = load_cluster_config()
+                f_promoted["admins"] = ["vm-linux", "friend-linux-abcd"]
+                save_cluster_config(f_promoted)
                 with (
                     mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
                     mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.2:7842"]),

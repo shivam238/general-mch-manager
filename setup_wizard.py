@@ -687,6 +687,14 @@ def _run_setup_wizard_impl(
         if isinstance(payload.get("all_peers"), dict):
             merge_remote_peers(cfg, payload["all_peers"], persist=False)
         cfg["peers"].pop(d_id, None)
+        from utils.cluster_state import normalize_admins_list
+        tok_admins = normalize_admins_list(payload.get("admins"))
+        if tok_admins:
+            cfg["admins"] = tok_admins
+        elif payload.get("initial_owner_id"):
+            cfg["admins"] = [str(payload["initial_owner_id"]).strip()]
+        elif (payload.get("peer") or {}).get("node_id"):
+            cfg["admins"] = [str(payload["peer"]["node_id"]).strip()]
         save_cluster_config(cfg)
         try:
             from utils.cluster_state import ensure_server_marker
@@ -956,8 +964,12 @@ def _run_setup_wizard_impl(
     cfg["max_ram"] = chosen_max
     if already_enabled_same_cluster:
         cfg["allow_console"] = bool(cfg.get("allow_console", False))
+        from utils.cluster_state import normalize_admins_list
+        if not normalize_admins_list(cfg.get("admins")):
+            cfg["admins"] = [d_id]
     else:
         cfg["allow_console"] = True  # Primary host keeps console enabled
+        cfg["admins"] = [d_id]
     cfg["invite_allow_console"] = invite_console
     cfg["portable_cli"] = True
     cfg["peers"] = dict(cfg.get("peers") or {})

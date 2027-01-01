@@ -8,7 +8,11 @@ MC="$LOCAL_BIN/mcserver"
 if [[ -x "$MC" ]]; then
     [[ -t 1 ]] && printf '\r\033[K\033[2mPassMyWorld: checking for updates...\033[0m'
     set +e
-    out="$("$MC" launch-check 2>/dev/null)"
+    if command -v timeout >/dev/null 2>&1; then
+        out="$(timeout 3 "$MC" launch-check 2>/dev/null)"
+    else
+        out="$("$MC" launch-check 2>/dev/null)"
+    fi
     rc=$?
     set -e
     [[ -t 1 ]] && printf '\r\033[K'

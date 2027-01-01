@@ -600,10 +600,34 @@ def load_cluster_config() -> dict[str, Any]:
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
         "portable_cli": bool(raw.get("portable_cli", False)),
         "peers": raw.get("peers") if isinstance(raw.get("peers"), dict) else {},
+        "admins": normalize_admins_list(raw.get("admins")),
         "revoked_peers": [str(x) for x in (raw.get("revoked_peers") or []) if str(x).strip()] if isinstance(raw.get("revoked_peers"), list) else [],
         "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {},
     }
     return cfg
+
+
+def normalize_admins_list(raw_admins: Any) -> list[str]:
+    """Return deduplicated non-empty admin node_id list preserving order."""
+    if not isinstance(raw_admins, list):
+        return []
+    out: list[str] = []
+    for item in raw_admins:
+        nid = str(item or "").strip()
+        if nid and nid not in out:
+            out.append(nid)
+    return out
+
+
+def is_cluster_admin(cfg: dict[str, Any], node_id: str | None = None) -> bool:
+    """True when node_id is an admin of this cluster (legacy clusters without 'admins' stay open)."""
+    if not cfg.get("enabled"):
+        return True
+    admins = normalize_admins_list(cfg.get("admins"))
+    if not admins:
+        return True
+    nid = str(node_id or cfg.get("node_id") or "").strip()
+    return bool(nid and nid in admins)
 
 
 def save_cluster_config(cfg: dict[str, Any]) -> dict[str, Any]:

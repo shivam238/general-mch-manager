@@ -22,7 +22,7 @@ try:
 except ImportError:
     requests = None
 
-from utils.cluster_state import merge_remote_peers, sign_cluster_headers
+from utils.cluster_state import load_cluster_config, merge_remote_peers, normalize_admins_list, save_cluster_config, sign_cluster_headers
 from utils import s3_client
 from utils.sync_manifest import (
     apply_staged_sync,
@@ -169,8 +169,20 @@ def _local_node_meta(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> None:
-    if isinstance(state, dict) and isinstance(state.get("peers"), dict):
+    if not isinstance(state, dict):
+        return
+    if isinstance(state.get("peers"), dict):
         merge_remote_peers(cfg, state["peers"], persist=True)
+    remote_admins = normalize_admins_list(state.get("admins"))
+    if remote_admins and remote_admins != normalize_admins_list(cfg.get("admins")):
+        try:
+            cur = load_cluster_config()
+            if remote_admins != normalize_admins_list(cur.get("admins")):
+                cur["admins"] = remote_admins
+                save_cluster_config(cur)
+            cfg["admins"] = remote_admins
+        except Exception:
+            pass
 
 
 def fetch_cloud_state(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -460,17 +472,21 @@ def register_cloud_peer(
     os_name: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
     meta = _local_node_meta(cfg)
+    payload: dict[str, Any] = {
+        "node_id": node_id or cfg["node_id"],
+        "node_name": node_name or cfg["node_name"],
+        "endpoints": meta["endpoints"] if endpoints is None else list(endpoints),
+        "port": int(port or meta["port"]),
+        "os": os_name or meta["os"],
+    }
+    admins = normalize_admins_list(cfg.get("admins"))
+    if admins:
+        payload["admins"] = admins
     ok, code, data = _do_request(
         cfg,
         "POST",
         "register-peer",
-        payload={
-            "node_id": node_id or cfg["node_id"],
-            "node_name": node_name or cfg["node_name"],
-            "endpoints": meta["endpoints"] if endpoints is None else list(endpoints),
-            "port": int(port or meta["port"]),
-            "os": os_name or meta["os"],
-        },
+        payload=payload,
         timeout=8.0,
     )
     st = dict(data.get("state") or {})
@@ -483,10 +499,24 @@ def remove_cloud_peer(cfg: dict[str, Any], node_id: str) -> tuple[bool, str, dic
         cfg,
         "POST",
         "remove-peer",
-        payload={"node_id": str(node_id).strip()},
+        payload={"node_id": str(node_id).strip(), "requester_id": str(cfg.get("node_id") or "").strip()},
         timeout=8.0,
     )
     st = dict(data.get("state") or {})
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def set_cloud_admins(cfg: dict[str, Any], admins: list[str]) -> tuple[bool, str, dict[str, Any]]:
+    clean = normalize_admins_list(admins)
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "set-admins",
+        payload={"requester_id": str(cfg.get("node_id") or "").strip(), "admins": clean},
+        timeout=8.0,
+    )
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
     return ok, str(data.get("msg") or f"HTTP {code}"), st
 
 

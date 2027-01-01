@@ -136,6 +136,7 @@ export class ClusterLockDO extends DurableObject {
       active_providers: [],
       joining_addresses: {},
       pending_start: null,
+      admins: [],
       peers: {},
       updated_at_utc: new Date().toISOString(),
       history: [],
@@ -450,17 +451,45 @@ export class ClusterLockDO extends DurableObject {
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
       const nodeName = String(body.node_name || nodeId).trim();
       this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "");
+      if (Array.isArray(body.admins) && (!Array.isArray(state.admins) || state.admins.length === 0)) {
+        const cleanAdmins = [...new Set(body.admins.map((x) => String(x || "").trim()).filter(Boolean))];
+        if (cleanAdmins.length > 0) state.admins = cleanAdmins;
+      }
       const saved = this._saveState(state, "peer_registered", `id=${nodeId}`);
       return jsonResp({ ok: true, state: saved });
     }
 
     if (action === "remove-peer") {
       const nodeId = String(body.node_id || "").trim();
+      const reqId = String(body.requester_id || "").trim();
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (Array.isArray(state.admins) && state.admins.length > 0 && reqId && reqId !== nodeId && !state.admins.includes(reqId)) {
+        return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      }
       if (state.peers && typeof state.peers === "object") {
         delete state.peers[nodeId];
       }
+      if (Array.isArray(state.admins) && state.admins.length > 1) {
+        const remAdmins = state.admins.filter((a) => a !== nodeId);
+        if (remAdmins.length > 0) state.admins = remAdmins;
+      }
       const saved = this._saveState(state, "peer_removed", `id=${nodeId}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "set-admins") {
+      const reqId = String(body.requester_id || "").trim();
+      if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+      if (Array.isArray(state.admins) && state.admins.length > 0 && !state.admins.includes(reqId)) {
+        return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      }
+      const rawAdmins = Array.isArray(body.admins) ? body.admins : [];
+      const cleanAdmins = [...new Set(rawAdmins.map((x) => String(x || "").trim()).filter(Boolean))];
+      if (cleanAdmins.length === 0) {
+        return jsonResp({ ok: false, msg: "admins must be a non-empty list" }, 400);
+      }
+      state.admins = cleanAdmins;
+      const saved = this._saveState(state, "admins_updated", `by=${reqId} admins=${cleanAdmins.join(",")}`);
       return jsonResp({ ok: true, state: saved });
     }
 
