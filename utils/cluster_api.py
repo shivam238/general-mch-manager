@@ -61,7 +61,8 @@ def _sanitize_console_cmd_for_history(cmd: str, max_len: int = 80) -> str:
     if not cleaned:
         return ""
     first_tok = cleaned.split(None, 1)[0]
-    if first_tok.lstrip("/").lower() in _SENSITIVE_CONSOLE_CMDS:
+    verb = first_tok.lstrip("/").lower().split(":")[-1]
+    if verb in _SENSITIVE_CONSOLE_CMDS:
         return f"{first_tok} [redacted]"
     if len(cleaned) > max_len:
         return cleaned[: max_len - 1] + "…"
@@ -667,7 +668,8 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
             return True
 
         if path.startswith("/v1/local/console/logs"):
-            if not (is_console_allowed(cfg) or str(cfg.get("console_mode") or "").strip().lower() == "restricted"):
+            c_mode = str(cfg.get("console_mode") or "").strip().lower()
+            if c_mode == "disabled" or not (is_console_allowed(cfg) or c_mode == "restricted"):
                 _send_json(handler, {"ok": False, "msg": "Console access is disabled on this host."}, code=403)
                 return True
             from urllib.parse import parse_qs, urlparse

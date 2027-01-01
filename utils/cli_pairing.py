@@ -1108,9 +1108,10 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
 
     verb = "Promoted" if sub in ("add", "promote") else "Demoted"
     try:
-        own_h = c.load_ownership(cfg)
-        c.append_history(own_h, "admins_updated", f"{verb.lower()}={target_id} by={my_id}")
-        c.save_ownership(own_h)
+        with c.cluster_mutex(timeout_seconds=5.0):
+            own_h = c.load_ownership(cfg)
+            c.append_history(own_h, "admins_updated", f"{verb.lower()}={target_id} by={my_id}")
+            c.save_ownership(own_h)
     except Exception:
         pass
     print(f"[ OK ] {verb} '{target_id}'. Owner: {owner_id} | Admins: {', '.join(new_admins)}")
@@ -1155,6 +1156,8 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
 
     prev_owner = str(cfg.get("cluster_owner") or "").strip()
     prev_admins = c.normalize_admins_list(cfg.get("admins"))
+    prev_perms = c.normalize_member_permissions(cfg.get("member_permissions"))
+    prev_signed_policy = dict(cfg.get("signed_policy")) if isinstance(cfg.get("signed_policy"), dict) else {}
     new_admins = list(prev_admins) if prev_admins else ([my_id] if my_id else [])
     if target_id not in new_admins:
         new_admins.append(target_id)
@@ -1163,6 +1166,8 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
 
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()
+        prev_perms = c.normalize_member_permissions(cur_cfg.get("member_permissions"))
+        prev_signed_policy = dict(cur_cfg.get("signed_policy")) if isinstance(cur_cfg.get("signed_policy"), dict) else {}
         cur_cfg["cluster_owner"] = target_id
         cur_cfg["admins"] = new_admins
         cur_perms = c.normalize_member_permissions(cur_cfg.get("member_permissions"))
@@ -1180,6 +1185,8 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
                     rev_cfg = c.load_cluster_config()
                     rev_cfg["cluster_owner"] = prev_owner
                     rev_cfg["admins"] = prev_admins
+                    rev_cfg["member_permissions"] = prev_perms
+                    rev_cfg["signed_policy"] = prev_signed_policy
                     c.save_cluster_config(rev_cfg)
                 print(f"[FAIL] Cloud coordinator rejected owner transfer: {msg_co}", file=sys.stderr)
                 return 1
@@ -1203,9 +1210,10 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
             print(f"  - Offline peers will sync when Cloud/peer reconnects: {', '.join(off_peers)}")
 
     try:
-        own_h = c.load_ownership(cfg)
-        c.append_history(own_h, "owner_transferred", f"from={my_id} to={target_id}")
-        c.save_ownership(own_h)
+        with c.cluster_mutex(timeout_seconds=5.0):
+            own_h = c.load_ownership(cfg)
+            c.append_history(own_h, "owner_transferred", f"from={my_id} to={target_id}")
+            c.save_ownership(own_h)
     except Exception:
         pass
     print(f"[ OK ] Transferred Cluster Owner to '{target_id}'.")
@@ -1335,9 +1343,10 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
 
     eff = c.get_member_permissions(c.load_cluster_config(), target_id)
     try:
-        own_h = c.load_ownership(cfg)
-        c.append_history(own_h, "permissions_updated", f"target={target_id} by={my_id}")
-        c.save_ownership(own_h)
+        with c.cluster_mutex(timeout_seconds=5.0):
+            own_h = c.load_ownership(cfg)
+            c.append_history(own_h, "permissions_updated", f"target={target_id} by={my_id}")
+            c.save_ownership(own_h)
     except Exception:
         pass
     print(f"[ OK ] Updated permissions for '{target_id}': " + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in eff.items()))

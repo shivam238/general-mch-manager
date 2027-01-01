@@ -352,6 +352,13 @@ def test_restricted_console_allowlist_blocks_op_and_allows_list_say(tmp_path: Pa
         assert is_console_command_allowed(cfg_rest, good)[0], good
     for bad in ("op friend", "/op friend", "minecraft:op friend", "deop owner", "stop", "ban x", "list; op x", "say hi && stop", "say hi | id"):
         assert not is_console_command_allowed(cfg_rest, bad)[0], bad
+    # Policy console_mode="restricted" / "disabled" must override allow_console=True (Linux default)
+    cfg_rest_linux = {"allow_console": True, "console_mode": "restricted", "console_allowlist": ["list", "say"]}
+    assert is_console_command_allowed(cfg_rest_linux, "list")[0]
+    assert not is_console_command_allowed(cfg_rest_linux, "op attacker")[0]
+    cfg_dis_linux = {"allow_console": True, "console_mode": "disabled"}
+    assert not is_console_command_allowed(cfg_dis_linux, "list")[0]
+    assert not is_console_command_allowed(cfg_dis_linux, "stop")[0]
     assert normalize_console_command("minecraft:say hi")[1] == "say"
 
     # Live mc_agent.py HTTP enforcement check
@@ -465,6 +472,8 @@ def test_console_and_backup_history_logging_and_redaction(tmp_path: Path, monkey
     from utils import cluster_api, cluster_state
 
     assert cluster_api._sanitize_console_cmd_for_history("/login supersecret123") == "/login [redacted]"
+    assert cluster_api._sanitize_console_cmd_for_history("/authme:login MySuperSecret99") == "/authme:login [redacted]"
+    assert cluster_api._sanitize_console_cmd_for_history("essentials:register pw1 pw1") == "essentials:register [redacted]"
     assert cluster_api._sanitize_console_cmd_for_history("register pw1 pw1") == "register [redacted]"
     assert cluster_api._sanitize_console_cmd_for_history("op bob") == "op bob"
     long_cmd = "say " + ("a" * 120)
@@ -550,3 +559,35 @@ def test_console_and_backup_history_logging_and_redaction(tmp_path: Path, monkey
     ], 10)
     assert "[2027-01-01 11:19:24Z]" in fmt[0]
     assert "[2027-01-01 12:00:00Z]" in fmt[1]
+
+    # cmd_owner rollback on Cloud 403 must preserve member_permissions and signed_policy
+    from unittest import mock
+    cfg_own_rb = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "owner-a",
+        "cluster_owner": "owner-a",
+        "admins": ["owner-a"],
+        "peers": {"peer-b": {"name": "Peer B"}},
+        "member_permissions": {"peer-b": {"can_host": True, "can_backup": False}},
+        "signed_policy": {"policy_revision": 7, "signature": "sig-keep"},
+        "cloud_coordinator_url": "https://coord.invalid",
+    }
+    cluster_state.save_cluster_config(cfg_own_rb)
+    import mc_cli
+    with mock.patch.object(mc_cli, "cloud_configured", return_value=True), \
+         mock.patch.object(mc_cli, "set_cloud_owner", return_value=(False, "HTTP 403 Only Owner", {})):
+        rc_rb = cli_pairing.cmd_owner(cfg_own_rb, ["transfer", "peer-b", "--yes"])
+    assert rc_rb == 1
+    after_rb = cluster_state.load_cluster_config()
+    assert after_rb["cluster_owner"] == "owner-a"
+    assert after_rb["member_permissions"]["peer-b"]["can_backup"] is False
+    assert after_rb["signed_policy"]["policy_revision"] == 7
+    assert after_rb["signed_policy"]["signature"] == "sig-keep"
+
+    # /v1/local/console/logs must deny access when console_mode="disabled" even if allow_console=True
+    cfg_dis = dict(cfg, allow_console=True, console_mode="disabled")
+    cluster_state.save_cluster_config(cfg_dis)
+    h_logs = FakeHandler({})
+    assert cluster_api.handle_cluster_get(h_logs, "/v1/local/console/logs", FakeServer())
+    assert h_logs.resp[0] == 403

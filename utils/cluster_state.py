@@ -453,13 +453,13 @@ def normalize_console_command(cmd: str) -> tuple[bool, str, str]:
 
 
 def is_console_command_allowed(cfg: dict[str, Any], cmd: str) -> tuple[bool, str]:
-    """Check whether cmd is permitted under full or restricted console policy."""
+    """Check whether cmd is permitted under full, restricted, or disabled console policy."""
     ok_fmt, verb, _clean = normalize_console_command(cmd)
     if not ok_fmt:
         return False, "Invalid command or disallowed shell/chaining characters"
-    if is_console_allowed(cfg):
-        return True, "OK"
     mode = str(cfg.get("console_mode") or "").strip().lower()
+    if mode == "disabled":
+        return False, "Console access is disabled by cluster policy."
     if mode == "restricted":
         raw_allow = cfg.get("console_allowlist")
         if isinstance(raw_allow, list) and raw_allow:
@@ -469,6 +469,8 @@ def is_console_command_allowed(cfg: dict[str, Any], cmd: str) -> tuple[bool, str
         if verb in allowed:
             return True, "OK"
         return False, f"Command '{verb}' is denied in restricted console mode (allowed: {', '.join(sorted(allowed))})."
+    if is_console_allowed(cfg):
+        return True, "OK"
     return False, "Console access is disabled on this host."
 
 
