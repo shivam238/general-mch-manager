@@ -27,6 +27,161 @@ TAR_EXCLUDE_TOP = {"cache", "logs", "libraries", "versions", ".paper", ".fabric"
 TAR_EXCLUDE_PREFIXES = (".mc-sync-staging", ".mc-sync-rollback", ".mc-backup-", ".mcserver-backup-", ".mcserver-restore-", ".mc-host-shared")
 BACKUP_METADATA_FILES = {BACKUP_MANIFEST_NAME, DIFF_MANIFEST_NAME, DELTA_MANIFEST_NAME}
 
+DEFAULT_MAX_ARCHIVE_FILES = 100_000
+DEFAULT_MAX_ARCHIVE_FILE_BYTES = 8 * 1024 * 1024 * 1024
+DEFAULT_MAX_ARCHIVE_TOTAL_BYTES = 32 * 1024 * 1024 * 1024
+DEFAULT_MAX_ARCHIVE_RATIO = 200.0
+_RATIO_CHECK_MIN_BYTES = 10 * 1024 * 1024
+_EXTRACT_CHUNK_BYTES = 1024 * 1024
+
+
+def _env_pos_int(name: str, default: int) -> int:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 1 else default
+    except ValueError:
+        return default
+
+
+def _env_pos_float(name: str, default: float) -> float:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if (val == val and val >= 1.0 and val != float("inf")) else default
+    except ValueError:
+        return default
+
+
+def _get_archive_limits() -> dict[str, Any]:
+    return {
+        "max_files": _env_pos_int("PMW_MAX_ARCHIVE_FILES", DEFAULT_MAX_ARCHIVE_FILES),
+        "max_file_bytes": _env_pos_int("PMW_MAX_ARCHIVE_FILE_BYTES", DEFAULT_MAX_ARCHIVE_FILE_BYTES),
+        "max_total_bytes": _env_pos_int("PMW_MAX_ARCHIVE_TOTAL_BYTES", DEFAULT_MAX_ARCHIVE_TOTAL_BYTES),
+        "max_ratio": _env_pos_float("PMW_MAX_ARCHIVE_RATIO", DEFAULT_MAX_ARCHIVE_RATIO),
+        "ratio_min_bytes": _env_pos_int("PMW_RATIO_CHECK_MIN_BYTES", _RATIO_CHECK_MIN_BYTES),
+    }
+
+
+def _check_ratio_limit(total_bytes: int, archive_size: int, limits: dict[str, Any], label: str) -> None:
+    if archive_size > 0 and total_bytes >= limits["ratio_min_bytes"]:
+        ratio = total_bytes / float(archive_size)
+        if ratio > limits["max_ratio"]:
+            raise ValueError(
+                f"Archive decompression ratio limit exceeded in {label} "
+                f"({ratio:.1f}x > {limits['max_ratio']:.1f}x)"
+            )
+
+
+def _safe_extract_tar_members(
+    tf: tarfile.TarFile,
+    stage_dir: Path,
+    members: list[tarfile.TarInfo],
+    *,
+    archive_size: int,
+) -> None:
+    limits = _get_archive_limits()
+    if len(members) > limits["max_files"]:
+        raise ValueError(f"Archive exceeds maximum entry count ({len(members)} > {limits['max_files']})")
+    stage_root = stage_dir.resolve()
+    stage_root.mkdir(parents=True, exist_ok=True)
+    header_total = 0
+    for member in members:
+        if member.size < 0:
+            raise ValueError(f"Negative file size in archive member: {member.name}")
+        if member.size > limits["max_file_bytes"]:
+            raise ValueError(f"Archive member exceeds max single-file size: {member.name} ({member.size} bytes)")
+        header_total += member.size
+        if header_total > limits["max_total_bytes"]:
+            raise ValueError(f"Archive exceeds max total extracted size ({header_total} > {limits['max_total_bytes']})")
+    _check_ratio_limit(header_total, archive_size, limits, "tar")
+
+    written_total = 0
+    for member in members:
+        rel_clean = str(member.name)
+        while rel_clean.startswith("./"):
+            rel_clean = rel_clean[2:]
+        if not rel_clean or rel_clean == ".":
+            continue
+        dest = (stage_root / rel_clean).resolve()
+        if dest != stage_root and stage_root not in dest.parents:
+            raise ValueError(f"Unsafe extracted target path: {member.name}")
+        if member.isdir():
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        if not member.isreg():
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src_fh = tf.extractfile(member)
+        if src_fh is None:
+            continue
+        file_written = 0
+        with src_fh, open(dest, "wb") as out_fh:
+            while True:
+                chunk = src_fh.read(_EXTRACT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                file_written += len(chunk)
+                written_total += len(chunk)
+                if file_written > limits["max_file_bytes"]:
+                    raise ValueError(f"Extracted file exceeded max single-file quota: {member.name}")
+                if written_total > limits["max_total_bytes"]:
+                    raise ValueError(f"Extracted archive exceeded max total quota ({limits['max_total_bytes']} bytes)")
+                _check_ratio_limit(written_total, archive_size, limits, "tar")
+                out_fh.write(chunk)
+
+
+def _safe_extract_zip_members(
+    zf: zipfile.ZipFile,
+    stage_dir: Path,
+    infos: list[zipfile.ZipInfo],
+    *,
+    archive_size: int,
+) -> None:
+    limits = _get_archive_limits()
+    if len(infos) > limits["max_files"]:
+        raise ValueError(f"ZIP archive exceeds maximum entry count ({len(infos)} > {limits['max_files']})")
+    stage_root = stage_dir.resolve()
+    stage_root.mkdir(parents=True, exist_ok=True)
+    header_total = 0
+    for info in infos:
+        if info.file_size < 0:
+            raise ValueError(f"Negative file size in ZIP member: {info.filename}")
+        if info.file_size > limits["max_file_bytes"]:
+            raise ValueError(f"ZIP member exceeds max single-file size: {info.filename} ({info.file_size} bytes)")
+        header_total += info.file_size
+        if header_total > limits["max_total_bytes"]:
+            raise ValueError(f"ZIP archive exceeds max total extracted size ({header_total} > {limits['max_total_bytes']})")
+    _check_ratio_limit(header_total, archive_size, limits, "zip")
+
+    written_total = 0
+    for info in infos:
+        dest = (stage_root / info.filename).resolve()
+        if dest != stage_root and stage_root not in dest.parents:
+            raise ValueError(f"Unsafe ZIP target path: {info.filename}")
+        if info.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        file_written = 0
+        with zf.open(info, "r") as src_fh, open(dest, "wb") as out_fh:
+            while True:
+                chunk = src_fh.read(_EXTRACT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                file_written += len(chunk)
+                written_total += len(chunk)
+                if file_written > limits["max_file_bytes"]:
+                    raise ValueError(f"Extracted ZIP file exceeded max single-file quota: {info.filename}")
+                if written_total > limits["max_total_bytes"]:
+                    raise ValueError(f"Extracted ZIP archive exceeded max total quota ({limits['max_total_bytes']} bytes)")
+                _check_ratio_limit(written_total, archive_size, limits, "zip")
+                out_fh.write(chunk)
+
 
 def _world_dir_names_for_server(root: Path) -> set[str]:
     level_name = "world"
@@ -1294,7 +1449,7 @@ def restore_delta_backup(
         with tarfile.open(archive, "r:gz") as tf:
             for member in tf.getmembers():
                 rel = Path(member.name)
-                if rel.is_absolute() or ".." in rel.parts:
+                if rel.is_absolute() or ".." in rel.parts or "\\" in member.name or ":" in member.name:
                     raise ValueError(f"Unsafe path in delta archive: {member.name}")
                 if member.issym() or member.islnk():
                     raise ValueError(f"Refusing link member in delta archive: {member.name}")
@@ -1302,7 +1457,11 @@ def restore_delta_backup(
                 if clean_posix == DELTA_MANIFEST_NAME:
                     fh = tf.extractfile(member)
                     if fh is not None:
-                        meta = json.loads(fh.read().decode("utf-8"))
+                        max_meta = 32 * 1024 * 1024
+                        raw_meta = fh.read(max_meta + 1)
+                        if len(raw_meta) > max_meta:
+                            raise ValueError("Delta manifest exceeds maximum allowed size (32 MiB)")
+                        meta = json.loads(raw_meta.decode("utf-8"))
                 elif member.isfile():
                     safe_members.append(member)
 
@@ -1335,10 +1494,8 @@ def restore_delta_backup(
 
             if progress_cb is not None:
                 progress_cb(35, f"Extracting {len(safe_members)} delta file(s)...")
-            try:
-                tf.extractall(stage_dir, members=safe_members, filter="data")
-            except TypeError:
-                tf.extractall(stage_dir, members=safe_members)
+            arc_sz = archive.stat().st_size if archive.is_file() else 0
+            _safe_extract_tar_members(tf, stage_dir, safe_members, archive_size=arc_sz)
 
         for rel_str in backed_up_files:
             rel_p = _validate_rel_posix(rel_str)
@@ -1437,18 +1594,18 @@ def _extract_tar_to_stage(archive: Path, stage_dir: Path) -> None:
         safe_members: list[tarfile.TarInfo] = []
         for member in tf.getmembers():
             rel = Path(member.name)
-            if rel.is_absolute() or ".." in rel.parts:
+            if rel.is_absolute() or ".." in rel.parts or "\\" in member.name or ":" in member.name:
                 raise ValueError(f"Unsafe path in backup archive: {member.name}")
             if member.issym() or member.islnk():
                 raise ValueError(f"Refusing link member in archive: {member.name}")
+            if not (member.isreg() or member.isdir()):
+                raise ValueError(f"Refusing special file member in archive: {member.name}")
             clean_posix = _strip_dot_slash(member.name)
             if clean_posix in BACKUP_METADATA_FILES:
                 continue
             safe_members.append(member)
-        try:
-            tf.extractall(stage_dir, members=safe_members, filter="data")
-        except TypeError:
-            tf.extractall(stage_dir, members=safe_members)
+        arc_sz = archive.stat().st_size if archive.is_file() else 0
+        _safe_extract_tar_members(tf, stage_dir, safe_members, archive_size=arc_sz)
 
 
 def _supersede_sync_journals(server_path: Path) -> None:
@@ -1865,7 +2022,7 @@ def restore_backup(
             stage_resolved = stage_root.resolve()
             for info in world_infos:
                 rel_name = info.filename
-                if rel_name.startswith("/") or "\\" in rel_name or ".." in Path(rel_name).parts:
+                if rel_name.startswith("/") or "\\" in rel_name or ":" in rel_name or ".." in Path(rel_name).parts:
                     return False
                 # Reject Unix symlinks inside zip archives (external_attr upper 16 bits == S_IFLNK 0120000)
                 if ((info.external_attr >> 16) & 0o170000) == 0o120000:
@@ -1876,7 +2033,8 @@ def restore_backup(
 
             stage_root.mkdir(parents=True, exist_ok=True)
             cb(40, "Extracting backup to staging...")
-            zf.extractall(stage_root, members=[info.filename for info in world_infos])
+            zip_sz = p.stat().st_size if p.is_file() else 0
+            _safe_extract_zip_members(zf, stage_root, world_infos, archive_size=zip_sz)
 
         present_worlds = [w for w in world_dirs if (stage_root / w).is_dir()]
         if not present_worlds:

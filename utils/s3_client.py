@@ -19,7 +19,7 @@ _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _TRANSIENT_S3_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 _SECRET_QUERY_RE = re.compile(
-    r"([?&](?:sv|ss|srt|sp|se|st|spr|sr|sig|skoid|sktid|skt|ske|sks|skv|"
+    r"((?:^|[?&])(?:sv|ss|srt|sp|se|st|spr|sr|sig|skoid|sktid|skt|ske|sks|skv|"
     r"X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|token)=)[^&\s\"'<>]+",
     re.IGNORECASE,
 )
@@ -28,7 +28,7 @@ _SECRET_XML_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _SECRET_CRED_RE = re.compile(r"(Credential=)[^/,\s\"']+(/[^,\s\"']*)", re.IGNORECASE)
-_SECRET_AUTH_RE = re.compile(r"(Authorization\s*:\s*)[^\r\n]+", re.IGNORECASE)
+_SECRET_AUTH_RE = re.compile(r"((?:Authorization|X-MC-Cluster-Sig|X-MC-Node-Sig)\s*:\s*)[^\r\n]+", re.IGNORECASE)
 
 
 def redact_cloud_secrets(text: Any) -> str:

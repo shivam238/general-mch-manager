@@ -426,7 +426,7 @@ def utc_now_iso() -> str:
 
 
 DEFAULT_RESTRICTED_CONSOLE_COMMANDS = ("list", "say")
-_CONSOLE_CHAIN_RE = re.compile(r"[;\r\n\0|`]|&&|\|\||\$\(")
+_CONSOLE_CHAIN_RE = re.compile(r"[;\r\n\0|`]|&&|\|\||\$\(|[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 
 def is_console_allowed(cfg: dict[str, Any]) -> bool:
@@ -438,7 +438,9 @@ def is_console_allowed(cfg: dict[str, Any]) -> bool:
 
 def normalize_console_command(cmd: str) -> tuple[bool, str, str]:
     """Validate and normalize a Minecraft console command, returning (ok, base_verb, clean_cmd)."""
-    raw = str(cmd or "").strip()
+    if not isinstance(cmd, str):
+        return False, "", ""
+    raw = cmd.strip()
     if not raw or len(raw) > 300 or _CONSOLE_CHAIN_RE.search(raw):
         return False, "", ""
     clean = raw.lstrip("/").strip()
@@ -913,20 +915,27 @@ MAX_OWNERSHIP_HISTORY = 100
 def save_ownership(ownership: dict[str, Any]) -> dict[str, Any]:
     out = dict(ownership)
     out["updated_at_utc"] = utc_now_iso()
-    hist = list(out.get("history") or [])
+    raw_hist = out.get("history")
+    hist = list(raw_hist) if isinstance(raw_hist, list) else []
     if len(hist) > MAX_OWNERSHIP_HISTORY:
-        out["history"] = hist[-MAX_OWNERSHIP_HISTORY:]
+        hist = hist[-MAX_OWNERSHIP_HISTORY:]
+    out["history"] = hist
     _atomic_write_json(cluster_ownership_path(), out)
     return out
 
 
 def append_history(ownership: dict[str, Any], event: str, detail: str = "") -> None:
-    hist = list(ownership.get("history") or [])
+    raw_hist = ownership.get("history")
+    hist = list(raw_hist) if isinstance(raw_hist, list) else []
+    try:
+        ep = int(ownership.get("epoch") or 0)
+    except (TypeError, ValueError):
+        ep = 0
     hist.append({
         "at": utc_now_iso(),
         "event": event,
-        "epoch": int(ownership.get("epoch", 0)),
-        "owner_id": ownership.get("owner_id", ""),
+        "epoch": ep,
+        "owner_id": str(ownership.get("owner_id") or ""),
         "detail": detail,
     })
     ownership["history"] = hist[-MAX_OWNERSHIP_HISTORY:]
@@ -1192,12 +1201,16 @@ def verify_permission_policy(
     exp_pk = str(expected_owner_pubkey or "").strip()
     if not exp_pk or pol_pk != exp_pk:
         return False, "Permission policy owner_public_key mismatch"
-    try:
-        rev = int(policy.get("policy_revision") or 0)
-        issued = int(policy.get("issued_at") or 0)
-        expires = int(policy.get("expires_at") or 0)
-    except (TypeError, ValueError):
+    raw_rev = policy.get("policy_revision")
+    raw_iss = policy.get("issued_at")
+    raw_exp = policy.get("expires_at")
+    if (
+        not isinstance(raw_rev, int) or isinstance(raw_rev, bool)
+        or not isinstance(raw_iss, int) or isinstance(raw_iss, bool)
+        or not isinstance(raw_exp, int) or isinstance(raw_exp, bool)
+    ):
         return False, "Malformed policy revision or timestamps"
+    rev, issued, expires = raw_rev, raw_iss, raw_exp
     if rev < 1 or rev < int(min_revision):
         return False, f"Stale or rolled-back policy revision ({rev} < {min_revision})"
     now_ts = int(now if now is not None else time.time())

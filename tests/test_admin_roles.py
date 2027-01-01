@@ -686,6 +686,11 @@ console.log("PART1_OK");
             **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/register-peer", w_body_reg),
             **sign_worker_headers("alex", "register-peer", w_body_reg, ed25519_seed=sk_alex),
         }
+        w_body_reg_sam = json.dumps({"node_id": "sam", "node_name": "Sam", "public_key": pk_sam_b64}).encode("utf-8")
+        w_hdrs_reg_sam = {
+            **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/register-peer", w_body_reg_sam),
+            **sign_worker_headers("sam", "register-peer", w_body_reg_sam, ed25519_seed=sk_sam),
+        }
         w_body_xfer = json.dumps({"requester_id": "alex", "new_owner": "sam"}).encode("utf-8")
         w_hdrs_xfer_bad = {
             **sign_cluster_headers(shared_secret, "POST", "/v1/cluster/c1/transfer-owner", w_body_xfer),
@@ -721,6 +726,8 @@ console.log("PART1_OK");
             "shared_secret": shared_secret,
             "w_body_reg": w_body_reg.decode("utf-8"),
             "w_hdrs_reg": w_hdrs_reg,
+            "w_body_reg_sam": w_body_reg_sam.decode("utf-8"),
+            "w_hdrs_reg_sam": w_hdrs_reg_sam,
             "w_body_xfer": w_body_xfer.decode("utf-8"),
             "w_hdrs_xfer_bad": w_hdrs_xfer_bad,
             "w_hdrs_xfer_ok": w_hdrs_xfer_ok,
@@ -782,6 +789,8 @@ const env2 = {{
 }};
 let wr = await workerDefault.fetch(new Request("https://worker.test/v1/cluster/c1/register-peer", {{ method: "POST", body: tc.w_body_reg, headers: tc.w_hdrs_reg }}), env2);
 if (wr.status !== 200) throw new Error("outer worker reg failed " + wr.status);
+wr = await workerDefault.fetch(new Request("https://worker.test/v1/cluster/c1/register-peer", {{ method: "POST", body: tc.w_body_reg_sam, headers: tc.w_hdrs_reg_sam }}), env2);
+if (wr.status !== 200) throw new Error("outer worker reg sam failed " + wr.status);
 wr = await workerDefault.fetch(new Request("https://worker.test/v1/cluster/c1/transfer-owner", {{ method: "POST", body: tc.w_body_xfer, headers: tc.w_hdrs_xfer_bad }}), env2);
 if (wr.status !== 403) throw new Error("expected 403 forwarded spoof through outer worker got " + wr.status);
 wr = await workerDefault.fetch(new Request("https://worker.test/v1/cluster/c1/transfer-owner", {{ method: "POST", body: tc.w_body_xfer, headers: tc.w_hdrs_xfer_ok }}), env2);

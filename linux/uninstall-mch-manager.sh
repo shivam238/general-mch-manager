@@ -148,10 +148,11 @@ PY
         return 1
     fi
 
-    local pt
+    local pt ss_out
     if command -v ss >/dev/null 2>&1; then
+        ss_out="$(ss -tuln 2>/dev/null || true)"
         for pt in $ports; do
-            if ss -tuln 2>/dev/null | grep -qE "[:.]${pt}([[:space:]]|$)"; then
+            if grep -qE "[:.]${pt}([[:space:]]|$)" <<<"$ss_out"; then
                 return 1
             fi
         done

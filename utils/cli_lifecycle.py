@@ -1006,13 +1006,17 @@ def cmd_win_console(
     server_override: str = "",
 ) -> int:
     c = _cli()
-    if not c.is_console_allowed(cfg):
+    c_mode = str(cfg.get("console_mode") or "").strip().lower()
+    if c_mode == "disabled" or not (c.is_console_allowed(cfg) or c_mode == "restricted"):
         print("[FAIL] Console access is disabled on this host.", file=sys.stderr)
         return 1
     if not c._agent_alive(cfg):
         print("[FAIL] Minecraft server agent is not running.", file=sys.stderr)
         return 1
     code, st = c._local_get(cfg, "/v1/local/console/logs?n=150")
+    if code == 403:
+        print(f"[FAIL] {st.get('msg') or 'Console access is disabled by cluster policy.'}", file=sys.stderr)
+        return 1
     if code != 200 or not st.get("running"):
         print("[FAIL] Minecraft server is not running.", file=sys.stderr)
         return 1
@@ -1112,7 +1116,11 @@ def cmd_win_console(
             if cmd == ".detach":
                 break
             if cmd:
-                c._local_post(cfg, "/v1/local/console/send", {"cmd": cmd}, timeout=5.0)
+                rc_s, resp_s = c._local_post(cfg, "/v1/local/console/send", {"cmd": cmd}, timeout=5.0)
+                if rc_s == 403:
+                    _emit_lines([f"[DENIED] {(resp_s or {}).get('msg') or 'Command blocked by console policy.'}"])
+                elif rc_s != 200 or not (resp_s or {}).get("ok"):
+                    _emit_lines([f"[WARN] {(resp_s or {}).get('msg') or f'Command failed (HTTP {rc_s})'}"])
     except KeyboardInterrupt:
         pass
     finally:

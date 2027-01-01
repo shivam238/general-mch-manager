@@ -749,6 +749,7 @@ def pin_cloud_manifest(
     }
     if not unpin:
         refs = list(object_shas) if object_shas is not None else []
+        fetch_warn = ""
         if not refs:
             # Best-effort fetch manifest metadata so Worker DO also blocks direct /presign DELETE on its chunks
             try:
@@ -771,8 +772,15 @@ def pin_cloud_manifest(
                                 for meta in (m_obj.get("files") or {}).values()
                                 if _HEX64_RE.match(str(meta.get("sha256") or "").lower())
                             })
-            except Exception:
+                        else:
+                            fetch_warn = "manifest digest mismatch or unreadable"
+                    else:
+                        fetch_warn = f"manifest HTTP {r_m.status_code}"
+                else:
+                    fetch_warn = "HTTP client unavailable"
+            except Exception as exc:
                 refs = []
+                fetch_warn = redact_cloud_secrets(exc)[:100]
         if refs:
             if len(refs) <= 20000:
                 payload["object_shas"] = refs
@@ -782,12 +790,19 @@ def pin_cloud_manifest(
                     "manifest itself is pinned, and cloud-cleanup still preserves all its objects.",
                     flush=True,
                 )
+        elif fetch_warn:
+            print(
+                f"[WARN] Could not fetch object list for manifest {sha[:12]} ({fetch_warn}); "
+                "manifest will be pinned without object-level /presign DELETE protection. Re-run cloud-pin when online.",
+                flush=True,
+            )
 
     ok, code, data = _do_request(cfg, "POST", "pin-manifest", payload=payload, timeout=10.0)
     st = dict(data.get("state") or {})
     if ok:
         verb = "Unpinned" if unpin else "Pinned"
-        return True, f"{verb} trusted cloud recovery manifest {sha[:12]}", st
+        suffix = f" (warning: object list not pinned: {fetch_warn})" if (not unpin and not refs and fetch_warn) else ""
+        return True, f"{verb} trusted cloud recovery manifest {sha[:12]}{suffix}", st
     return False, str(data.get("msg") or f"pin-manifest failed (HTTP {code})"), st
 
 
@@ -1109,6 +1124,8 @@ def _mint_temp_delete_sas(sas_url: str, ttl_minutes: int = 20) -> str:
         return ""
 
     expiry = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=ttl_minutes)).strftime("%Y-%m-%dT%H:%MZ")
+    az_env = os.environ.copy()
+    az_env["AZURE_STORAGE_KEY"] = account_key
     r_sas = subprocess.run(
         [
             az_bin,
@@ -1117,8 +1134,6 @@ def _mint_temp_delete_sas(sas_url: str, ttl_minutes: int = 20) -> str:
             "generate-sas",
             "--account-name",
             account_name,
-            "--account-key",
-            account_key,
             "--name",
             container_name,
             "--permissions",
@@ -1128,6 +1143,7 @@ def _mint_temp_delete_sas(sas_url: str, ttl_minutes: int = 20) -> str:
             "-o",
             "tsv",
         ],
+        env=az_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1728,7 +1744,7 @@ def pull_server_from_cloud(
             if attempt == 2:
                 return False, f"Cloud manifest download failed: {_short_network_error(exc)}. Check your internet connection and retry."
         time.sleep(0.4 * (attempt + 1))
-    if not verify_manifest_digest(manifest) or manifest.get("manifest_sha256") != manifest_sha256:
+    if not verify_manifest_digest(manifest) or str(manifest.get("manifest_sha256") or "").lower() != str(manifest_sha256 or "").lower():
         return False, "Cloud manifest checksum mismatch!"
 
     progress(20, "Computing incremental local delta...")

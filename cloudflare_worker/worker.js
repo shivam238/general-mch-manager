@@ -8,6 +8,19 @@ const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 const VALID_CLOUD_REL_KEY_RE = /^(?:manifests\/[0-9a-f]{64}\.json|objects\/[0-9a-f]{64})$/;
 const VALID_LIST_PREFIX_RE = /^(?:|manifests\/|objects\/)$/;
 const VALID_UPLOAD_ID_RE = /^[A-Za-z0-9._~+/=-]{1,256}$/;
+const VALID_HEX64_RE = /^[0-9a-f]{64}$/;
+const RESERVED_JS_KEYS = new Set(["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"]);
+
+function isSafeMemberId(id) {
+  if (typeof id !== "string") return false;
+  const s = id.trim();
+  if (!s || s.length > 128 || /[\0\r\n\t]/.test(s)) return false;
+  return !RESERVED_JS_KEYS.has(s);
+}
+
+function isValidExpectedEpoch(val) {
+  return typeof val === "number" && Number.isInteger(val) && val >= 0;
+}
 
 function rfc3986Encode(str) {
   return encodeURIComponent(String(str)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -424,7 +437,7 @@ export class ClusterLockDO extends DurableObject {
     if (revokedList.includes(reqId)) return false;
     if (!ownerId && adminsList.length === 0) return true;
     if (ownerId && reqId === ownerId) return true;
-    const perms = state.member_permissions && state.member_permissions[reqId];
+    const perms = state.member_permissions && Object.prototype.hasOwnProperty.call(state.member_permissions, reqId) ? state.member_permissions[reqId] : null;
     if (perms && Object.prototype.hasOwnProperty.call(perms, "can_host")) {
       return Boolean(perms.can_host);
     }
@@ -439,7 +452,7 @@ export class ClusterLockDO extends DurableObject {
     if (!ownerId && adminsList.length === 0) return true;
     if (ownerId && reqId === ownerId) return true;
     const isAdmin = adminsList.includes(reqId);
-    const perms = state.member_permissions && state.member_permissions[reqId];
+    const perms = state.member_permissions && Object.prototype.hasOwnProperty.call(state.member_permissions, reqId) ? state.member_permissions[reqId] : null;
     const hasExplicit = Boolean(perms && Object.prototype.hasOwnProperty.call(perms, "can_cleanup"));
     return isAdmin ? (!hasExplicit || Boolean(perms.can_cleanup)) : Boolean(perms && perms.can_cleanup);
   }
@@ -472,7 +485,7 @@ export class ClusterLockDO extends DurableObject {
         dedupEps.push(ep);
       }
     }
-    const existingPk = String((state.public_keys && state.public_keys[id]) || prev.public_key || "").trim();
+    const existingPk = String((state.public_keys && Object.prototype.hasOwnProperty.call(state.public_keys, id) ? state.public_keys[id] : "") || prev.public_key || "").trim();
     const cleanPk = existingPk || String(publicKey || "").trim();
     const peerObj = {
       name: String(nodeName || prev.name || id).trim() || id,
@@ -491,7 +504,7 @@ export class ClusterLockDO extends DurableObject {
 
   async _verifyEd25519Actor(state, action, rawText, headers, expectedActorId, overridePubKey = "") {
     const actor = String(expectedActorId || "").trim();
-    const pinnedPk = overridePubKey || (state.public_keys && state.public_keys[actor]) || "";
+    const pinnedPk = overridePubKey || (state.public_keys && Object.prototype.hasOwnProperty.call(state.public_keys, actor) ? state.public_keys[actor] : "");
     if (!pinnedPk) {
       return { ok: true, unpinned: true };
     }
@@ -634,6 +647,10 @@ export class ClusterLockDO extends DurableObject {
     } else if (action === "register-peer") {
       edActor = String(request.headers.get("X-MC-Node-Id") || body.node_id || "").trim();
     }
+    let verifiedEdActor = "";
+    if (edActor && !isSafeMemberId(edActor)) {
+      return jsonResp({ ok: false, msg: "Invalid or reserved member identity" }, 400);
+    }
     if (edActor) {
       const edAuth = await this._verifyEd25519Actor(state, action, rawText, request.headers, edActor);
       if (!edAuth.ok) {
@@ -643,14 +660,17 @@ export class ClusterLockDO extends DurableObject {
       if (action !== "register-peer" && revoked.includes(edActor)) {
         return jsonResp({ ok: false, msg: `Member '${edActor}' has been removed/revoked from this cluster` }, 403);
       }
+      if (!edAuth.unpinned) {
+        verifiedEdActor = edActor;
+      }
     }
 
     if (action === "pin-manifest") {
       const reqId = String(body.requester_id || "").trim();
       const sha = String(body.manifest_sha256 || "").toLowerCase().trim();
       const unpin = Boolean(body.unpin);
-      if (!reqId || !/^[0-9a-f]{64}$/.test(sha)) {
-        return jsonResp({ ok: false, msg: "requester_id and 64-hex manifest_sha256 required" }, 400);
+      if (!reqId || !isSafeMemberId(reqId) || !/^[0-9a-f]{64}$/.test(sha)) {
+        return jsonResp({ ok: false, msg: "Valid requester_id and 64-hex manifest_sha256 required" }, 400);
       }
       const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const effectiveOwner = ownerIdNow || String(state.owner_id || "").trim();
@@ -707,13 +727,13 @@ export class ClusterLockDO extends DurableObject {
       if (!reqId) {
         return jsonResp({ ok: false, msg: "requester_id required" }, 400);
       }
-      const pinnedPk = String((state.public_keys && state.public_keys[reqId]) || "").trim();
+      const pinnedPk = String((state.public_keys && Object.prototype.hasOwnProperty.call(state.public_keys, reqId) ? state.public_keys[reqId] : "") || "").trim();
       if (!pinnedPk) {
         return jsonResp({ ok: false, msg: `Pinned Ed25519 identity required for '${reqId}' to mint cloud URLs` }, 403);
       }
       const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsNow = Array.isArray(state.admins) ? state.admins : [];
-      const isMember = Boolean((state.peers && state.peers[reqId]) || (ownerIdNow && reqId === ownerIdNow) || adminsNow.includes(reqId));
+      const isMember = Boolean((state.peers && Object.prototype.hasOwnProperty.call(state.peers, reqId)) || (ownerIdNow && reqId === ownerIdNow) || adminsNow.includes(reqId));
       if (!isMember) {
         return jsonResp({ ok: false, msg: `'${reqId}' is not an active member of cluster '${clusterId}'` }, 403);
       }
@@ -721,8 +741,8 @@ export class ClusterLockDO extends DurableObject {
       if (!storageCfg) {
         return jsonResp({ ok: false, msg: "Worker presigned storage is not configured on this coordinator" }, 501);
       }
-      const rawExp = body.expires_s != null ? Number(body.expires_s) : MAX_PRESIGN_EXPIRES_SECONDS;
-      if (!Number.isInteger(rawExp) || rawExp < 1 || rawExp > MAX_PRESIGN_EXPIRES_SECONDS) {
+      const rawExp = body.expires_s != null ? body.expires_s : MAX_PRESIGN_EXPIRES_SECONDS;
+      if (typeof rawExp !== "number" || !Number.isInteger(rawExp) || rawExp < 1 || rawExp > MAX_PRESIGN_EXPIRES_SECONDS) {
         return jsonResp({ ok: false, msg: `expires_s must be an integer between 1 and ${MAX_PRESIGN_EXPIRES_SECONDS}` }, 400);
       }
 
@@ -746,8 +766,8 @@ export class ClusterLockDO extends DurableObject {
           return jsonResp({ ok: false, msg: `Unsupported presign op '${op}'` }, 400);
         }
 
-        const itemExpRaw = item.expires_s != null ? Number(item.expires_s) : rawExp;
-        if (!Number.isInteger(itemExpRaw) || itemExpRaw < 1 || itemExpRaw > MAX_PRESIGN_EXPIRES_SECONDS) {
+        const itemExpRaw = item.expires_s != null ? item.expires_s : rawExp;
+        if (typeof itemExpRaw !== "number" || !Number.isInteger(itemExpRaw) || itemExpRaw < 1 || itemExpRaw > MAX_PRESIGN_EXPIRES_SECONDS) {
           return jsonResp({ ok: false, msg: `expires_s must be an integer between 1 and ${MAX_PRESIGN_EXPIRES_SECONDS}` }, 400);
         }
 
@@ -913,12 +933,15 @@ export class ClusterLockDO extends DurableObject {
       const reqId = String(body.requester_id || "").trim();
       const reqName = String(body.requester_name || reqId).trim();
       const expectedEpoch = body.expected_epoch;
-      if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+      if (!reqId || !isSafeMemberId(reqId)) return jsonResp({ ok: false, msg: "Valid requester_id required" }, 400);
       if (!this._canHost(state, reqId)) {
         return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${reqId}'`, state }, 403);
       }
 
-      if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
+      if (expectedEpoch != null && !isValidExpectedEpoch(expectedEpoch)) {
+        return jsonResp({ ok: false, msg: "expected_epoch must be a non-negative integer", state }, 400);
+      }
+      if (state.epoch > 0 && expectedEpoch != null && expectedEpoch !== Number(state.epoch)) {
         return jsonResp({
           ok: false,
           msg: `Epoch conflict (expected ${expectedEpoch}, current ${state.epoch})`,
@@ -1008,12 +1031,18 @@ export class ClusterLockDO extends DurableObject {
     if (action === "mark-synced") {
       const nodeId = String(body.node_id || "").trim();
       const nodeName = String(body.node_name || nodeId).trim();
-      const manifestSha = String(body.manifest_sha256 || "").trim();
+      const manifestSha = String(body.manifest_sha256 || "").trim().toLowerCase();
       const expectedEpoch = body.expected_epoch;
-      if (!nodeId || !manifestSha) {
-        return jsonResp({ ok: false, msg: "node_id and manifest_sha256 required" }, 400);
+      if (!nodeId || !isSafeMemberId(nodeId) || !VALID_HEX64_RE.test(manifestSha)) {
+        return jsonResp({ ok: false, msg: "Valid node_id and 64-hex manifest_sha256 required" }, 400);
       }
-      if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
+      if (!this._canHost(state, nodeId) && !(state.owner_id === nodeId && state.mc_state === "running")) {
+        return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${nodeId}'`, state }, 403);
+      }
+      if (expectedEpoch != null && !isValidExpectedEpoch(expectedEpoch)) {
+        return jsonResp({ ok: false, msg: "expected_epoch must be a non-negative integer", state }, 400);
+      }
+      if (state.epoch > 0 && expectedEpoch != null && expectedEpoch !== Number(state.epoch)) {
         return jsonResp({
           ok: false,
           msg: `Epoch conflict on mark-synced (expected ${expectedEpoch}, current ${state.epoch})`,
@@ -1077,7 +1106,7 @@ export class ClusterLockDO extends DurableObject {
       const newName = String(body.new_owner_name || newId).trim();
       const fromOwner = String(body.from_owner_id || "").trim();
       const expectedEpoch = body.expected_epoch;
-      if (!newId) return jsonResp({ ok: false, msg: "new_owner_id required" }, 400);
+      if (!newId || !isSafeMemberId(newId)) return jsonResp({ ok: false, msg: "Valid new_owner_id required" }, 400);
       if (!this._canHost(state, newId)) {
         return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${newId}'`, state }, 403);
       }
@@ -1092,8 +1121,21 @@ export class ClusterLockDO extends DurableObject {
           state,
         }, 409);
       }
-      if (state.epoch > 0 && expectedEpoch != null && Number(expectedEpoch) !== Number(state.epoch)) {
+      if (expectedEpoch != null && !isValidExpectedEpoch(expectedEpoch)) {
+        return jsonResp({ ok: false, msg: "expected_epoch must be a non-negative integer", state }, 400);
+      }
+      if (state.epoch > 0 && expectedEpoch != null && expectedEpoch !== Number(state.epoch)) {
         return jsonResp({ ok: false, msg: `Epoch mismatch (${state.epoch} != ${expectedEpoch})`, state }, 409);
+      }
+      if (body.manifest_sha256 != null && body.manifest_sha256 !== "") {
+        const ctSha = String(body.manifest_sha256).trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(ctSha)) {
+          return jsonResp({ ok: false, msg: "Invalid 64-hex manifest_sha256 on commit-transfer" }, 400);
+        }
+        body.manifest_sha256 = ctSha;
+      }
+      if (state.mc_state === "running" && state.owner_id && state.owner_id !== newId) {
+        return jsonResp({ ok: false, msg: `Cannot commit-transfer while Minecraft is running on '${state.owner_id}'` }, 409);
       }
       state.epoch = Number(state.epoch || 0) + 1;
       state.owner_id = newId;
@@ -1114,7 +1156,7 @@ export class ClusterLockDO extends DurableObject {
 
     if (action === "register-peer") {
       const nodeId = String(body.node_id || "").trim();
-      if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (!nodeId || !isSafeMemberId(nodeId)) return jsonResp({ ok: false, msg: "Valid node_id required" }, 400);
       const nodeName = String(body.node_name || nodeId).trim();
       const hdrNode = String(request.headers.get("X-MC-Node-Id") || "").trim();
       const hdrPub = String(request.headers.get("X-MC-Node-PubKey") || "").trim();
@@ -1134,15 +1176,23 @@ export class ClusterLockDO extends DurableObject {
       const revokedList = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
       const ownerIdRevCheck = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsRevCheck = Array.isArray(state.admins) ? state.admins : [];
-      const adminApprovedReadd = Boolean(hdrNode && hdrNode !== nodeId && (hdrNode === ownerIdRevCheck || adminsRevCheck.includes(hdrNode)));
+      const verifiedCaller = verifiedEdActor;
+      const adminApprovedReadd = Boolean(
+        verifiedCaller &&
+        verifiedCaller !== nodeId &&
+        (verifiedCaller === ownerIdRevCheck || adminsRevCheck.includes(verifiedCaller))
+      );
       if (revokedList.includes(nodeId) && !adminApprovedReadd) {
-        return jsonResp({ ok: false, msg: `Member '${nodeId}' was revoked; an admin must re-invite before re-registering` }, 403);
+        return jsonResp({ ok: false, msg: `Member '${nodeId}' was revoked; a verified admin must re-invite before re-registering` }, 403);
       }
       if (revokedList.includes(nodeId) && adminApprovedReadd) {
         state.revoked_peers = revokedList.filter((x) => x !== nodeId);
       }
       let allowedPk = "";
       if (hdrNode === nodeId && reqPk) {
+        if (!existingPk && ownerIdRevCheck && nodeId === ownerIdRevCheck && adminsRevCheck.length > 0 && !adminApprovedReadd) {
+          return jsonResp({ ok: false, msg: `Cannot self-register an unpinned key for existing Cluster Owner '${ownerIdRevCheck}'` }, 403);
+        }
         if (!hdrSig) {
           return jsonResp({ ok: false, msg: `Ed25519 signature required to register '${nodeId}' key` }, 403);
         }
@@ -1155,7 +1205,7 @@ export class ClusterLockDO extends DurableObject {
         const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
         const adminsNow = Array.isArray(state.admins) ? state.admins : [];
         const hasRoles = Boolean(ownerIdNow || adminsNow.length > 0);
-        const callerIsAdmin = Boolean(hdrNode && (hdrNode === ownerIdNow || adminsNow.includes(hdrNode)));
+        const callerIsAdmin = Boolean(verifiedCaller && (verifiedCaller === ownerIdNow || adminsNow.includes(verifiedCaller)));
         const targetIsPrivileged = Boolean((ownerIdNow && nodeId === ownerIdNow) || adminsNow.includes(nodeId));
         if (!hasRoles || (callerIsAdmin && !targetIsPrivileged)) {
           allowedPk = reqPk;
@@ -1177,15 +1227,15 @@ export class ClusterLockDO extends DurableObject {
     if (action === "remove-peer") {
       const nodeId = String(body.node_id || "").trim();
       const reqId = String(body.requester_id || "").trim();
-      if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (!nodeId || !isSafeMemberId(nodeId)) return jsonResp({ ok: false, msg: "Valid node_id required" }, 400);
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsList = Array.isArray(state.admins) ? state.admins : [];
+      if (ownerId && nodeId === ownerId) {
+        return jsonResp({ ok: false, msg: `Cannot remove the Cluster Owner (${ownerId}); transfer ownership first` }, 403);
+      }
       if ((ownerId || adminsList.length > 0) && (!reqId || reqId !== nodeId)) {
         if (!reqId || (reqId !== ownerId && !adminsList.includes(reqId))) {
           return jsonResp({ ok: false, msg: `Admin permission required (${reqId || "anonymous"} is not an admin)` }, 403);
-        }
-        if (ownerId && nodeId === ownerId) {
-          return jsonResp({ ok: false, msg: `Cannot remove the Cluster Owner (${ownerId})` }, 403);
         }
         if (adminsList.includes(nodeId) && ownerId && reqId !== ownerId) {
           return jsonResp({ ok: false, msg: `Only the Cluster Owner can remove another admin (${nodeId})` }, 403);
@@ -1194,13 +1244,14 @@ export class ClusterLockDO extends DurableObject {
       if (state.peers && typeof state.peers === "object") {
         delete state.peers[nodeId];
       }
-      if (state.member_permissions && typeof state.member_permissions === "object") {
+      const isSelfLeave = Boolean(reqId && reqId === nodeId);
+      if (!isSelfLeave && state.member_permissions && typeof state.member_permissions === "object") {
         delete state.member_permissions[nodeId];
       }
       if (state.public_keys && typeof state.public_keys === "object") {
         delete state.public_keys[nodeId];
       }
-      if (!reqId || reqId !== nodeId) {
+      if (!isSelfLeave) {
         const curRev = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
         if (!curRev.includes(nodeId)) {
           state.revoked_peers = [...curRev, nodeId];
@@ -1216,16 +1267,16 @@ export class ClusterLockDO extends DurableObject {
 
     if (action === "set-admins") {
       const reqId = String(body.requester_id || "").trim();
-      if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+      if (!reqId || !isSafeMemberId(reqId)) return jsonResp({ ok: false, msg: "Valid requester_id required" }, 400);
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       if (ownerId && reqId !== ownerId) {
         return jsonResp({ ok: false, msg: `Only the Cluster Owner (${ownerId}) can change admins` }, 403);
       }
       const rawAdmins = Array.isArray(body.admins) ? body.admins : [];
-      const cleanAdmins = [...new Set(rawAdmins.map((x) => String(x || "").trim()).filter(Boolean))];
-      if (cleanAdmins.length === 0) {
-        return jsonResp({ ok: false, msg: "admins must be a non-empty list" }, 400);
+      if (rawAdmins.length === 0 || rawAdmins.some((x) => !isSafeMemberId(x))) {
+        return jsonResp({ ok: false, msg: "admins must be a non-empty list of valid member IDs" }, 400);
       }
+      const cleanAdmins = [...new Set(rawAdmins.map((x) => x.trim()))];
       if (ownerId && !cleanAdmins.includes(ownerId)) {
         cleanAdmins.unshift(ownerId);
       }
@@ -1240,10 +1291,25 @@ export class ClusterLockDO extends DurableObject {
     if (action === "transfer-owner") {
       const reqId = String(body.requester_id || "").trim();
       const newOwner = String(body.new_owner || "").trim();
-      if (!reqId || !newOwner) return jsonResp({ ok: false, msg: "requester_id and new_owner required" }, 400);
+      if (!reqId || !newOwner || !isSafeMemberId(reqId) || !isSafeMemberId(newOwner)) {
+        return jsonResp({ ok: false, msg: "Valid requester_id and new_owner required" }, 400);
+      }
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       if (ownerId && reqId !== ownerId) {
         return jsonResp({ ok: false, msg: `Only the Cluster Owner (${ownerId}) can transfer ownership` }, 403);
+      }
+      const knownPeers = state.peers && typeof state.peers === "object" ? state.peers : {};
+      const knownKeys = state.public_keys && typeof state.public_keys === "object" ? state.public_keys : {};
+      const adminsCur = Array.isArray(state.admins) ? state.admins : [];
+      const hasAnyMember = Object.keys(knownPeers).length > 0 || Object.keys(knownKeys).length > 0 || adminsCur.length > 0 || Boolean(ownerId);
+      const isKnownMember = Boolean(
+        Object.prototype.hasOwnProperty.call(knownPeers, newOwner) ||
+        Object.prototype.hasOwnProperty.call(knownKeys, newOwner) ||
+        adminsCur.includes(newOwner) ||
+        (ownerId && newOwner === ownerId)
+      );
+      if (hasAnyMember && !isKnownMember) {
+        return jsonResp({ ok: false, msg: `Cannot transfer ownership to unknown member '${newOwner}'` }, 400);
       }
       state.cluster_owner = newOwner;
       const adminsList = Array.isArray(state.admins) ? [...state.admins] : [];
@@ -1261,8 +1327,8 @@ export class ClusterLockDO extends DurableObject {
       const reqId = String(body.requester_id || "").trim();
       const targetId = String(body.target_id || "").trim();
       const perms = body.permissions && typeof body.permissions === "object" && !Array.isArray(body.permissions) ? body.permissions : null;
-      if (!reqId || !targetId || !perms) {
-        return jsonResp({ ok: false, msg: "requester_id, target_id, and permissions object required" }, 400);
+      if (!reqId || !targetId || !perms || !isSafeMemberId(reqId) || !isSafeMemberId(targetId)) {
+        return jsonResp({ ok: false, msg: "Valid requester_id, target_id, and permissions object required" }, 400);
       }
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsList = Array.isArray(state.admins) ? state.admins : [];
@@ -1290,8 +1356,8 @@ export class ClusterLockDO extends DurableObject {
     if (action === "recover") {
       const reqId = String(body.requester_id || "").trim();
       const reqName = String(body.requester_name || reqId).trim();
-      if (!reqId || !body.confirm_peer_offline) {
-        return jsonResp({ ok: false, msg: "confirm_peer_offline=true required" }, 400);
+      if (!reqId || !isSafeMemberId(reqId) || !body.confirm_peer_offline) {
+        return jsonResp({ ok: false, msg: "Valid requester_id and confirm_peer_offline=true required" }, 400);
       }
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       const adminsList = Array.isArray(state.admins) ? state.admins : [];
@@ -1326,7 +1392,7 @@ export class ClusterLockDO extends DurableObject {
       const rawTtl = Number(body.ttl_s != null ? body.ttl_s : 1200);
       const safeTtlSec = Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 1200;
       const ttlMs = Math.max(15000, Math.min(1800000, safeTtlSec * 1000));
-      if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
+      if (!reqId || !isSafeMemberId(reqId)) return jsonResp({ ok: false, msg: "Valid requester_id required" }, 400);
       if (phase === "cleanup") {
         if (!this._canCleanup(state, reqId)) {
           return jsonResp({ ok: false, msg: `Cleanup permission ('can_cleanup') required for '${reqId}'`, state }, 403);
@@ -1376,7 +1442,7 @@ export class ClusterLockDO extends DurableObject {
       const relLease = String(body.lease_id || "").trim().slice(0, 64);
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
       const pending = this._activePendingStart(state);
-      if (pending && pending.node_id === nodeId && (!pending.lease_id || !relLease || pending.lease_id === relLease)) {
+      if (pending && pending.node_id === nodeId && (!pending.lease_id || pending.lease_id === relLease)) {
         state.pending_start = null;
         const saved = this._saveState(state, "", "");
         return jsonResp({ ok: true, state: saved });

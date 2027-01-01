@@ -844,8 +844,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 nid = str(item or "").strip()
                 if nid and nid not in clean_admins:
                     clean_admins.append(nid)
-            if not clean_admins:
-                _send_json(handler, {"ok": False, "msg": "admins cannot be empty"}, code=400)
+            if not clean_admins or any(nid in {"__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"} for nid in clean_admins):
+                _send_json(handler, {"ok": False, "msg": "admins must be a non-empty list of valid member IDs"}, code=400)
                 return True
             req_owner = str(body.get("cluster_owner") or "").strip()
             with cluster_mutex(timeout_seconds=10.0):
@@ -906,8 +906,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
         if path == "/v1/cluster/owner-transfer":
             sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
             new_owner = str(body.get("new_owner") or "").strip()
-            if not new_owner:
-                _send_json(handler, {"ok": False, "msg": "new_owner required"}, code=400)
+            if not new_owner or new_owner in {"__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"}:
+                _send_json(handler, {"ok": False, "msg": "Valid new_owner required"}, code=400)
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
@@ -919,6 +919,15 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if cur_owner and sender != cur_owner:
                     _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can transfer ownership"}, code=403)
+                    return True
+                known_members = set(cur_admins) | {str(k).strip() for k in (cur_cfg.get("peers") or {}).keys()}
+                my_nid = str(cur_cfg.get("node_id") or "").strip()
+                if my_nid:
+                    known_members.add(my_nid)
+                if cur_owner:
+                    known_members.add(cur_owner)
+                if known_members and new_owner not in known_members:
+                    _send_json(handler, {"ok": False, "msg": f"Cannot transfer ownership to unknown member '{new_owner}'"}, code=400)
                     return True
                 cur_cfg["cluster_owner"] = new_owner
                 if new_owner not in cur_admins:

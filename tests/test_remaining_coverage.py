@@ -321,7 +321,7 @@ class RemainingCoverageTests(unittest.TestCase):
 
             # Simulated extraction failure mid-restore MUST leave existing world untouched & clean staging
             (srv / "my_custom_world" / "level.dat").write_bytes(b"PRE_FAIL_STATE")
-            with mock.patch("zipfile.ZipFile.extractall", side_effect=OSError("No space left")):
+            with mock.patch("zipfile.ZipFile.open", side_effect=OSError("No space left")):
                 self.assertFalse(backup_manager.restore_backup(zpath, srv))
             self.assertEqual((srv / "my_custom_world" / "level.dat").read_bytes(), b"PRE_FAIL_STATE")
             self.assertEqual(list(srv.glob(".zip-restore-*")), [])

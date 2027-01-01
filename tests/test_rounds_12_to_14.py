@@ -1,0 +1,360 @@
+"""Round 12-14 tests: archive decompression quotas, two-node live flow, revocation, and Worker state-machine fuzz."""
+from __future__ import annotations
+
+import errno
+import hashlib
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+import pytest
+import requests
+
+from utils import backup_manager, ed25519
+from utils.cluster_state import sign_cluster_headers
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _node_supports_sqlite() -> bool:
+    node = shutil.which("node")
+    if not node:
+        return False
+    r = subprocess.run(
+        [node, "--input-type=module", "-e", 'import("node:sqlite").then(() => process.exit(0)).catch(() => process.exit(1))'],
+        capture_output=True,
+        check=False,
+    )
+    return r.returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# ROUND 12: Archive decompression quotas & resource exhaustion
+# ---------------------------------------------------------------------------
+
+def test_archive_limits_env_parsing_and_invalid_fallbacks(monkeypatch):
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_FILES", "bad")
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_FILE_BYTES", "-5")
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_TOTAL_BYTES", "0")
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_RATIO", "nan")
+    lim = backup_manager._get_archive_limits()
+    assert lim["max_files"] == backup_manager.DEFAULT_MAX_ARCHIVE_FILES
+    assert lim["max_file_bytes"] == backup_manager.DEFAULT_MAX_ARCHIVE_FILE_BYTES
+    assert lim["max_total_bytes"] == backup_manager.DEFAULT_MAX_ARCHIVE_TOTAL_BYTES
+    assert lim["max_ratio"] == backup_manager.DEFAULT_MAX_ARCHIVE_RATIO
+
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_FILES", "42")
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_RATIO", "12.5")
+    lim2 = backup_manager._get_archive_limits()
+    assert lim2["max_files"] == 42
+    assert lim2["max_ratio"] == 12.5
+
+
+def test_zip_bomb_and_excessive_entries_rejected_preserving_world(tmp_path: Path, monkeypatch):
+    srv = tmp_path / "srv"
+    (srv / "world").mkdir(parents=True)
+    (srv / "world" / "level.dat").write_bytes(b"ORIGINAL_WORLD")
+
+    # 1. ZIP bomb (12 MiB of zeros compresses to ~12 KB -> >100x ratio)
+    zp = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("world/bomb.bin", b"\x00" * (12 * 1024 * 1024))
+    monkeypatch.setenv("PMW_RATIO_CHECK_MIN_BYTES", str(1 * 1024 * 1024))
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_RATIO", "50")
+    assert backup_manager.restore_backup(zp, srv) is False
+    assert (srv / "world" / "level.dat").read_bytes() == b"ORIGINAL_WORLD"
+    assert not list(srv.glob(".zip-restore-stage-*"))
+
+    # 2. Excessive file count
+    zp_many = tmp_path / "many.zip"
+    with zipfile.ZipFile(zp_many, "w") as zf:
+        for i in range(15):
+            zf.writestr(f"world/f{i}.txt", b"ok")
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_FILES", "10")
+    assert backup_manager.restore_backup(zp_many, srv) is False
+    assert (srv / "world" / "level.dat").read_bytes() == b"ORIGINAL_WORLD"
+
+
+def test_tar_bomb_quotas_and_disk_full_rollback(tmp_path: Path, monkeypatch):
+    # 1. TAR ratio bomb rejected cleanly
+    arc_bomb = tmp_path / "bomb.tar.gz"
+    payload = b"\x00" * (6 * 1024 * 1024)
+    with tarfile.open(arc_bomb, "w:gz", compresslevel=9) as tf:
+        ti = tarfile.TarInfo("world/bomb.bin")
+        ti.size = len(payload)
+        tf.addfile(ti, io.BytesIO(payload))
+    monkeypatch.setenv("PMW_RATIO_CHECK_MIN_BYTES", str(1 * 1024 * 1024))
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_RATIO", "20")
+    with pytest.raises(ValueError, match="ratio limit exceeded"):
+        backup_manager._extract_tar_to_stage(arc_bomb, tmp_path / "st_bomb")
+
+    # 2. Single-file quota enforced
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_RATIO", "10000")
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_FILE_BYTES", str(2 * 1024 * 1024))
+    with pytest.raises(ValueError, match="single-file"):
+        backup_manager._extract_tar_to_stage(arc_bomb, tmp_path / "st_single")
+
+    # 3. Total quota enforced across multiple small files
+    arc_tot = tmp_path / "tot.tar.gz"
+    with tarfile.open(arc_tot, "w:gz") as tf:
+        for i in range(4):
+            b = b"x" * 1024
+            ti = tarfile.TarInfo(f"world/f{i}.bin")
+            ti.size = len(b)
+            tf.addfile(ti, io.BytesIO(b))
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_FILE_BYTES", str(10 * 1024))
+    monkeypatch.setenv("PMW_MAX_ARCHIVE_TOTAL_BYTES", "3000")
+    with pytest.raises(ValueError, match="total extracted size"):
+        backup_manager._extract_tar_to_stage(arc_tot, tmp_path / "st_tot")
+
+    # 4. Legitimate backup extracts cleanly under default generous limits
+    monkeypatch.delenv("PMW_MAX_ARCHIVE_FILE_BYTES", raising=False)
+    monkeypatch.delenv("PMW_MAX_ARCHIVE_TOTAL_BYTES", raising=False)
+    monkeypatch.delenv("PMW_MAX_ARCHIVE_RATIO", raising=False)
+    monkeypatch.delenv("PMW_RATIO_CHECK_MIN_BYTES", raising=False)
+    ok_stage = tmp_path / "st_ok"
+    backup_manager._extract_tar_to_stage(arc_tot, ok_stage)
+    assert (ok_stage / "world" / "f3.bin").stat().st_size == 1024
+
+    # 5. Simulated ENOSPC disk-full mid-extraction aborts cleanly and cleans stage_dir
+    srv = tmp_path / "srv_enospc"
+    (srv / "world").mkdir(parents=True)
+    (srv / "world" / "level.dat").write_bytes(b"KEEP_ME")
+    meta = json.dumps({"type": "pre_sync_delta", "backed_up_files": ["world/level.dat"], "newly_added": []}).encode()
+    arc_d = tmp_path / "delta.tar.gz"
+    with tarfile.open(arc_d, "w:gz") as tf:
+        ti_m = tarfile.TarInfo(backup_manager.DELTA_MANIFEST_NAME)
+        ti_m.size = len(meta)
+        tf.addfile(ti_m, io.BytesIO(meta))
+        ti_w = tarfile.TarInfo("world/level.dat")
+        ti_w.size = 7
+        tf.addfile(ti_w, io.BytesIO(b"NEWDATA"))
+    arc_d.with_name(arc_d.name + ".sha256").write_text(
+        f"{hashlib.sha256(arc_d.read_bytes()).hexdigest()}  {arc_d.name}\n", encoding="utf-8"
+    )
+    real_open = open
+
+    def enospc_open(path, mode="r", *a, **kw):
+        if "wb" in str(mode) and "level.dat" in str(path):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_open(path, mode, *a, **kw)
+
+    with mock.patch("builtins.open", side_effect=enospc_open):
+        ok_en, msg_en = backup_manager.restore_delta_backup(arc_d, srv)
+    assert ok_en is False and "no space left" in msg_en.lower()
+    assert (srv / "world" / "level.dat").read_bytes() == b"KEEP_ME"
+    assert not list(srv.glob(".mc-delta-restore-stage-*"))
+
+
+# ---------------------------------------------------------------------------
+# ROUND 13: Real two-process owner/host, revocation, disconnect/reconnect & CI
+# ---------------------------------------------------------------------------
+
+def test_ci_workflow_uses_node22_so_sqlite_tests_run():
+    ci_txt = (REPO_ROOT / ".github" / "workflows" / "cross-platform-ci.yml").read_text(encoding="utf-8")
+    assert 'node-version: "22"' in ci_txt
+    assert 'node-version: "20"' not in ci_txt
+
+
+def test_two_process_owner_host_auth_revocation_and_reconnect(tmp_path: Path):
+    secret = "z" * 48
+    sk_a, pk_a = ed25519.generate_keypair()
+    sk_b, pk_b = ed25519.generate_keypair()
+    pk_a_b64 = ed25519.b64u_encode(pk_a)
+    pk_b_b64 = ed25519.b64u_encode(pk_b)
+    port_a, port_b = _free_port(), _free_port()
+
+    def _spawn(name: str, port: int, peers: dict, seed: bytes, pub_b64: str, revoked: list[str] | None = None):
+        st = tmp_path / f"st_{name}"
+        prof = st / "profiles" / "p"
+        srv = tmp_path / f"srv_{name}"
+        prof.mkdir(parents=True, exist_ok=True)
+        srv.mkdir(parents=True, exist_ok=True)
+        (st / "active_profile.txt").write_text("p\n")
+        (prof / "cluster_config.json").write_text(json.dumps({
+            "enabled": True, "profile_name": "p", "cluster_id": "two-node",
+            "node_id": name, "node_name": name, "cluster_owner": "owner-a",
+            "admins": ["owner-a"], "cluster_secret": secret, "public_key": pub_b64,
+            "os": "linux" if os.name != "nt" else "windows",
+            "smp_root": str(tmp_path / f"root_{name}"), "server_dir": str(srv),
+            "backups_dir": str(tmp_path / f"bak_{name}"),
+            "mc_port": _free_port(), "voicechat_port": _free_port(), "agent_port": port,
+            "peers": peers, "revoked_peers": revoked or [],
+        }))
+        (prof / "cluster_ownership.json").write_text(json.dumps({
+            "cluster_id": "two-node", "epoch": 1, "owner_id": "owner-a", "mc_state": "stopped", "history": [],
+        }))
+        kp = prof / "node_ed25519.json"
+        kp.write_text(json.dumps({"seed": ed25519.b64u_encode(seed), "public_key": pub_b64}))
+        env = os.environ.copy()
+        env["MC_CLUSTER_STATE_DIR"] = str(st)
+        env["HOME"] = str(tmp_path / f"home_{name}")
+        Path(env["HOME"]).mkdir(exist_ok=True)
+        proc = subprocess.Popen(
+            [sys.executable, str(REPO_ROOT / "mc_agent.py"), "--state-dir", str(prof), "--port", str(port)],
+            cwd=str(REPO_ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in range(80):
+            try:
+                if requests.get(f"http://127.0.0.1:{port}/v1/cluster/ping", timeout=0.5).status_code == 200:
+                    return proc, prof
+            except Exception:
+                time.sleep(0.05)
+        proc.kill()
+        raise RuntimeError(f"Agent {name} failed to start")
+
+    proc_a, prof_a = _spawn("owner-a", port_a, {"host-b": {"name": "B", "endpoints": [f"127.0.0.1:{port_b}"], "port": port_b, "public_key": pk_b_b64}}, sk_a, pk_a_b64)
+    proc_b, _prof_b = _spawn("host-b", port_b, {"owner-a": {"name": "A", "endpoints": [f"127.0.0.1:{port_a}"], "port": port_a, "public_key": pk_a_b64}}, sk_b, pk_b_b64)
+    try:
+        # 1. Both nodes communicate cleanly over HMAC-signed /v1/cluster/status
+        hdrs_ab = sign_cluster_headers(secret, "GET", "/v1/cluster/status", b"", sender_id="owner-a")
+        r_ab = requests.get(f"http://127.0.0.1:{port_b}/v1/cluster/status", headers=hdrs_ab, timeout=3)
+        assert r_ab.status_code == 200 and r_ab.json().get("ok") is True
+
+        # 2. Unsigned / spoofed owner-transfer rejected on host-b (403)
+        body_ot = json.dumps({"new_owner": "host-b"}).encode()
+        h_ot = sign_cluster_headers(secret, "POST", "/v1/cluster/owner-transfer", body_ot, sender_id="owner-a")
+        assert requests.post(f"http://127.0.0.1:{port_b}/v1/cluster/owner-transfer", data=body_ot, headers=h_ot, timeout=3).status_code == 403
+
+        # 3. Disconnect owner-a and confirm fail-closed unreachable, then restart (reconnect)
+        proc_a.terminate()
+        proc_a.wait(timeout=4)
+        with pytest.raises(requests.RequestException):
+            requests.get(f"http://127.0.0.1:{port_a}/v1/cluster/ping", timeout=1)
+        proc_a, prof_a = _spawn("owner-a", port_a, {"host-b": {"name": "B", "endpoints": [f"127.0.0.1:{port_b}"], "port": port_b, "public_key": pk_b_b64}}, sk_a, pk_a_b64, revoked=["host-b"])
+        # 4. Revoked host-b cannot re-join owner-a via /v1/cluster/peer-join (403)
+        body_pj = json.dumps({"node_id": "host-b", "name": "B", "endpoints": [f"127.0.0.1:{port_b}"], "port": port_b, "public_key": pk_b_b64}).encode()
+        h_pj = sign_cluster_headers(secret, "POST", "/v1/cluster/peer-join", body_pj, sender_id="host-b")
+        assert requests.post(f"http://127.0.0.1:{port_a}/v1/cluster/peer-join", data=body_pj, headers=h_pj, timeout=3).status_code == 403
+    finally:
+        for p in (proc_a, proc_b):
+            p.terminate()
+            try:
+                p.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+# ---------------------------------------------------------------------------
+# ROUND 14: Deterministic state-machine property test on ClusterLockDO
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not _node_supports_sqlite(), reason="node:sqlite not supported in current Node.js runtime")
+def test_round14_worker_state_machine_invariant_fuzz():
+    """Fuzz ClusterLockDO with 200 deterministic pseudo-random transitions asserting invariants every step."""
+    js = r"""
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs";
+
+let src = fs.readFileSync("cloudflare_worker/worker.js", "utf8");
+src = src.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }');
+const modUrl = "data:text/javascript;base64," + Buffer.from(src).toString("base64");
+const { ClusterLockDO } = await import(modUrl);
+
+const db = new DatabaseSync(":memory:");
+const sql = {
+  exec(q, ...args) {
+    const stmt = db.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => stmt.all(...args) };
+    stmt.run(...args);
+    return { toArray: () => [] };
+  }
+};
+const d = new ClusterLockDO({ storage: { sql }, blockConcurrencyWhile: (fn) => fn() }, {
+  S3_ENDPOINT: "https://s3.invalid", S3_BUCKET: "b", S3_ACCESS_KEY: "ak", S3_SECRET_KEY: "sk"
+});
+
+function mkKey() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const raw = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
+  return { raw, b64u: Buffer.from(raw).toString("base64url"), sk: privateKey };
+}
+function signEd(nodeId, action, bodyObj, key) {
+  const bs = JSON.stringify(bodyObj);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomBytes(12).toString("hex");
+  const bh = crypto.createHash("sha256").update(bs).digest("hex");
+  const sig = crypto.sign(null, Buffer.from(`${ts}\n${nonce}\n${nodeId}\nPOST\n${action}\n${bh}`), key.sk);
+  return { bs, hdrs: { "Content-Type": "application/json", "X-MC-Node-Id": nodeId, "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce, "X-MC-Node-PubKey": key.b64u, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url") } };
+}
+async function call(action, bodyObj, actor, key, unsigned = false) {
+  const { bs, hdrs } = unsigned ? { bs: JSON.stringify(bodyObj), hdrs: { "Content-Type": "application/json" } } : signEd(actor, action, bodyObj, key);
+  const r = await d.fetch(new Request(`https://do.internal/sm/${action}`, { method: "POST", headers: hdrs, body: bs }));
+  return { status: r.status, data: await r.json() };
+}
+
+const keys = { owner: mkKey(), restricted: mkKey(), revoked: mkKey() };
+for (const id of Object.keys(keys)) {
+  const r = await call("register-peer", { node_id: id, endpoints: ["10.0.0.1:7842"], public_key: keys[id].b64u }, id, keys[id]);
+  if (r.status !== 200) throw new Error("init reg fail " + id);
+}
+await call("set-admins", { requester_id: "owner", admins: ["owner"] }, "owner", keys.owner);
+await call("set-permissions", { requester_id: "owner", target_id: "restricted", permissions: { can_host: false, can_cleanup: false, can_recover: false } }, "owner", keys.owner);
+await call("remove-peer", { requester_id: "owner", node_id: "revoked" }, "owner", keys.owner);
+
+// Deterministic LCG PRNG
+let seed = 1337;
+const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
+const badIds = ["__proto__", "constructor", "prototype", 123, ""];
+const actors = ["owner", "restricted", "revoked"];
+const actions = [
+  "acquire", "mark-synced", "mark-stopped", "abort-start", "commit-transfer",
+  "reserve", "release-reserve", "set-admins", "transfer-owner", "set-permissions",
+  "recover", "pin-manifest", "presign", "remove-peer"
+];
+
+for (let i = 0; i < 200; i++) {
+  const actor = actors[Math.floor(rand() * actors.length)];
+  const act = actions[Math.floor(rand() * actions.length)];
+  const bad = rand() < 0.15;
+  const target = bad ? badIds[Math.floor(rand() * badIds.length)] : "restricted";
+  let body = {};
+  if (act === "acquire") body = { requester_id: bad ? target : actor, expected_epoch: bad ? true : undefined };
+  else if (act === "mark-synced") body = { node_id: bad ? target : actor, manifest_sha256: bad ? "../bad" : "a".repeat(64) };
+  else if (act === "mark-stopped" || act === "abort-start" || act === "release-reserve") body = { node_id: bad ? target : actor, lease_id: bad ? "" : "L1" };
+  else if (act === "commit-transfer") body = { new_owner_id: bad ? target : actor, manifest_sha256: "b".repeat(64) };
+  else if (act === "reserve") body = { requester_id: bad ? target : actor, phase: ["starting", "pushing", "cleanup"][Math.floor(rand() * 3)], lease_id: "L1" };
+  else if (act === "set-admins") body = { requester_id: actor, admins: bad ? [target] : ["owner"] };
+  else if (act === "transfer-owner") body = { requester_id: actor, new_owner: bad ? "ghost-x" : "owner" };
+  else if (act === "set-permissions") body = { requester_id: actor, target_id: target, permissions: { can_host: false } };
+  else if (act === "recover") body = { requester_id: actor, confirm_peer_offline: true };
+  else if (act === "pin-manifest") body = { requester_id: actor, manifest_sha256: "c".repeat(64) };
+  else if (act === "presign") body = { requester_id: actor, expires_s: bad ? true : 120, requests: [{ op: "put", key: "objects/" + "d".repeat(64) }] };
+  else if (act === "remove-peer") body = { requester_id: actor, node_id: actor === "owner" ? "owner" : target };
+
+  const r = await call(act, body, actor, keys[actor], bad && rand() < 0.3);
+  if (r.status >= 500) throw new Error(`step ${i} ${act} (${actor}) caused 500: ${JSON.stringify(r.data)}`);
+
+  // Security invariants checked after EVERY transition
+  const st = (await (await d.fetch(new Request("https://do.internal/sm/state"))).json()).state;
+  if (st.cluster_owner !== "owner") throw new Error(`INVARIANT BROKEN step ${i}: cluster_owner became ${st.cluster_owner}`);
+  if (st.owner_id === "restricted" || st.owner_id === "revoked") throw new Error(`INVARIANT BROKEN step ${i}: owner_id became ${st.owner_id}`);
+  if (st.manifest_sha256 && !/^[0-9a-f]{64}$/.test(st.manifest_sha256)) throw new Error(`INVARIANT BROKEN step ${i}: corrupt manifest_sha256=${st.manifest_sha256}`);
+  for (const k of ["__proto__", "constructor", "prototype"]) {
+    if (st.admins.includes(k)) throw new Error(`INVARIANT BROKEN step ${i}: reserved key in admins`);
+    if (Object.prototype.hasOwnProperty.call(st.member_permissions || {}, k)) throw new Error(`INVARIANT BROKEN step ${i}: reserved key in member_permissions`);
+  }
+  if (!st.public_keys.owner || st.public_keys.owner !== keys.owner.b64u) throw new Error(`INVARIANT BROKEN step ${i}: owner key lost/replaced`);
+}
+console.log("ROUND14_SM_FUZZ_200_OK");
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert "ROUND14_SM_FUZZ_200_OK" in res.stdout
