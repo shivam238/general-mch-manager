@@ -60,11 +60,13 @@ from utils.cli_pairing import (
     cmd_admin,
     cmd_kick,
     cmd_leave,
+    cmd_owner,
     cmd_pair_init,
     cmd_pair_join,
     cmd_peer_add,
     cmd_peer_remove,
     cmd_peers,
+    cmd_perms,
     cmd_rotate_secret,
 )
 from utils.cli_status import (
@@ -91,10 +93,14 @@ from utils.cloud_sync import (
     remove_cloud_peer,
     reserve_cloud_start,
     set_cloud_admins,
+    set_cloud_owner,
+    set_cloud_permissions,
 )
 from utils.cluster_state import (
     CorruptStateError,
+    DEFAULT_MEMBER_PERMS,
     LOCAL_TOKEN_HEADER,
+    MEMBER_PERM_LABELS,
     _slugify_profile,
     allocate_next_agent_port,
     allocate_next_mc_port,
@@ -103,6 +109,7 @@ from utils.cluster_state import (
     apply_moved_server_dir,
     cluster_mutex,
     default_smp_root,
+    effective_cluster_owner,
     ensure_server_marker,
     evaluate_local_start_safety,
     find_conflicting_server_profile,
@@ -113,14 +120,18 @@ from utils.cluster_state import (
     generate_default_node_id,
     get_active_profile_name,
     get_cluster_state_dir,
+    get_member_permissions,
     get_or_create_local_token,
+    has_cluster_perm,
     is_cluster_admin,
+    is_cluster_owner,
     is_console_allowed,
     list_server_profiles,
     load_cluster_config,
     load_ownership,
     merge_remote_peers,
     normalize_admins_list,
+    normalize_member_permissions,
     migrate_legacy_root_profile,
     peer_endpoints,
     profiles_root_dir,
@@ -592,6 +603,10 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         return cmd_rotate_secret(cfg)
     if cmd == "admin":
         return cmd_admin(cfg, rest)
+    if cmd == "owner":
+        return cmd_owner(cfg, rest)
+    if cmd in ("perms", "permissions"):
+        return cmd_perms(cfg, rest)
     if cmd == "leave":
         return cmd_leave(cfg, force_abandon=("--force-abandon" in rest))
     if cmd == "pair-join":
@@ -612,8 +627,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("--admin-key", default="")
         p.add_argument("--admin-secret", default="")
         ns = p.parse_args(rest)
-        if not ns.dry_run and cfg.get("enabled") and not is_cluster_admin(cfg):
-            print("[FAIL] Admin permission required for 'mcserver cloud-cleanup' (use '--dry-run' to preview).", file=sys.stderr)
+        if not ns.dry_run and cfg.get("enabled") and not has_cluster_perm(cfg, "can_cleanup"):
+            print("[FAIL] Cleanup permission required for 'mcserver cloud-cleanup' (use '--dry-run' to preview).", file=sys.stderr)
             return 1
         ok_c, msg_c, _ = cleanup_cloud_storage(
             cfg,
@@ -626,6 +641,9 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         print(f"[{' OK ' if ok_c else 'FAIL'}] {msg_c}", file=(sys.stdout if ok_c else sys.stderr))
         return 0 if ok_c else 1
     if cmd == "handover":
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_host"):
+            print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+            return 1
         ok, msg, _new_own = run_handover_and_sync_cloud(
             cfg,
             progress_cb=lambda pct, m: print(f"  [{pct:3d}%] {m}", flush=True),
@@ -633,8 +651,8 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if cmd == "recover":
-        if cfg.get("enabled") and not is_cluster_admin(cfg):
-            print("[FAIL] Admin permission required for 'mcserver recover'. Ask a cluster admin.", file=sys.stderr)
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_recover"):
+            print("[FAIL] Recover permission required for 'mcserver recover'. Ask a cluster admin.", file=sys.stderr)
             return 1
         ok, msg, _ = recover_ownership(cfg, confirm_peer_offline=("--confirm-peer-offline" in rest))
         print(f"[{' OK ' if ok else 'FAIL'}] {msg}")
@@ -717,14 +735,29 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
 
     # Full native server lifecycle commands (used on Windows, or directly via mc_cli.py)
     if cmd in ("on", "start"):
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_host"):
+            print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+            return 1
         return cmd_win_on(cfg, rest)
     if cmd == "pause":
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_host"):
+            print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+            return 1
         return cmd_win_pause(cfg, rest)
     if cmd == "resume":
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_host"):
+            print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+            return 1
         return cmd_win_resume(cfg, rest)
     if cmd in ("off", "shutdown", "stop"):
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_host"):
+            print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+            return 1
         return cmd_win_off(cfg)
     if cmd == "restart" or (cmd == "full" and rest and rest[0].lower() == "restart"):
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_host"):
+            print("[FAIL] Hosting permission ('can_host') is disabled for this member.", file=sys.stderr)
+            return 1
         return cmd_restart(cfg)
     if cmd == "update":
         return cmd_self_update(cfg, rest)
@@ -736,8 +769,14 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         watch_flag = any(a in ("--watch", "-w") for a in rest)
         return cmd_status(cfg, brief=False, watch=watch_flag)
     if cmd == "backup":
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_backup"):
+            print("[FAIL] Backup permission ('can_backup') is disabled for this member.", file=sys.stderr)
+            return 1
         return cmd_win_backup(cfg, rest)
     if cmd == "restore":
+        if cfg.get("enabled") and not has_cluster_perm(cfg, "can_backup"):
+            print("[FAIL] Backup/restore permission ('can_backup') is disabled for this member.", file=sys.stderr)
+            return 1
         return cmd_win_restore(cfg, rest)
     if cmd == "console":
         inline = any(a in ("--inline", "--here", "--attach") for a in rest)

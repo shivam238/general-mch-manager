@@ -1473,12 +1473,22 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
     nav = nav_state if nav_state is not None else {}
     while True:
         cur_cfg = c.load_cluster_config()
+        is_owner = c.is_cluster_owner(cur_cfg)
         is_admin = c.is_cluster_admin(cur_cfg)
+        can_invite = c.has_cluster_perm(cur_cfg, "can_invite")
         opts = []
-        if is_admin:
-            opts.extend([
+        if can_invite:
+            opts.append(
                 ("invite", "Invite Friend (Pair)", "Generate invite token or add a peer (pair-init / peer-add)"),
-                ("manage_admins", "Manage Admins", "Promote or demote co-host admins (admin)"),
+            )
+        if is_admin:
+            opts.append(
+                ("manage_perms", "Manage Permissions", "Change permissions of non-admin members (perms)"),
+            )
+        if is_owner:
+            opts.extend([
+                ("manage_admins", "Manage Admins", "Promote or demote co-host admins (owner only)"),
+                ("transfer_owner", "Transfer Cluster Owner", "Shift main cluster ownership to another host"),
             ])
         opts.extend([
             ("sync_push", "Sync Push to Cloud", "Force upload current world snapshot (sync-push)"),
@@ -1536,11 +1546,51 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
                 _pause_before_menu()
             continue
 
-        if choice == "manage_admins":
+        if choice == "manage_perms":
+            owner_id = c.effective_cluster_owner(cur_cfg)
             admins = c.normalize_admins_list(cur_cfg.get("admins"))
             my_id = str(cur_cfg.get("node_id") or "")
             peers = dict(cur_cfg.get("peers") or {})
-            member_ids = sorted({x for x in ([my_id] + list(peers.keys()) + admins) if x})
+            targets = [
+                pid for pid in sorted(peers.keys())
+                if pid != owner_id and (is_owner or pid not in admins)
+            ]
+            if not targets:
+                print("\n[INFO] No configurable non-admin members found.")
+                _pause_before_menu()
+                continue
+            p_opts: list[tuple[str, str, str]] = []
+            for pid in targets:
+                pinfo = peers.get(pid) if isinstance(peers.get(pid), dict) else {}
+                pname = str((pinfo or {}).get("name") or pid)
+                eff = c.get_member_permissions(cur_cfg, pid)
+                summary = ", ".join(k.replace("can_", "") for k, v in eff.items() if v) or "none"
+                p_opts.append((pid, f"{pname} ({pid})", f"Enabled: {summary}"))
+            p_opts.append(("__back__", "Back", "Cancel"))
+            target_pid = c.prompt_menu_tui("PASSMYWORLD • SELECT MEMBER", p_opts, allow_back=True)
+            if not target_pid or target_pid == "__back__":
+                continue
+            while True:
+                cur_cfg = c.load_cluster_config()
+                eff = c.get_member_permissions(cur_cfg, target_pid)
+                perm_opts: list[tuple[str, str, str]] = []
+                for pk, label in c.MEMBER_PERM_LABELS.items():
+                    val = bool(eff.get(pk, False))
+                    perm_opts.append((pk, f"[{'ON ' if val else 'OFF'}] {label}", f"Toggle {pk}"))
+                perm_opts.append(("__back__", "Done", "Return"))
+                picked_p = c.prompt_menu_tui(f"PASSMYWORLD • PERMS ({target_pid})", perm_opts, allow_back=True)
+                if not picked_p or picked_p == "__back__":
+                    break
+                next_val = "off" if eff.get(picked_p, False) else "on"
+                c.main(["perms", "set", target_pid, f"{picked_p}={next_val}"])
+            continue
+
+        if choice == "manage_admins":
+            admins = c.normalize_admins_list(cur_cfg.get("admins"))
+            owner_id = c.effective_cluster_owner(cur_cfg)
+            my_id = str(cur_cfg.get("node_id") or "")
+            peers = dict(cur_cfg.get("peers") or {})
+            member_ids = sorted({x for x in ([owner_id, my_id] + list(peers.keys()) + admins) if x})
             if not member_ids:
                 print("\n[INFO] No cluster members found.")
                 _pause_before_menu()
@@ -1549,14 +1599,19 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
             for mid in member_ids:
                 pinfo = peers.get(mid) if isinstance(peers.get(mid), dict) else {}
                 mname = str((pinfo or {}).get("name") or ((cur_cfg.get("node_name") or cur_cfg.get("display_name") or mid) if mid == my_id else mid))
+                is_own = bool(owner_id and mid == owner_id)
                 is_adm = mid in admins
-                role_tag = "Admin" if is_adm else "Member"
+                role_tag = "Owner" if is_own else ("Admin" if is_adm else "Member")
                 you_tag = " (you)" if mid == my_id else ""
-                action_hint = "Demote from Admin" if is_adm else "Promote to Admin"
+                action_hint = "Main Owner (use Transfer Owner)" if is_own else ("Demote from Admin" if is_adm else "Promote to Admin")
                 m_opts.append((mid, f"{mname}{you_tag} [{role_tag}]", action_hint))
             m_opts.append(("__back__", "Back", "Cancel"))
             target_mid = c.prompt_menu_tui("PASSMYWORLD • MANAGE ADMINS", m_opts, allow_back=True)
             if not target_mid or target_mid == "__back__":
+                continue
+            if owner_id and target_mid == owner_id:
+                print("\n[WARN] Cannot demote the Cluster Owner. Use Transfer Cluster Owner first.")
+                _pause_before_menu()
                 continue
             if target_mid in admins:
                 if len(admins) <= 1:
@@ -1566,6 +1621,31 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
                 c.main(["admin", "remove", target_mid])
             else:
                 c.main(["admin", "add", target_mid])
+            _pause_before_menu()
+            continue
+
+        if choice == "transfer_owner":
+            peers = dict(cur_cfg.get("peers") or {})
+            if not peers:
+                print("\n[INFO] No peers configured to transfer ownership to.")
+                _pause_before_menu()
+                continue
+            o_opts: list[tuple[str, str, str]] = []
+            for pid in sorted(peers.keys()):
+                pinfo = peers.get(pid) if isinstance(peers.get(pid), dict) else {}
+                pname = str((pinfo or {}).get("name") or pid)
+                o_opts.append((pid, f"{pname} ({pid})", "Make main Cluster Owner"))
+            o_opts.append(("__back__", "Back", "Cancel"))
+            target_oid = c.prompt_menu_tui("PASSMYWORLD • TRANSFER CLUSTER OWNER", o_opts, allow_back=True)
+            if not target_oid or target_oid == "__back__":
+                continue
+            if c.sys.stdin.isatty():
+                ans = _menu_prompt_line(f"\nTransfer main Cluster Owner to '{target_oid}'? Type TRANSFER to confirm: ")
+                if ans != "TRANSFER":
+                    print("Cancelled.")
+                    _pause_before_menu()
+                    continue
+            c.main(["owner", "transfer", target_oid])
             _pause_before_menu()
             continue
 
@@ -1700,12 +1780,12 @@ def _menu_run_tools(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = 
             ("domain", "DuckDNS Domain", "View or set constant tailscale/DDNS domain"),
             ("peers", "Cluster Peers", "Show configured peers & addresses"),
         ]
+        if c.has_cluster_perm(cur_cfg, "can_cleanup"):
+            opts.append(("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"))
+        if c.has_cluster_perm(cur_cfg, "can_recover"):
+            opts.append(("recover", "Break-Glass Recover", "Take ownership if peer PC is confirmed OFF"))
         if is_admin:
-            opts.extend([
-                ("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"),
-                ("recover", "Break-Glass Recover", "Take ownership if peer PC is confirmed OFF"),
-                ("advanced", "Advanced / Admin", "Invite/Kick peers, Manage Admins, Sync Push, Set Path, Agent, Leave"),
-            ])
+            opts.append(("advanced", "Advanced / Admin", "Permissions, Admins, Owner, Invite/Kick, Sync Push, Agent, Leave"))
         else:
             opts.append(
                 ("host_tools", "Host & Member Tools", "Sync Push, Set Path, Host Agent, Remove Profile, Leave"),

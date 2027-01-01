@@ -687,7 +687,7 @@ def _run_setup_wizard_impl(
         if isinstance(payload.get("all_peers"), dict):
             merge_remote_peers(cfg, payload["all_peers"], persist=False)
         cfg["peers"].pop(d_id, None)
-        from utils.cluster_state import normalize_admins_list
+        from utils.cluster_state import normalize_admins_list, normalize_member_permissions
         tok_admins = normalize_admins_list(payload.get("admins"))
         if tok_admins:
             cfg["admins"] = tok_admins
@@ -695,6 +695,13 @@ def _run_setup_wizard_impl(
             cfg["admins"] = [str(payload["initial_owner_id"]).strip()]
         elif (payload.get("peer") or {}).get("node_id"):
             cfg["admins"] = [str(payload["peer"]["node_id"]).strip()]
+        tok_owner = str(payload.get("cluster_owner") or "").strip()
+        if tok_owner:
+            cfg["cluster_owner"] = tok_owner
+        elif cfg.get("admins"):
+            cfg["cluster_owner"] = str(cfg["admins"][0]).strip()
+        if isinstance(payload.get("member_permissions"), dict):
+            cfg["member_permissions"] = normalize_member_permissions(payload.get("member_permissions"))
         save_cluster_config(cfg)
         try:
             from utils.cluster_state import ensure_server_marker
@@ -967,9 +974,13 @@ def _run_setup_wizard_impl(
         from utils.cluster_state import normalize_admins_list
         if not normalize_admins_list(cfg.get("admins")):
             cfg["admins"] = [d_id]
+        if not str(cfg.get("cluster_owner") or "").strip():
+            cfg["cluster_owner"] = str(cfg["admins"][0]).strip()
     else:
         cfg["allow_console"] = True  # Primary host keeps console enabled
+        cfg["cluster_owner"] = d_id
         cfg["admins"] = [d_id]
+        cfg["member_permissions"] = {}
     cfg["invite_allow_console"] = invite_console
     cfg["portable_cli"] = True
     cfg["peers"] = dict(cfg.get("peers") or {})

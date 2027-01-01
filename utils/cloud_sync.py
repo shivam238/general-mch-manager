@@ -22,7 +22,15 @@ try:
 except ImportError:
     requests = None
 
-from utils.cluster_state import load_cluster_config, merge_remote_peers, normalize_admins_list, save_cluster_config, sign_cluster_headers
+from utils.cluster_state import (
+    effective_cluster_owner,
+    load_cluster_config,
+    merge_remote_peers,
+    normalize_admins_list,
+    normalize_member_permissions,
+    save_cluster_config,
+    sign_cluster_headers,
+)
 from utils import s3_client
 from utils.sync_manifest import (
     apply_staged_sync,
@@ -174,13 +182,38 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
     if isinstance(state.get("peers"), dict):
         merge_remote_peers(cfg, state["peers"], persist=True)
     remote_admins = normalize_admins_list(state.get("admins"))
-    if remote_admins and remote_admins != normalize_admins_list(cfg.get("admins")):
+    remote_owner = str(state.get("cluster_owner") or "").strip() or (remote_admins[0] if remote_admins else "")
+    has_remote_perms = isinstance(state.get("member_permissions"), dict)
+    remote_perms = normalize_member_permissions(state.get("member_permissions")) if has_remote_perms else {}
+    cur_admins = normalize_admins_list(cfg.get("admins"))
+    cur_owner = str(cfg.get("cluster_owner") or "").strip()
+    cur_perms = normalize_member_permissions(cfg.get("member_permissions"))
+    need_save = (
+        (remote_admins and remote_admins != cur_admins)
+        or (remote_owner and remote_owner != cur_owner)
+        or (has_remote_perms and remote_perms != cur_perms)
+    )
+    if need_save:
         try:
             cur = load_cluster_config()
-            if remote_admins != normalize_admins_list(cur.get("admins")):
+            changed = False
+            if remote_admins and remote_admins != normalize_admins_list(cur.get("admins")):
                 cur["admins"] = remote_admins
+                changed = True
+            if remote_owner and remote_owner != str(cur.get("cluster_owner") or "").strip():
+                cur["cluster_owner"] = remote_owner
+                changed = True
+            if has_remote_perms and remote_perms != normalize_member_permissions(cur.get("member_permissions")):
+                cur["member_permissions"] = remote_perms
+                changed = True
+            if changed:
                 save_cluster_config(cur)
-            cfg["admins"] = remote_admins
+            if remote_admins:
+                cfg["admins"] = remote_admins
+            if remote_owner:
+                cfg["cluster_owner"] = remote_owner
+            if has_remote_perms:
+                cfg["member_permissions"] = remote_perms
         except Exception:
             pass
 
@@ -482,6 +515,9 @@ def register_cloud_peer(
     admins = normalize_admins_list(cfg.get("admins"))
     if admins:
         payload["admins"] = admins
+    owner_id = effective_cluster_owner(cfg)
+    if owner_id:
+        payload["cluster_owner"] = owner_id
     ok, code, data = _do_request(
         cfg,
         "POST",
@@ -513,6 +549,40 @@ def set_cloud_admins(cfg: dict[str, Any], admins: list[str]) -> tuple[bool, str,
         "POST",
         "set-admins",
         payload={"requester_id": str(cfg.get("node_id") or "").strip(), "admins": clean},
+        timeout=8.0,
+    )
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def set_cloud_owner(cfg: dict[str, Any], new_owner: str) -> tuple[bool, str, dict[str, Any]]:
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "transfer-owner",
+        payload={"requester_id": str(cfg.get("node_id") or "").strip(), "new_owner": str(new_owner or "").strip()},
+        timeout=8.0,
+    )
+    st = dict(data.get("state") or {})
+    _sync_peers_from_cloud_state(cfg, st)
+    return ok, str(data.get("msg") or f"HTTP {code}"), st
+
+
+def set_cloud_permissions(
+    cfg: dict[str, Any],
+    target_id: str,
+    permissions: dict[str, bool],
+) -> tuple[bool, str, dict[str, Any]]:
+    ok, code, data = _do_request(
+        cfg,
+        "POST",
+        "set-permissions",
+        payload={
+            "requester_id": str(cfg.get("node_id") or "").strip(),
+            "target_id": str(target_id or "").strip(),
+            "permissions": dict(permissions or {}),
+        },
         timeout=8.0,
     )
     st = dict(data.get("state") or {})

@@ -138,8 +138,11 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
                 "port": port,
             }
 
-    if cfg.get("enabled") and not c.is_cluster_admin(cfg):
-        print("[FAIL] Admin permission required to generate cluster invites.", file=sys.stderr)
+    if cfg.get("enabled") and reset_mode and not c.is_cluster_owner(cfg):
+        print("[FAIL] Only the Cluster Owner can reset the cluster.", file=sys.stderr)
+        return 1
+    if cfg.get("enabled") and not c.has_cluster_perm(cfg, "can_invite"):
+        print("[FAIL] Invite permission required to generate cluster invites.", file=sys.stderr)
         return 1
 
     cfg["enabled"] = True
@@ -149,12 +152,16 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
     cfg["cluster_secret"] = secret
     cfg["peers"] = existing_peers
     cur_admins = c.normalize_admins_list(cfg.get("admins"))
+    cur_owner = str(cfg.get("cluster_owner") or "").strip()
     if not append_mode:
+        cfg["cluster_owner"] = my_id
         cfg["admins"] = [my_id]
-    elif not cur_admins:
-        cfg["admins"] = [my_id]
-    elif my_id not in cur_admins:
-        cfg["admins"] = cur_admins + [my_id]
+        cfg["member_permissions"] = {}
+    else:
+        if not cur_admins:
+            cfg["admins"] = [my_id]
+        if not cur_owner:
+            cfg["cluster_owner"] = str(cfg["admins"][0]).strip() if cfg["admins"] else my_id
     if args.coordinator_url is not None:
         cfg["coordinator_url"] = args.coordinator_url
     c.save_cluster_config(cfg)
@@ -213,7 +220,9 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
+        "cluster_owner": c.effective_cluster_owner(cfg) or my_id,
         "admins": c.normalize_admins_list(cfg.get("admins")) or [my_id],
+        "member_permissions": c.normalize_member_permissions(cfg.get("member_permissions")),
         "peer": {
             "node_id": my_id,
             "name": my_name,
@@ -437,6 +446,13 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         cfg["admins"] = [str(payload["initial_owner_id"]).strip()]
     elif peer.get("node_id"):
         cfg["admins"] = [str(peer["node_id"]).strip()]
+    tok_owner = str(payload.get("cluster_owner") or "").strip()
+    if tok_owner:
+        cfg["cluster_owner"] = tok_owner
+    elif cfg.get("admins"):
+        cfg["cluster_owner"] = str(cfg["admins"][0]).strip()
+    if isinstance(payload.get("member_permissions"), dict):
+        cfg["member_permissions"] = c.normalize_member_permissions(payload.get("member_permissions"))
     c.save_cluster_config(cfg)
     try:
         c.ensure_server_marker(cfg)
@@ -797,6 +813,14 @@ def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int
     if not c.is_cluster_admin(cfg):
         print("[FAIL] Admin permission required to kick a cluster member.", file=sys.stderr)
         return 1
+    owner_id = c.effective_cluster_owner(cfg)
+    cur_admins = c.normalize_admins_list(cfg.get("admins"))
+    if owner_id and pid == owner_id:
+        print(f"[FAIL] Cannot kick the Cluster Owner ('{owner_id}'). Transfer ownership first.", file=sys.stderr)
+        return 1
+    if pid in cur_admins and not c.is_cluster_owner(cfg):
+        print(f"[FAIL] Only the Cluster Owner can kick another admin ('{pid}').", file=sys.stderr)
+        return 1
 
     own = c.load_ownership(cfg)
     active_owner = str(own.get("owner_id") or "")
@@ -890,7 +914,9 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         cur_cfg["cloud_prefix"] = ""
         cur_cfg["coordinator_url"] = ""
         cur_cfg["peers"] = {}
+        cur_cfg["cluster_owner"] = ""
         cur_cfg["admins"] = []
+        cur_cfg["member_permissions"] = {}
         cur_cfg["revoked_peers"] = []
         saved_cfg = c.save_cluster_config(cur_cfg)
         own_clr = c.load_ownership(saved_cfg)
@@ -914,44 +940,51 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
 
 
 def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
-    """View or update cluster admin roles (promote/demote co-hosts)."""
+    """View or update cluster admin roles (only Cluster Owner can promote/demote admins)."""
     c = _cli()
     if not cfg.get("enabled"):
         print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
         return 1
     sub = str(rest[0]).strip().lower() if rest else "list"
     admins = c.normalize_admins_list(cfg.get("admins"))
+    owner_id = c.effective_cluster_owner(cfg)
     peers = dict(cfg.get("peers") or {})
     my_id = str(cfg.get("node_id") or "").strip()
 
     if sub in ("list", "ls", "show"):
-        print("\n========== CLUSTER ADMINS ==========")
-        if not admins:
-            print("  (Legacy open cluster — all paired members currently have admin access)")
-            print(f"  To lock down admin roles to this host, run: mcserver admin add {my_id}")
+        print("\n========== CLUSTER ROLES ==========")
+        if not owner_id and not admins:
+            print("  (Legacy open cluster — all paired members currently have full access)")
+            print(f"  To claim Cluster Owner & lock down roles, run: mcserver admin add {my_id}")
         else:
-            for aid in admins:
-                tag = " [YOU]" if aid == my_id else ""
-                p_name = cfg.get("node_name") if aid == my_id else str((peers.get(aid) or {}).get("name") or aid)
-                print(f"  [ADMIN] {p_name} ({aid}){tag}")
-            co_hosts = [pid for pid in sorted(peers.keys()) if pid not in admins]
-            for pid in co_hosts:
-                p_name = str((peers.get(pid) or {}).get("name") or pid)
-                print(f"  [HOST ] {p_name} ({pid})")
+            all_ids = sorted({x for x in ([owner_id, my_id] + admins + list(peers.keys())) if x})
+            for nid in all_ids:
+                tag = " [YOU]" if nid == my_id else ""
+                p_name = cfg.get("node_name") if nid == my_id else str((peers.get(nid) or {}).get("name") or nid)
+                if nid == owner_id:
+                    role = "OWNER"
+                elif nid in admins:
+                    role = "ADMIN"
+                else:
+                    role = "HOST "
+                print(f"  [{role}] {p_name} ({nid}){tag}")
         return 0
 
     if sub not in ("add", "promote", "remove", "demote") or len(rest) < 2 or not str(rest[1]).strip():
         print("Usage: mcserver admin [list | add <node_id> | remove <node_id>]", file=sys.stderr)
         return 2
 
-    if not c.is_cluster_admin(cfg):
-        print("[FAIL] Admin permission required to change cluster admin roles.", file=sys.stderr)
+    if not c.is_cluster_owner(cfg):
+        print("[FAIL] Only the Cluster Owner can promote or demote admins.", file=sys.stderr)
         return 1
 
     target_id = str(rest[1]).strip()
-    was_legacy_empty = not admins
+    was_legacy_empty = not admins and not owner_id
     if was_legacy_empty:
         admins = [my_id]
+        owner_id = my_id
+    elif owner_id and owner_id not in admins:
+        admins = [owner_id] + admins
 
     if sub in ("add", "promote"):
         if target_id != my_id and target_id not in peers:
@@ -962,6 +995,9 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
             return 0
         new_admins = admins if (was_legacy_empty and target_id == my_id) else (admins + [target_id])
     else:
+        if target_id == owner_id:
+            print(f"[FAIL] Cannot demote the Cluster Owner ('{owner_id}'). Transfer ownership first.", file=sys.stderr)
+            return 1
         if target_id not in admins:
             print(f"[INFO] '{target_id}' is not an admin.")
             return 0
@@ -971,18 +1007,22 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
         new_admins = [a for a in admins if a != target_id]
 
     prev_admins = c.normalize_admins_list(cfg.get("admins"))
+    prev_owner = str(cfg.get("cluster_owner") or "").strip()
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()
+        if not str(cur_cfg.get("cluster_owner") or "").strip():
+            cur_cfg["cluster_owner"] = owner_id
         cur_cfg["admins"] = new_admins
         c.save_cluster_config(cur_cfg)
 
     if c.cloud_configured(cfg):
         ok_ca, msg_ca, _ = c.set_cloud_admins(cfg, new_admins)
         if not ok_ca:
-            if "HTTP 403" in str(msg_ca) or "Admin permission required" in str(msg_ca):
+            if "HTTP 403" in str(msg_ca) or "Admin permission required" in str(msg_ca) or "Owner" in str(msg_ca):
                 with c.cluster_mutex(timeout_seconds=10.0):
                     rev_cfg = c.load_cluster_config()
                     rev_cfg["admins"] = prev_admins
+                    rev_cfg["cluster_owner"] = prev_owner
                     c.save_cluster_config(rev_cfg)
                 print(f"[FAIL] Cloud coordinator rejected admin change: {msg_ca}", file=sys.stderr)
                 return 1
@@ -991,7 +1031,13 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
     secret = str(cfg.get("cluster_secret") or "")
     peer_list = sorted(peers.keys())
     if secret and peer_list:
-        res_p = _post_to_peers_parallel(cfg, secret, peer_list, "/v1/cluster/admins-sync", {"admins": new_admins})
+        res_p = _post_to_peers_parallel(
+            cfg,
+            secret,
+            peer_list,
+            "/v1/cluster/admins-sync",
+            {"admins": new_admins, "cluster_owner": owner_id},
+        )
         ok_peers = [pid for pid, ok_r, _ in res_p if ok_r]
         off_peers = [pid for pid, ok_r, _ in res_p if not ok_r]
         if ok_peers:
@@ -1000,5 +1046,194 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
             print(f"  - Offline peers will sync automatically when Cloud/peer reconnects: {', '.join(off_peers)}")
 
     verb = "Promoted" if sub in ("add", "promote") else "Demoted"
-    print(f"[ OK ] {verb} '{target_id}'. Current admins: {', '.join(new_admins)}")
+    print(f"[ OK ] {verb} '{target_id}'. Owner: {owner_id} | Admins: {', '.join(new_admins)}")
+    return 0
+
+
+def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
+    """View or transfer the single main Cluster Owner role."""
+    c = _cli()
+    if not cfg.get("enabled"):
+        print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+    sub = str(rest[0]).strip().lower() if rest else "show"
+    owner_id = c.effective_cluster_owner(cfg)
+    my_id = str(cfg.get("node_id") or "").strip()
+    peers = dict(cfg.get("peers") or {})
+
+    if sub in ("show", "status", "list"):
+        if not owner_id:
+            print("Cluster Owner: (Legacy open cluster — unset)")
+        else:
+            you = " [YOU]" if owner_id == my_id else ""
+            o_name = cfg.get("node_name") if owner_id == my_id else str((peers.get(owner_id) or {}).get("name") or owner_id)
+            print(f"Cluster Owner: {o_name} ({owner_id}){you}")
+        return 0
+
+    if sub not in ("transfer", "shift", "set") or len(rest) < 2 or not str(rest[1]).strip():
+        print("Usage: mcserver owner [show | transfer <node_id>]", file=sys.stderr)
+        return 2
+
+    if not c.is_cluster_owner(cfg):
+        print("[FAIL] Only the current Cluster Owner can transfer ownership.", file=sys.stderr)
+        return 1
+
+    target_id = str(rest[1]).strip()
+    if target_id == owner_id:
+        print(f"[INFO] '{target_id}' is already the Cluster Owner.")
+        return 0
+    if target_id != my_id and target_id not in peers:
+        print(f"[FAIL] Unknown peer '{target_id}'. Add or pair them first.", file=sys.stderr)
+        return 1
+
+    prev_owner = str(cfg.get("cluster_owner") or "").strip()
+    prev_admins = c.normalize_admins_list(cfg.get("admins"))
+    new_admins = list(prev_admins) if prev_admins else ([my_id] if my_id else [])
+    if target_id not in new_admins:
+        new_admins.append(target_id)
+    if prev_owner and prev_owner not in new_admins:
+        new_admins.insert(0, prev_owner)
+
+    with c.cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = c.load_cluster_config()
+        cur_cfg["cluster_owner"] = target_id
+        cur_cfg["admins"] = new_admins
+        c.save_cluster_config(cur_cfg)
+
+    if c.cloud_configured(cfg):
+        ok_co, msg_co, _ = c.set_cloud_owner(cfg, target_id)
+        if not ok_co:
+            if "HTTP 403" in str(msg_co) or "Owner" in str(msg_co):
+                with c.cluster_mutex(timeout_seconds=10.0):
+                    rev_cfg = c.load_cluster_config()
+                    rev_cfg["cluster_owner"] = prev_owner
+                    rev_cfg["admins"] = prev_admins
+                    c.save_cluster_config(rev_cfg)
+                print(f"[FAIL] Cloud coordinator rejected owner transfer: {msg_co}", file=sys.stderr)
+                return 1
+            print(f"[WARN] Local owner updated, but Cloud update failed: {msg_co}")
+
+    secret = str(cfg.get("cluster_secret") or "")
+    peer_list = sorted(peers.keys())
+    if secret and peer_list:
+        res_p = _post_to_peers_parallel(
+            cfg,
+            secret,
+            peer_list,
+            "/v1/cluster/owner-transfer",
+            {"new_owner": target_id, "admins": new_admins},
+        )
+        ok_peers = [pid for pid, ok_r, _ in res_p if ok_r]
+        off_peers = [pid for pid, ok_r, _ in res_p if not ok_r]
+        if ok_peers:
+            print(f"  - Synced new Cluster Owner to online peers: {', '.join(ok_peers)}")
+        if off_peers:
+            print(f"  - Offline peers will sync when Cloud/peer reconnects: {', '.join(off_peers)}")
+
+    print(f"[ OK ] Transferred Cluster Owner to '{target_id}'.")
+    return 0
+
+
+def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
+    """View or update per-member permissions (Admins/Owner can configure non-admin members)."""
+    c = _cli()
+    if not cfg.get("enabled"):
+        print("[FAIL] Cluster mode is not enabled on this host.", file=sys.stderr)
+        return 1
+    sub = str(rest[0]).strip().lower() if rest else "list"
+    peers = dict(cfg.get("peers") or {})
+    my_id = str(cfg.get("node_id") or "").strip()
+    owner_id = c.effective_cluster_owner(cfg)
+    admins = c.normalize_admins_list(cfg.get("admins"))
+
+    if sub in ("list", "ls", "show"):
+        target_filter = str(rest[1]).strip() if len(rest) > 1 else ""
+        member_ids = [target_filter] if target_filter else sorted({x for x in ([my_id] + list(peers.keys()) + admins) if x})
+        print("\n========== MEMBER PERMISSIONS ==========")
+        for mid in member_ids:
+            p_name = cfg.get("node_name") if mid == my_id else str((peers.get(mid) or {}).get("name") or mid)
+            role = "OWNER" if mid == owner_id else ("ADMIN" if mid in admins else "HOST")
+            eff = c.get_member_permissions(cfg, mid)
+            flags = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in eff.items())
+            print(f"  [{role}] {p_name} ({mid}): {flags}")
+        return 0
+
+    if sub != "set" or len(rest) < 3:
+        valid_keys = ", ".join(c.DEFAULT_MEMBER_PERMS.keys())
+        print(f"Usage: mcserver perms [list [node_id] | set <node_id> <perm>=<on|off> ...]\nValid perms: {valid_keys}", file=sys.stderr)
+        return 2
+
+    if not c.is_cluster_admin(cfg):
+        print("[FAIL] Admin permission required to change member permissions.", file=sys.stderr)
+        return 1
+
+    target_id = str(rest[1]).strip()
+    if target_id != my_id and target_id not in peers:
+        print(f"[FAIL] Unknown peer '{target_id}'. Add or pair them first.", file=sys.stderr)
+        return 1
+    if owner_id and target_id == owner_id:
+        print("[FAIL] Cannot restrict or modify permissions of the Cluster Owner.", file=sys.stderr)
+        return 1
+    if target_id in admins and not c.is_cluster_owner(cfg):
+        print("[FAIL] Only the Cluster Owner can manage admin roles/permissions.", file=sys.stderr)
+        return 1
+
+    updates: dict[str, bool] = {}
+    for kv in rest[2:]:
+        if "=" not in kv:
+            print(f"[FAIL] Expected <perm>=<on|off>, got '{kv}'.", file=sys.stderr)
+            return 2
+        k, v = kv.split("=", 1)
+        k = k.strip()
+        v_low = v.strip().lower()
+        if k not in c.DEFAULT_MEMBER_PERMS:
+            print(f"[FAIL] Unknown permission '{k}'. Valid: {', '.join(c.DEFAULT_MEMBER_PERMS.keys())}", file=sys.stderr)
+            return 2
+        if v_low in ("on", "true", "1", "yes"):
+            updates[k] = True
+        elif v_low in ("off", "false", "0", "no"):
+            updates[k] = False
+        else:
+            print(f"[FAIL] Invalid value '{v}' for '{k}'. Use on/off.", file=sys.stderr)
+            return 2
+
+    prev_all_perms = c.normalize_member_permissions(cfg.get("member_permissions"))
+    next_all_perms = {k: dict(v) for k, v in prev_all_perms.items()}
+    cur_target_perms = dict(next_all_perms.get(target_id) or {})
+    cur_target_perms.update(updates)
+    next_all_perms[target_id] = cur_target_perms
+
+    with c.cluster_mutex(timeout_seconds=10.0):
+        cur_cfg = c.load_cluster_config()
+        cur_cfg["member_permissions"] = next_all_perms
+        c.save_cluster_config(cur_cfg)
+
+    if c.cloud_configured(cfg):
+        ok_cp, msg_cp, _ = c.set_cloud_permissions(cfg, target_id, cur_target_perms)
+        if not ok_cp:
+            if "HTTP 403" in str(msg_cp) or "Admin" in str(msg_cp) or "Owner" in str(msg_cp):
+                with c.cluster_mutex(timeout_seconds=10.0):
+                    rev_cfg = c.load_cluster_config()
+                    rev_cfg["member_permissions"] = prev_all_perms
+                    c.save_cluster_config(rev_cfg)
+                print(f"[FAIL] Cloud coordinator rejected permission update: {msg_cp}", file=sys.stderr)
+                return 1
+            print(f"[WARN] Local permissions updated, but Cloud update failed: {msg_cp}")
+
+    secret = str(cfg.get("cluster_secret") or "")
+    peer_list = sorted(peers.keys())
+    if secret and peer_list:
+        res_p = _post_to_peers_parallel(
+            cfg,
+            secret,
+            peer_list,
+            "/v1/cluster/perms-sync",
+            {"target_id": target_id, "permissions": cur_target_perms},
+        )
+        ok_peers = [pid for pid, ok_r, _ in res_p if ok_r]
+        if ok_peers:
+            print(f"  - Synced permissions to online peers: {', '.join(ok_peers)}")
+
+    eff = c.get_member_permissions(c.load_cluster_config(), target_id)
+    print(f"[ OK ] Updated permissions for '{target_id}': " + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in eff.items()))
     return 0

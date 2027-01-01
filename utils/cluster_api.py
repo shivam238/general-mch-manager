@@ -592,7 +592,9 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
             "node_id": cfg["node_id"],
             "node_name": cfg["node_name"],
             "os": cfg["os"],
+            "cluster_owner": str(cfg.get("cluster_owner") or "").strip(),
             "admins": [str(x).strip() for x in (cfg.get("admins") or []) if str(x).strip()],
+            "member_permissions": cfg.get("member_permissions") if isinstance(cfg.get("member_permissions"), dict) else {},
             "ownership": own,
             "runtime": rt,
             "active_operation": get_active_operation(get_cluster_state_dir()),
@@ -709,8 +711,15 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
-                if cur_admins and sender not in cur_admins:
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                if (cur_owner or cur_admins) and sender != cur_owner and sender not in cur_admins:
                     _send_json(handler, {"ok": False, "msg": "Only a cluster admin can rotate cluster_secret"}, code=403)
+                    return True
+                if revoked_id and cur_owner and revoked_id == cur_owner:
+                    _send_json(handler, {"ok": False, "msg": "Cannot kick/revoke the Cluster Owner"}, code=403)
+                    return True
+                if revoked_id and revoked_id in cur_admins and cur_owner and sender != cur_owner:
+                    _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can revoke another admin"}, code=403)
                     return True
                 cur_cfg["cluster_secret"] = new_secret
                 if revoked_id:
@@ -743,15 +752,74 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             if not clean_admins:
                 _send_json(handler, {"ok": False, "msg": "admins cannot be empty"}, code=400)
                 return True
+            req_owner = str(body.get("cluster_owner") or "").strip()
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
-                if cur_admins and sender not in cur_admins:
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                if cur_owner and sender != cur_owner:
+                    _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can update admin roles"}, code=403)
+                    return True
+                if not cur_owner and cur_admins and sender not in cur_admins:
                     _send_json(handler, {"ok": False, "msg": "Only a cluster admin can update admin roles"}, code=403)
                     return True
+                if cur_owner and cur_owner not in clean_admins:
+                    clean_admins.insert(0, cur_owner)
+                if not cur_owner and req_owner:
+                    cur_cfg["cluster_owner"] = req_owner
                 cur_cfg["admins"] = clean_admins
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "admins": clean_admins})
+            return True
+
+        if path == "/v1/cluster/owner-transfer":
+            sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            new_owner = str(body.get("new_owner") or "").strip()
+            if not new_owner:
+                _send_json(handler, {"ok": False, "msg": "new_owner required"}, code=400)
+                return True
+            with cluster_mutex(timeout_seconds=10.0):
+                cur_cfg = load_cluster_config()
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                if cur_owner and sender != cur_owner:
+                    _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can transfer ownership"}, code=403)
+                    return True
+                cur_cfg["cluster_owner"] = new_owner
+                if new_owner not in cur_admins:
+                    cur_admins.append(new_owner)
+                if cur_owner and cur_owner not in cur_admins:
+                    cur_admins.insert(0, cur_owner)
+                cur_cfg["admins"] = cur_admins
+                save_cluster_config(cur_cfg)
+            _send_json(handler, {"ok": True, "cluster_owner": new_owner, "admins": cur_admins})
+            return True
+
+        if path == "/v1/cluster/perms-sync":
+            sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            target_id = str(body.get("target_id") or "").strip()
+            raw_perms = body.get("permissions")
+            if not target_id or not isinstance(raw_perms, dict):
+                _send_json(handler, {"ok": False, "msg": "target_id and permissions object required"}, code=400)
+                return True
+            with cluster_mutex(timeout_seconds=10.0):
+                cur_cfg = load_cluster_config()
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                if (cur_owner or cur_admins) and sender != cur_owner and sender not in cur_admins:
+                    _send_json(handler, {"ok": False, "msg": "Only a cluster admin can update member permissions"}, code=403)
+                    return True
+                if cur_owner and target_id == cur_owner:
+                    _send_json(handler, {"ok": False, "msg": "Cannot modify permissions of the Cluster Owner"}, code=403)
+                    return True
+                if target_id in cur_admins and cur_owner and sender != cur_owner:
+                    _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can manage admin permissions"}, code=403)
+                    return True
+                cur_all = cur_cfg.get("member_permissions") if isinstance(cur_cfg.get("member_permissions"), dict) else {}
+                cur_all[target_id] = {str(k): bool(v) for k, v in raw_perms.items()}
+                cur_cfg["member_permissions"] = cur_all
+                save_cluster_config(cur_cfg)
+            _send_json(handler, {"ok": True, "target_id": target_id})
             return True
 
         if path == "/v1/cluster/peer-join":

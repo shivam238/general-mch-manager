@@ -600,11 +600,30 @@ def load_cluster_config() -> dict[str, Any]:
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
         "portable_cli": bool(raw.get("portable_cli", False)),
         "peers": raw.get("peers") if isinstance(raw.get("peers"), dict) else {},
+        "cluster_owner": str(raw.get("cluster_owner") or "").strip(),
         "admins": normalize_admins_list(raw.get("admins")),
+        "member_permissions": normalize_member_permissions(raw.get("member_permissions")),
         "revoked_peers": [str(x) for x in (raw.get("revoked_peers") or []) if str(x).strip()] if isinstance(raw.get("revoked_peers"), list) else [],
         "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {},
     }
     return cfg
+
+
+DEFAULT_MEMBER_PERMS: dict[str, bool] = {
+    "can_host": True,
+    "can_backup": True,
+    "can_invite": False,
+    "can_recover": False,
+    "can_cleanup": False,
+}
+
+MEMBER_PERM_LABELS: dict[str, str] = {
+    "can_host": "Start / Stop / Pause Hosting",
+    "can_backup": "Create & Restore Backups",
+    "can_invite": "Generate Invite Tokens",
+    "can_recover": "Break-Glass Recover",
+    "can_cleanup": "Cloud Storage Cleanup",
+}
 
 
 def normalize_admins_list(raw_admins: Any) -> list[str]:
@@ -619,15 +638,71 @@ def normalize_admins_list(raw_admins: Any) -> list[str]:
     return out
 
 
-def is_cluster_admin(cfg: dict[str, Any], node_id: str | None = None) -> bool:
-    """True when node_id is an admin of this cluster (legacy clusters without 'admins' stay open)."""
+def normalize_member_permissions(raw_perms: Any) -> dict[str, dict[str, bool]]:
+    """Normalize per-member permission overrides against DEFAULT_MEMBER_PERMS."""
+    if not isinstance(raw_perms, dict):
+        return {}
+    out: dict[str, dict[str, bool]] = {}
+    for raw_nid, val in raw_perms.items():
+        nid = str(raw_nid or "").strip()
+        if not nid or not isinstance(val, dict):
+            continue
+        cleaned: dict[str, bool] = {}
+        for k in DEFAULT_MEMBER_PERMS:
+            if k in val:
+                cleaned[k] = bool(val[k])
+        if cleaned:
+            out[nid] = cleaned
+    return out
+
+
+def effective_cluster_owner(cfg: dict[str, Any]) -> str:
+    """Return the single main cluster_owner node_id (falls back to first admin if unset)."""
+    owner = str(cfg.get("cluster_owner") or "").strip()
+    if owner:
+        return owner
+    admins = normalize_admins_list(cfg.get("admins"))
+    return admins[0] if admins else ""
+
+
+def is_cluster_owner(cfg: dict[str, Any], node_id: str | None = None) -> bool:
+    """True when node_id is the single main cluster_owner (legacy open clusters stay open)."""
     if not cfg.get("enabled"):
         return True
-    admins = normalize_admins_list(cfg.get("admins"))
-    if not admins:
+    owner = effective_cluster_owner(cfg)
+    if not owner:
         return True
     nid = str(node_id or cfg.get("node_id") or "").strip()
-    return bool(nid and nid in admins)
+    return bool(nid and nid == owner)
+
+
+def is_cluster_admin(cfg: dict[str, Any], node_id: str | None = None) -> bool:
+    """True when node_id is cluster_owner or an admin (legacy clusters without owner/admins stay open)."""
+    if not cfg.get("enabled"):
+        return True
+    owner = effective_cluster_owner(cfg)
+    admins = normalize_admins_list(cfg.get("admins"))
+    if not owner and not admins:
+        return True
+    nid = str(node_id or cfg.get("node_id") or "").strip()
+    return bool(nid and (nid == owner or nid in admins))
+
+
+def get_member_permissions(cfg: dict[str, Any], node_id: str | None = None) -> dict[str, bool]:
+    """Return effective boolean permission map for a member (owner/admins have all True)."""
+    if is_cluster_admin(cfg, node_id):
+        return {k: True for k in DEFAULT_MEMBER_PERMS}
+    nid = str(node_id or cfg.get("node_id") or "").strip()
+    all_perms = normalize_member_permissions(cfg.get("member_permissions"))
+    custom = all_perms.get(nid, {})
+    return {k: bool(custom.get(k, default_v)) for k, default_v in DEFAULT_MEMBER_PERMS.items()}
+
+
+def has_cluster_perm(cfg: dict[str, Any], perm_key: str, node_id: str | None = None) -> bool:
+    """Check whether node_id holds a specific cluster permission."""
+    if is_cluster_admin(cfg, node_id):
+        return True
+    return bool(get_member_permissions(cfg, node_id).get(perm_key, False))
 
 
 def save_cluster_config(cfg: dict[str, Any]) -> dict[str, Any]:

@@ -67,19 +67,44 @@ class AdminRolesTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_is_cluster_admin_and_normalize(self):
-        from utils.cluster_state import is_cluster_admin, normalize_admins_list
+        from utils.cluster_state import (
+            has_cluster_perm,
+            is_cluster_admin,
+            is_cluster_owner,
+            normalize_admins_list,
+            normalize_member_permissions,
+        )
 
         self.assertEqual(normalize_admins_list([" a ", "", "a", "b"]), ["a", "b"])
         self.assertEqual(normalize_admins_list("not-a-list"), [])
+        self.assertEqual(
+            normalize_member_permissions({"host-b": {"can_host": False, "bogus": True}}),
+            {"host-b": {"can_host": False}},
+        )
 
-        # Disabled cluster -> everyone is admin
+        # Disabled cluster -> everyone is owner/admin
+        self.assertTrue(is_cluster_owner({"enabled": False, "node_id": "x", "cluster_owner": "y"}))
         self.assertTrue(is_cluster_admin({"enabled": False, "node_id": "x", "admins": ["y"]}))
-        # Legacy enabled cluster with no admins -> backward-compatible True
+        # Legacy enabled cluster with no owner/admins -> backward-compatible True
+        self.assertTrue(is_cluster_owner({"enabled": True, "node_id": "x", "admins": []}))
         self.assertTrue(is_cluster_admin({"enabled": True, "node_id": "x", "admins": []}))
-        # Enforced cluster with admins
-        cfg = {"enabled": True, "node_id": "host-b", "admins": ["host-a"]}
+        # Enforced cluster with single owner + admin + member
+        cfg = {
+            "enabled": True,
+            "node_id": "host-b",
+            "cluster_owner": "host-a",
+            "admins": ["host-a", "host-c"],
+            "member_permissions": {"host-b": {"can_host": False, "can_invite": True}},
+        }
+        self.assertFalse(is_cluster_owner(cfg))
         self.assertFalse(is_cluster_admin(cfg))
-        self.assertTrue(is_cluster_admin(cfg, "host-a"))
+        self.assertFalse(is_cluster_owner(cfg, "host-c"))
+        self.assertTrue(is_cluster_admin(cfg, "host-c"))
+        self.assertTrue(is_cluster_owner(cfg, "host-a"))
+        self.assertFalse(has_cluster_perm(cfg, "can_host"))
+        self.assertTrue(has_cluster_perm(cfg, "can_invite"))
+        self.assertTrue(has_cluster_perm(cfg, "can_backup"))
+        self.assertFalse(has_cluster_perm(cfg, "can_recover"))
 
     def test_pair_init_sets_creator_admin_and_pair_join_stays_member(self):
         import mc_cli
@@ -181,6 +206,71 @@ class AdminRolesTests(unittest.TestCase):
              mock.patch.object(mc_cli, "set_cloud_admins", return_value=(False, "HTTP 403: Admin permission required", {})):
             self.assertEqual(mc_cli.main(["admin", "add", "friend-linux"]), 1)
         self.assertEqual(load_cluster_config()["admins"], ["creator-linux"])
+
+    def test_owner_hierarchy_transfer_and_member_permissions(self):
+        import mc_cli
+        from utils.cluster_state import load_cluster_config, save_cluster_config
+
+        cfg = load_cluster_config()
+        cfg.update({
+            "enabled": True,
+            "node_id": "owner-pc",
+            "node_name": "Owner",
+            "cluster_secret": "s" * 48,
+            "cluster_owner": "owner-pc",
+            "admins": ["owner-pc", "admin-pc"],
+            "peers": {
+                "admin-pc": {"name": "AdminFriend", "endpoints": ["100.64.0.2:7842"]},
+                "member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]},
+            },
+            "server_dir": str(self.srv),
+        })
+        save_cluster_config(cfg)
+
+        # Non-owner admin (admin-pc) CANNOT promote/demote admins, kick owner, or transfer owner
+        cfg["node_id"] = "admin-pc"
+        cfg["peers"] = {
+            "owner-pc": {"name": "Owner", "endpoints": ["100.64.0.1:7842"]},
+            "member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]},
+        }
+        save_cluster_config(cfg)
+        self.assertEqual(mc_cli.main(["admin", "add", "member-pc"]), 1)
+        self.assertEqual(mc_cli.main(["admin", "remove", "owner-pc"]), 1)
+        self.assertEqual(mc_cli.main(["owner", "transfer", "admin-pc"]), 1)
+        self.assertEqual(mc_cli.main(["kick", "owner-pc"]), 1)
+
+        # Non-owner admin CAN change non-admin member permissions, but NOT owner's permissions
+        self.assertEqual(mc_cli.main(["perms", "set", "owner-pc", "can_host=off"]), 1)
+        with mock.patch("utils.cli_pairing._post_to_peers_parallel", return_value=[]):
+            self.assertEqual(mc_cli.main(["perms", "set", "member-pc", "can_host=off", "can_invite=on"]), 0)
+        self.assertEqual(
+            load_cluster_config()["member_permissions"]["member-pc"],
+            {"can_host": False, "can_invite": True},
+        )
+
+        # Restricted member-pc blocked from on/backup, allowed pair-init if can_invite=on
+        m_cfg = load_cluster_config()
+        m_cfg["node_id"] = "member-pc"
+        m_cfg["peers"] = {"owner-pc": {"name": "Owner", "endpoints": ["100.64.0.1:7842"]}}
+        save_cluster_config(m_cfg)
+        self.assertEqual(mc_cli.main(["on"]), 1)
+        self.assertEqual(mc_cli.main(["backup"]), 1)
+
+        # Original owner-pc CAN transfer ownership to admin-pc
+        o_cfg = load_cluster_config()
+        o_cfg["node_id"] = "owner-pc"
+        o_cfg["peers"] = {
+            "admin-pc": {"name": "AdminFriend", "endpoints": ["100.64.0.2:7842"]},
+            "member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]},
+        }
+        save_cluster_config(o_cfg)
+        with mock.patch("utils.cli_pairing._post_to_peers_parallel", return_value=[]):
+            self.assertEqual(mc_cli.main(["owner", "transfer", "admin-pc"]), 0)
+        after = load_cluster_config()
+        self.assertEqual(after["cluster_owner"], "admin-pc")
+        self.assertIn("admin-pc", after["admins"])
+        # Old owner-pc can no longer transfer ownership
+        self.assertEqual(mc_cli.main(["owner", "transfer", "owner-pc"]), 1)
 
     def test_peer_api_admins_sync_and_rotate_secret_authorization(self):
         from utils.cluster_api import handle_cluster_post
@@ -296,6 +386,20 @@ if (r.status !== 403) throw new Error("expected 403 recover got " + r.status);
 // 9. Admin host-a can recover ownership on Worker DO (200)
 r = await post("/recover", { requester_id: "host-a", confirm_peer_offline: true });
 if (r.status !== 200) throw new Error("expected 200 admin recover got " + r.status);
+// 10. Non-owner admin host-c cannot set-admins or transfer-owner (403), CAN set-permissions on non-admin
+r = await post("/register-peer", { node_id: "host-d", name: "D" });
+r = await post("/set-admins", { requester_id: "host-c", admins: ["host-a", "host-c", "host-d"] });
+if (r.status !== 403) throw new Error("expected 403 non-owner set-admins got " + r.status);
+r = await post("/transfer-owner", { requester_id: "host-c", new_owner: "host-c" });
+if (r.status !== 403) throw new Error("expected 403 non-owner transfer-owner got " + r.status);
+r = await post("/set-permissions", { requester_id: "host-c", target_id: "host-d", permissions: { can_recover: true } });
+if (r.status !== 200 || r.data.state.member_permissions["host-d"].can_recover !== true) throw new Error("admin set-permissions failed");
+// 11. host-d with can_recover=true CAN recover (200)
+r = await post("/recover", { requester_id: "host-d", confirm_peer_offline: true });
+if (r.status !== 200) throw new Error("expected 200 perm recover got " + r.status);
+// 12. Owner host-a CAN transfer ownership to host-c (200)
+r = await post("/transfer-owner", { requester_id: "host-a", new_owner: "host-c" });
+if (r.status !== 200 || r.data.state.cluster_owner !== "host-c") throw new Error("owner transfer failed");
 console.log("OK");
 """
         res = subprocess.run([node, "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)

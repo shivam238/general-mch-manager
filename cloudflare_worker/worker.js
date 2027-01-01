@@ -136,7 +136,9 @@ export class ClusterLockDO extends DurableObject {
       active_providers: [],
       joining_addresses: {},
       pending_start: null,
+      cluster_owner: "",
       admins: [],
+      member_permissions: {},
       peers: {},
       updated_at_utc: new Date().toISOString(),
       history: [],
@@ -455,6 +457,10 @@ export class ClusterLockDO extends DurableObject {
         const cleanAdmins = [...new Set(body.admins.map((x) => String(x || "").trim()).filter(Boolean))];
         if (cleanAdmins.length > 0) state.admins = cleanAdmins;
       }
+      if (!state.cluster_owner) {
+        const candOwner = String(body.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+        if (candOwner) state.cluster_owner = candOwner;
+      }
       const saved = this._saveState(state, "peer_registered", `id=${nodeId}`);
       return jsonResp({ ok: true, state: saved });
     }
@@ -463,11 +469,24 @@ export class ClusterLockDO extends DurableObject {
       const nodeId = String(body.node_id || "").trim();
       const reqId = String(body.requester_id || "").trim();
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
-      if (Array.isArray(state.admins) && state.admins.length > 0 && reqId && reqId !== nodeId && !state.admins.includes(reqId)) {
-        return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      const adminsList = Array.isArray(state.admins) ? state.admins : [];
+      if ((ownerId || adminsList.length > 0) && reqId && reqId !== nodeId) {
+        if (reqId !== ownerId && !adminsList.includes(reqId)) {
+          return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+        }
+        if (ownerId && nodeId === ownerId) {
+          return jsonResp({ ok: false, msg: `Cannot remove the Cluster Owner (${ownerId})` }, 403);
+        }
+        if (adminsList.includes(nodeId) && ownerId && reqId !== ownerId) {
+          return jsonResp({ ok: false, msg: `Only the Cluster Owner can remove another admin (${nodeId})` }, 403);
+        }
       }
       if (state.peers && typeof state.peers === "object") {
         delete state.peers[nodeId];
+      }
+      if (state.member_permissions && typeof state.member_permissions === "object") {
+        delete state.member_permissions[nodeId];
       }
       if (Array.isArray(state.admins) && state.admins.length > 1) {
         const remAdmins = state.admins.filter((a) => a !== nodeId);
@@ -480,16 +499,70 @@ export class ClusterLockDO extends DurableObject {
     if (action === "set-admins") {
       const reqId = String(body.requester_id || "").trim();
       if (!reqId) return jsonResp({ ok: false, msg: "requester_id required" }, 400);
-      if (Array.isArray(state.admins) && state.admins.length > 0 && !state.admins.includes(reqId)) {
-        return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      if (ownerId && reqId !== ownerId) {
+        return jsonResp({ ok: false, msg: `Only the Cluster Owner (${ownerId}) can change admins` }, 403);
       }
       const rawAdmins = Array.isArray(body.admins) ? body.admins : [];
       const cleanAdmins = [...new Set(rawAdmins.map((x) => String(x || "").trim()).filter(Boolean))];
       if (cleanAdmins.length === 0) {
         return jsonResp({ ok: false, msg: "admins must be a non-empty list" }, 400);
       }
+      if (ownerId && !cleanAdmins.includes(ownerId)) {
+        cleanAdmins.unshift(ownerId);
+      }
+      if (!state.cluster_owner && cleanAdmins.length > 0) {
+        state.cluster_owner = cleanAdmins[0];
+      }
       state.admins = cleanAdmins;
       const saved = this._saveState(state, "admins_updated", `by=${reqId} admins=${cleanAdmins.join(",")}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "transfer-owner") {
+      const reqId = String(body.requester_id || "").trim();
+      const newOwner = String(body.new_owner || "").trim();
+      if (!reqId || !newOwner) return jsonResp({ ok: false, msg: "requester_id and new_owner required" }, 400);
+      const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      if (ownerId && reqId !== ownerId) {
+        return jsonResp({ ok: false, msg: `Only the Cluster Owner (${ownerId}) can transfer ownership` }, 403);
+      }
+      state.cluster_owner = newOwner;
+      const adminsList = Array.isArray(state.admins) ? [...state.admins] : [];
+      if (!adminsList.includes(newOwner)) adminsList.push(newOwner);
+      if (ownerId && !adminsList.includes(ownerId)) adminsList.unshift(ownerId);
+      state.admins = adminsList;
+      const saved = this._saveState(state, "owner_transferred", `from=${reqId} to=${newOwner}`);
+      return jsonResp({ ok: true, state: saved });
+    }
+
+    if (action === "set-permissions") {
+      const reqId = String(body.requester_id || "").trim();
+      const targetId = String(body.target_id || "").trim();
+      const perms = body.permissions && typeof body.permissions === "object" && !Array.isArray(body.permissions) ? body.permissions : null;
+      if (!reqId || !targetId || !perms) {
+        return jsonResp({ ok: false, msg: "requester_id, target_id, and permissions object required" }, 400);
+      }
+      const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      const adminsList = Array.isArray(state.admins) ? state.admins : [];
+      if ((ownerId || adminsList.length > 0) && reqId !== ownerId && !adminsList.includes(reqId)) {
+        return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      }
+      if (ownerId && targetId === ownerId) {
+        return jsonResp({ ok: false, msg: "Cannot modify permissions of the Cluster Owner" }, 403);
+      }
+      if (adminsList.includes(targetId) && ownerId && reqId !== ownerId) {
+        return jsonResp({ ok: false, msg: "Only the Cluster Owner can manage admin permissions" }, 403);
+      }
+      if (!state.member_permissions || typeof state.member_permissions !== "object") {
+        state.member_permissions = {};
+      }
+      const cleanPerms = {};
+      for (const [k, v] of Object.entries(perms)) {
+        cleanPerms[String(k)] = Boolean(v);
+      }
+      state.member_permissions[targetId] = cleanPerms;
+      const saved = this._saveState(state, "permissions_updated", `by=${reqId} target=${targetId}`);
       return jsonResp({ ok: true, state: saved });
     }
 
@@ -499,8 +572,11 @@ export class ClusterLockDO extends DurableObject {
       if (!reqId || !body.confirm_peer_offline) {
         return jsonResp({ ok: false, msg: "confirm_peer_offline=true required" }, 400);
       }
-      if (Array.isArray(state.admins) && state.admins.length > 0 && !state.admins.includes(reqId)) {
-        return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+      const adminsList = Array.isArray(state.admins) ? state.admins : [];
+      const canRecover = Boolean(state.member_permissions && state.member_permissions[reqId] && state.member_permissions[reqId].can_recover);
+      if ((ownerId || adminsList.length > 0) && reqId !== ownerId && !adminsList.includes(reqId) && !canRecover) {
+        return jsonResp({ ok: false, msg: `Admin or recover permission required (${reqId} is not authorized)` }, 403);
       }
       state.epoch = Number(state.epoch || 0) + 1;
       state.owner_id = reqId;

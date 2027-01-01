@@ -4005,6 +4005,17 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                 self.assertEqual(mc_cli.load_ownership(load_cluster_config()).get("owner_id"), "vm-linux")
                 self.assertIn("vm-linux", load_cluster_config().get("peers") or {})
 
+                # Non-owner admin cannot --reset; once Cluster Owner, --reset prompts when TTY and succeeds non-TTY
+                with (
+                    mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
+                    mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.2:7842"]),
+                    mock.patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(mc_cli.main(["pair-init", "--reset"]), 1)
+                f_owner = load_cluster_config()
+                f_owner["cluster_owner"] = "friend-linux-abcd"
+                save_cluster_config(f_owner)
+
                 # Explicit --reset resets peers & takes ownership (and prompts when TTY)
                 with (
                     mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")),
