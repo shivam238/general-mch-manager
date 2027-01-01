@@ -397,9 +397,12 @@ def upload_file(
         comp_body = "".join(parts_xml).encode("utf-8")
         comp_sha = hashlib.sha256(comp_body).hexdigest()
         r_comp = None
+        comp_hdrs = {"Content-Type": "application/xml"}
+        if extra_headers and extra_headers.get("If-None-Match"):
+            comp_hdrs["If-None-Match"] = extra_headers["If-None-Match"]
         for attempt in range(3):
             c_url, c_hdrs = (
-                sign_fn("multipart_complete", key, {"uploadId": upload_id}, comp_sha, {"Content-Type": "application/xml"})
+                sign_fn("multipart_complete", key, {"uploadId": upload_id}, comp_sha, comp_hdrs)
                 if sign_fn is not None
                 else _sign_s3_headers(
                     s3,
@@ -407,7 +410,7 @@ def upload_file(
                     key,
                     query_params={"uploadId": upload_id},
                     payload_sha256=comp_sha,
-                    extra_headers={"Content-Type": "application/xml"},
+                    extra_headers=comp_hdrs,
                 )
             )
             try:

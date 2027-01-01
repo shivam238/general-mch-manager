@@ -1080,12 +1080,23 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
     secret = str(cfg.get("cluster_secret") or "")
     peer_list = sorted(peers.keys())
     if secret and peer_list:
+        sync_body: dict[str, Any] = {"admins": new_admins, "cluster_owner": owner_id}
+        try:
+            from utils.cluster_state import sign_permission_policy
+            cur_for_pol = c.load_cluster_config()
+            if str(cur_for_pol.get("node_id") or "").strip() == owner_id:
+                signed_pol = sign_permission_policy(cur_for_pol)
+                cur_for_pol["signed_policy"] = signed_pol
+                c.save_cluster_config(cur_for_pol)
+                sync_body["signed_policy"] = signed_pol
+        except Exception:
+            pass
         res_p = _post_to_peers_parallel(
             cfg,
             secret,
             peer_list,
             "/v1/cluster/admins-sync",
-            {"admins": new_admins, "cluster_owner": owner_id},
+            sync_body,
         )
         ok_peers = [pid for pid, ok_r, _ in res_p if ok_r]
         off_peers = [pid for pid, ok_r, _ in res_p if not ok_r]

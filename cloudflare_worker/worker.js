@@ -54,7 +54,6 @@ function inferS3Region(endpoint, explicitRegion = "") {
 function resolvePresignStorage(env, clusterId) {
   if (!env || typeof env !== "object") return null;
   let rawEntry = null;
-  let fromClusterMap = false;
   const rawMap = String(env.CLOUD_STORAGE_SECRETS || "").trim();
   if (rawMap) {
     try {
@@ -62,7 +61,6 @@ function resolvePresignStorage(env, clusterId) {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         if (parsed[clusterId] && typeof parsed[clusterId] === "object") {
           rawEntry = parsed[clusterId];
-          fromClusterMap = true;
         } else if (parsed["*"] && typeof parsed["*"] === "object") {
           rawEntry = parsed["*"];
         }
@@ -107,7 +105,7 @@ function resolvePresignStorage(env, clusterId) {
   // Confine clusters sharing a flat storage bucket to their own clusterId namespace unless explicitly configured.
   const rawPrefix = rawEntry.prefix != null
     ? String(rawEntry.prefix).trim().replace(/^\/+|\/+$/g, "")
-    : (fromClusterMap ? clusterId : clusterId);
+    : clusterId;
 
   const kind = String(rawEntry.type || "").trim().toLowerCase() || (rawEntry.account_key ? "azure" : "s3");
   if (kind === "azure") {
@@ -154,7 +152,7 @@ async function signS3PresignedUrl(storage, { method, relKey = "", queryParams = 
   const rawPath = cleanKey ? `${basePath}/${storage.bucket}/${cleanKey}` : `${basePath}/${storage.bucket}`;
   const canonicalUri = rawPath.split("/").map((seg) => (seg ? rfc3986Encode(seg) : "")).join("/") || "/";
 
-  const signImmutable = Boolean(immutablePut && method.toUpperCase() === "PUT");
+  const signImmutable = Boolean(immutablePut && (method.toUpperCase() === "PUT" || method.toUpperCase() === "POST"));
   const signedHeaders = signImmutable ? "host;if-none-match" : "host";
   const scope = `${dateStamp}/${storage.region}/s3/aws4_request`;
   const qp = { ...(queryParams || {}) };
@@ -404,6 +402,7 @@ export class ClusterLockDO extends DurableObject {
       peers: {},
       revoked_peers: [],
       trusted_manifests: [],
+      trusted_manifest_objects: {},
       updated_at_utc: new Date().toISOString(),
       history: [],
     };
@@ -645,19 +644,37 @@ export class ClusterLockDO extends DurableObject {
         return jsonResp({ ok: false, msg: "requester_id and 64-hex manifest_sha256 required" }, 400);
       }
       const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
-      if (ownerIdNow && reqId !== ownerIdNow) {
-        return jsonResp({ ok: false, msg: `Only Cluster Owner (${ownerIdNow}) can pin/unpin trusted recovery manifests` }, 403);
+      const effectiveOwner = ownerIdNow || String(state.owner_id || "").trim();
+      if (!effectiveOwner || reqId !== effectiveOwner) {
+        return jsonResp({ ok: false, msg: `Only Cluster Owner (${effectiveOwner || "unassigned"}) can pin/unpin trusted recovery manifests` }, 403);
       }
       const curPinned = Array.isArray(state.trusted_manifests)
         ? state.trusted_manifests.map((x) => String(x || "").toLowerCase().trim()).filter((x) => /^[0-9a-f]{64}$/.test(x))
         : [];
+      const curObjMap = (state.trusted_manifest_objects && typeof state.trusted_manifest_objects === "object" && !Array.isArray(state.trusted_manifest_objects))
+        ? { ...state.trusted_manifest_objects }
+        : {};
       let nextPinned = curPinned;
       if (unpin) {
         nextPinned = curPinned.filter((x) => x !== sha);
-      } else if (!curPinned.includes(sha)) {
-        nextPinned = [...curPinned, sha].slice(-20);
+        delete curObjMap[sha];
+      } else {
+        if (!curPinned.includes(sha)) {
+          if (curPinned.length >= 20) {
+            return jsonResp({ ok: false, msg: "Trusted manifest pin limit (20) reached; unpin an older manifest first" }, 409);
+          }
+          nextPinned = [...curPinned, sha];
+        }
+        if (Array.isArray(body.object_shas)) {
+          const cleanObjs = [...new Set(body.object_shas.map((x) => String(x || "").toLowerCase().trim()).filter((x) => /^[0-9a-f]{64}$/.test(x)))];
+          if (cleanObjs.length > 4000) {
+            return jsonResp({ ok: false, msg: "Too many object_shas in pin-manifest (max 4000)" }, 400);
+          }
+          curObjMap[sha] = cleanObjs;
+        }
       }
       state.trusted_manifests = nextPinned;
+      state.trusted_manifest_objects = curObjMap;
       const saved = this._saveState(state, unpin ? "manifest_unpinned" : "manifest_pinned", `by=${reqId} manifest=${sha.slice(0, 12)}`);
       return jsonResp({ ok: true, state: saved });
     }
@@ -807,6 +824,15 @@ export class ClusterLockDO extends DurableObject {
             if (pinnedManifests.some((pSha) => `manifests/${String(pSha).toLowerCase().trim()}.json` === relRaw.toLowerCase())) {
               return jsonResp({ ok: false, msg: `Refused delete presign for owner-pinned trusted manifest '${relRaw}'` }, 409);
             }
+            if (relRaw.toLowerCase().startsWith("objects/") && state.trusted_manifest_objects && typeof state.trusted_manifest_objects === "object") {
+              const targetObjSha = relRaw.toLowerCase().slice("objects/".length);
+              for (const pSha of pinnedManifests) {
+                const refList = state.trusted_manifest_objects[String(pSha).toLowerCase().trim()];
+                if (Array.isArray(refList) && refList.includes(targetObjSha)) {
+                  return jsonResp({ ok: false, msg: `Refused delete presign: object '${targetObjSha.slice(0, 12)}' is referenced by pinned manifest '${String(pSha).slice(0, 12)}'` }, 409);
+                }
+              }
+            }
             httpMethod = "DELETE";
             azPerm = "d";
             useAdmin = true;
@@ -817,7 +843,7 @@ export class ClusterLockDO extends DurableObject {
           cleanRel = `${scopedPrefix}${relRaw}`;
         }
 
-        const isImmutablePut = op === "put";
+        const isImmutablePut = op === "put" || op === "multipart_complete";
         const signed = storageCfg.type === "azure"
           ? await signAzureBlobSasUrl(storageCfg, {
               relKey: storageCfg.type === "azure" && azRes === "c" ? "" : cleanRel,

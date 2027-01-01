@@ -272,16 +272,77 @@ srv.listen(Number(process.argv[3]), "127.0.0.1");
         assert f"imm1/manifests/{s2['manifest_sha256']}.json" not in objects
         assert f"imm1/manifests/{s3['manifest_sha256']}.json" in objects
 
-        # Worker presign delete on pinned manifest directly is also refused (409)
+        # Worker presign delete on pinned manifest AND its referenced object are both refused (409)
         assert cloud_sync.reserve_cloud_start(cfg_a, phase="cloud_cleanup")[0]
         with pytest.raises(RuntimeError, match="409"):
             cloud_sync.request_presigned_urls(cfg_a, [{"op": "delete", "key": f"manifests/{sha1}.json"}])
+        with pytest.raises(RuntimeError, match="409"):
+            cloud_sync.request_presigned_urls(cfg_a, [{"op": "delete", "key": f"objects/{obj_sha}"}])
+        cloud_sync.release_cloud_reservation(cfg_a)
+
+        # Idempotent re-push of unchanged V3 (manifest PUT returns 412 -> verify digest -> succeed cleanly)
+        ok3_retry, msg3_retry, _ = cloud_sync.push_server_to_cloud(cfg_a, expected_epoch=s3["epoch"])
+        assert ok3_retry, msg3_retry
+
+        # Pull accepts uppercase manifest SHA-256 and rejects malformed SHA cleanly
+        dst_upper = tmp_path / "dst_upper"
+        ok_up, msg_up = cloud_sync.pull_server_from_cloud(dict(cfg_a, server_dir=str(dst_upper)), manifest_sha256=s3["manifest_sha256"].upper())
+        assert ok_up, msg_up
+        ok_bad, _ = cloud_sync.pull_server_from_cloud(dict(cfg_a, server_dir=str(dst_upper)), manifest_sha256="not-a-sha")
+        assert not ok_bad
+
+        # Pin limit (20 max) refuses 21st pin with 409 instead of silently dropping oldest pin
+        for i in range(19):
+            extra_sha = f"{i + 1:064x}"
+            assert cloud_sync.pin_cloud_manifest(cfg_a, extra_sha, object_shas=[])[0]
+        ok_21, msg_21, _ = cloud_sync.pin_cloud_manifest(cfg_a, f"{99:064x}", object_shas=[])
+        assert not ok_21 and "limit" in msg_21.lower()
+
+        # multipart_complete presigned URL signs host;if-none-match
+        assert cloud_sync.reserve_cloud_start(cfg_a, phase="pushing")[0]
+        mpc = cloud_sync.request_presigned_urls(cfg_a, [{"op": "multipart_complete", "key": f"objects/{obj_sha}", "upload_id": "u-1"}])["urls"][0]
+        assert "if-none-match" in mpc["url"]
+        assert mpc["required_headers"] == {"If-None-Match": "*"}
         cloud_sync.release_cloud_reservation(cfg_a)
     finally:
         w_proc.terminate()
         w_proc.wait(timeout=3)
         storage_srv.shutdown()
         storage_srv.server_close()
+
+
+def test_presign_list_objects_single_worker_call_per_page(monkeypatch):
+    calls: list[dict[str, Any]] = []
+    pages = [
+        b'<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok2</NextContinuationToken><Contents><Key>ns/objects/aaa</Key><Size>10</Size></Contents></ListBucketResult>',
+        b'<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>ns/objects/bbb</Key><Size>20</Size></Contents></ListBucketResult>',
+    ]
+    idx = {"n": 0}
+
+    def fake_presign(_cfg, items, **_kw):
+        calls.append(dict(items[0]))
+        return {"storage_type": "s3", "prefix": "ns", "urls": [{"url": f"http://local.invalid/page/{len(calls)}"}]}
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self.status_code = 200
+            self.content = body
+            self.text = ""
+
+    class FakeSess:
+        def get(self, *_a, **_kw):
+            b = pages[idx["n"]]
+            idx["n"] += 1
+            return FakeResp(b)
+
+    monkeypatch.setattr(cloud_sync, "request_presigned_urls", fake_presign)
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: FakeSess())
+    stype, out = cloud_sync._presign_list_objects({"node_id": "n1"}, prefix="objects/")
+    assert stype == "s3"
+    assert set(out.keys()) == {"objects/aaa", "objects/bbb"}
+    assert len(calls) == 2
+    assert "continuation_token" not in calls[0]
+    assert calls[1].get("continuation_token") == "tok2"
 
 
 def test_restricted_console_allowlist_blocks_op_and_allows_list_say(tmp_path: Path):

@@ -728,8 +728,9 @@ def pin_cloud_manifest(
     manifest_sha256: str = "",
     *,
     unpin: bool = False,
+    object_shas: list[str] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Pin or unpin an owner-trusted Cloud recovery manifest so cleanup cannot evict it."""
+    """Pin or unpin an owner-trusted Cloud recovery manifest (and its object refs) so cleanup/delete cannot evict it."""
     if not cloud_configured(cfg):
         return False, "Cloud coordinator / storage not configured", {}
     sha = str(manifest_sha256 or "").lower().strip()
@@ -740,17 +741,42 @@ def pin_cloud_manifest(
         sha = str(cstate.get("manifest_sha256") or "").lower().strip()
     if not _HEX64_RE.match(sha):
         return False, "Invalid or missing 64-hex manifest SHA-256 to pin", {}
-    ok, code, data = _do_request(
-        cfg,
-        "POST",
-        "pin-manifest",
-        payload={
-            "requester_id": str(cfg.get("node_id") or "").strip(),
-            "manifest_sha256": sha,
-            "unpin": bool(unpin),
-        },
-        timeout=10.0,
-    )
+
+    payload: dict[str, Any] = {
+        "requester_id": str(cfg.get("node_id") or "").strip(),
+        "manifest_sha256": sha,
+        "unpin": bool(unpin),
+    }
+    if not unpin:
+        refs = list(object_shas) if object_shas is not None else []
+        if not refs:
+            # Best-effort fetch manifest metadata so Worker DO also blocks direct /presign DELETE on its chunks
+            try:
+                sk = _cloud_storage_kind(cfg)
+                m_key = f"manifests/{sha}.json" if sk == "presign" else _scoped_blob(cfg, f"manifests/{sha}.json")
+                sess = _http_session() or requests
+                if sess is not None:
+                    if sk == "presign":
+                        pm_u = request_presigned_urls(cfg, [{"op": "get", "key": m_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
+                        r_m = sess.get(pm_u, timeout=15.0)
+                    elif sk == "s3":
+                        r_m = s3_client.get_object_response(sess, cfg, m_key, timeout=15.0)
+                    else:
+                        r_m = sess.get(_blob_url(str(cfg.get("cloud_blob_sas_url") or ""), m_key), headers={"x-ms-version": AZURE_API_VERSION}, timeout=15.0)
+                    if r_m.status_code == 200:
+                        m_obj = r_m.json()
+                        if verify_manifest_digest(m_obj) and str(m_obj.get("manifest_sha256") or "").lower() == sha:
+                            refs = sorted({
+                                str(meta.get("sha256") or "").lower()
+                                for meta in (m_obj.get("files") or {}).values()
+                                if _HEX64_RE.match(str(meta.get("sha256") or "").lower())
+                            })
+            except Exception:
+                refs = []
+        if refs and len(refs) <= 4000:
+            payload["object_shas"] = refs
+
+    ok, code, data = _do_request(cfg, "POST", "pin-manifest", payload=payload, timeout=10.0)
     st = dict(data.get("state") or {})
     if ok:
         verb = "Unpinned" if unpin else "Pinned"
@@ -852,12 +878,15 @@ def _upload_blob_file(
     xml_parts.append("</BlockList>")
     list_url = _append_url_query(direct_url, "comp=blocklist") if direct_url else _blob_url(sas_url, blob_name, "comp=blocklist")
     blocklist_bytes = "".join(xml_parts).encode("utf-8")
+    bl_hdrs = {"x-ms-version": AZURE_API_VERSION, "Content-Type": "application/xml"}
+    if extra_headers:
+        bl_hdrs.update(extra_headers)
     for attempt in range(3):
         try:
             r_fin = sess.put(
                 list_url,
                 data=blocklist_bytes,
-                headers={"x-ms-version": AZURE_API_VERSION, "Content-Type": "application/xml"},
+                headers=bl_hdrs,
                 timeout=60.0,
             )
             if r_fin.status_code in (200, 201):
@@ -941,16 +970,15 @@ def _presign_list_objects(cfg: dict[str, Any], prefix: str = "objects/") -> tupl
     storage_type = ""
     while True:
         req_item: dict[str, Any] = {"op": "list", "prefix": prefix}
-        res_meta = request_presigned_urls(cfg, [req_item], expires_s=_MAX_PRESIGN_EXPIRES_S)
-        storage_type = res_meta["storage_type"]
-        scoped_pref = str(res_meta.get("prefix") or "").strip("/")
-        strip_head = f"{scoped_pref}/" if scoped_pref else ""
         if cursor:
             if storage_type == "azure":
                 req_item["marker"] = cursor
             else:
                 req_item["continuation_token"] = cursor
-            res_meta = request_presigned_urls(cfg, [req_item], expires_s=_MAX_PRESIGN_EXPIRES_S)
+        res_meta = request_presigned_urls(cfg, [req_item], expires_s=_MAX_PRESIGN_EXPIRES_S)
+        storage_type = res_meta["storage_type"]
+        scoped_pref = str(res_meta.get("prefix") or "").strip("/")
+        strip_head = f"{scoped_pref}/" if scoped_pref else ""
         entry = res_meta["urls"][0]
         list_url = entry["url"]
         r = None
@@ -1028,6 +1056,7 @@ def _make_presign_s3_signer(cfg: dict[str, Any]):
                 item["upload_id"] = str(qp["uploadId"])
         res = request_presigned_urls(cfg, [item], expires_s=_MAX_PRESIGN_EXPIRES_S)
         hdrs = dict(extra_hdrs or {})
+        hdrs.update(dict(res["urls"][0].get("required_headers") or {}))
         return res["urls"][0]["url"], hdrs
     return _sign
 
@@ -1603,7 +1632,24 @@ def push_server_to_cloud(
             else:
                 _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json", extra_headers={"If-None-Match": "*"})
         except Exception as exc:
-            return False, f"Cloud manifest upload failed ({redact_cloud_secrets(exc)}). Retry 'mcserver sync-push'.", {}
+            if "HTTP 412" in str(exc):
+                # Idempotent retry: accept existing manifest ONLY if its content hash matches manifest_sha exactly
+                try:
+                    sess_chk = _http_session() or requests
+                    if storage_kind == "presign":
+                        g_url = request_presigned_urls(cfg, [{"op": "get", "key": manifest_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
+                        r_ex = sess_chk.get(g_url, timeout=30.0)
+                    elif storage_kind == "s3":
+                        r_ex = s3_client.get_object_response(sess_chk, cfg, manifest_key, timeout=30.0)
+                    else:
+                        r_ex = sess_chk.get(_blob_url(sas_url, manifest_key), headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+                    ex_m = r_ex.json() if r_ex.status_code == 200 else None
+                    if not (isinstance(ex_m, dict) and verify_manifest_digest(ex_m) and str(ex_m.get("manifest_sha256") or "").lower() == manifest_sha):
+                        return False, f"Cloud manifest already exists with mismatched/unreadable content (HTTP 412).", {}
+                except Exception as exc_v:
+                    return False, f"Cloud manifest verification after HTTP 412 failed ({redact_cloud_secrets(exc_v)}).", {}
+            else:
+                return False, f"Cloud manifest upload failed ({redact_cloud_secrets(exc)}). Retry 'mcserver sync-push'.", {}
 
         progress(95, "Updating Cloudflare Durable Object lock state...")
         ok_m, msg_m, state = mark_cloud_synced(
@@ -1643,6 +1689,9 @@ def pull_server_from_cloud(
     server_dir = Path(cfg["server_dir"]).expanduser().resolve()
     server_dir.mkdir(parents=True, exist_ok=True)
 
+    manifest_sha256 = str(manifest_sha256 or "").lower().strip()
+    if not _HEX64_RE.match(manifest_sha256):
+        return False, "Invalid cloud manifest SHA-256"
     progress(10, "Downloading cloud manifest...")
     manifest_key = f"manifests/{manifest_sha256}.json" if storage_kind == "presign" else _scoped_blob(cfg, f"manifests/{manifest_sha256}.json")
     manifest = None
