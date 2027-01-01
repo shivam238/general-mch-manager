@@ -2594,7 +2594,7 @@ const nonces = new Map();
 const sql = {{
   exec(query, ...args) {{
     const q = query.trim();
-    if (q.startsWith('CREATE TABLE')) return {{ toArray: () => [] }};
+    if (q.startsWith('CREATE TABLE') || q.startsWith('CREATE INDEX')) return {{ toArray: () => [] }};
     if (q.startsWith('DELETE FROM seen_nonces')) {{
       const now = Number(args[0] || 0);
       for (const [k, exp] of nonces.entries()) if (exp < now) nonces.delete(k);

@@ -773,8 +773,15 @@ def pin_cloud_manifest(
                             })
             except Exception:
                 refs = []
-        if refs and len(refs) <= 4000:
-            payload["object_shas"] = refs
+        if refs:
+            if len(refs) <= 20000:
+                payload["object_shas"] = refs
+            else:
+                print(
+                    f"[WARN] Manifest {sha[:12]} references {len(refs)} objects (>20000 limit); "
+                    "manifest itself is pinned, and cloud-cleanup still preserves all its objects.",
+                    flush=True,
+                )
 
     ok, code, data = _do_request(cfg, "POST", "pin-manifest", payload=payload, timeout=10.0)
     st = dict(data.get("state") or {})

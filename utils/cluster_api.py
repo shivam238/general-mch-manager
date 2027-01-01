@@ -860,8 +860,20 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     if not ok_pol:
                         _send_json(handler, {"ok": False, "msg": msg_pol}, code=403)
                         return True
+                    pol_admins = [str(x).strip() for x in (signed_pol.get("admins") or []) if str(x).strip()]
+                    if cur_owner and cur_owner not in pol_admins:
+                        pol_admins.insert(0, cur_owner)
                     cur_cfg["signed_policy"] = dict(signed_pol)
-                cur_cfg["admins"] = clean_admins
+                    cur_cfg["admins"] = pol_admins or clean_admins
+                    if isinstance(signed_pol.get("member_permissions"), dict):
+                        cur_cfg["member_permissions"] = signed_pol["member_permissions"]
+                    if "console_mode" in signed_pol:
+                        cur_cfg["console_mode"] = str(signed_pol.get("console_mode") or "").strip().lower()
+                    if isinstance(signed_pol.get("console_allowlist"), list):
+                        cur_cfg["console_allowlist"] = sorted({str(x).strip().lower() for x in signed_pol["console_allowlist"] if str(x).strip()})
+                    clean_admins = list(cur_cfg["admins"])
+                else:
+                    cur_cfg["admins"] = clean_admins
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "admins": clean_admins})
             return True
@@ -893,6 +905,7 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 if new_owner in cur_perms:
                     cur_perms.pop(new_owner, None)
                     cur_cfg["member_permissions"] = cur_perms
+                cur_cfg["signed_policy"] = {}
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "cluster_owner": new_owner, "admins": cur_admins})
             return True

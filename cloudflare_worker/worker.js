@@ -366,6 +366,16 @@ export class ClusterLockDO extends DurableObject {
           exp INTEGER NOT NULL
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS pinned_objects (
+          manifest_sha TEXT NOT NULL,
+          obj_sha TEXT NOT NULL,
+          PRIMARY KEY (manifest_sha, obj_sha)
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE INDEX IF NOT EXISTS idx_pinned_objects_obj ON pinned_objects (obj_sha)
+      `);
     });
   }
 
@@ -402,7 +412,6 @@ export class ClusterLockDO extends DurableObject {
       peers: {},
       revoked_peers: [],
       trusted_manifests: [],
-      trusted_manifest_objects: {},
       updated_at_utc: new Date().toISOString(),
       history: [],
     };
@@ -651,13 +660,25 @@ export class ClusterLockDO extends DurableObject {
       const curPinned = Array.isArray(state.trusted_manifests)
         ? state.trusted_manifests.map((x) => String(x || "").toLowerCase().trim()).filter((x) => /^[0-9a-f]{64}$/.test(x))
         : [];
-      const curObjMap = (state.trusted_manifest_objects && typeof state.trusted_manifest_objects === "object" && !Array.isArray(state.trusted_manifest_objects))
-        ? { ...state.trusted_manifest_objects }
-        : {};
+      // Migrate any legacy inline trusted_manifest_objects map into the pinned_objects SQLite table
+      if (state.trusted_manifest_objects && typeof state.trusted_manifest_objects === "object" && !Array.isArray(state.trusted_manifest_objects)) {
+        for (const [mSha, list] of Object.entries(state.trusted_manifest_objects)) {
+          const cleanM = String(mSha || "").toLowerCase().trim();
+          if (/^[0-9a-f]{64}$/.test(cleanM) && Array.isArray(list)) {
+            for (const o of list) {
+              const cleanO = String(o || "").toLowerCase().trim();
+              if (/^[0-9a-f]{64}$/.test(cleanO)) {
+                this.ctx.storage.sql.exec("INSERT OR IGNORE INTO pinned_objects (manifest_sha, obj_sha) VALUES (?, ?)", cleanM, cleanO);
+              }
+            }
+          }
+        }
+        delete state.trusted_manifest_objects;
+      }
       let nextPinned = curPinned;
       if (unpin) {
         nextPinned = curPinned.filter((x) => x !== sha);
-        delete curObjMap[sha];
+        this.ctx.storage.sql.exec("DELETE FROM pinned_objects WHERE manifest_sha = ?", sha);
       } else {
         if (!curPinned.includes(sha)) {
           if (curPinned.length >= 20) {
@@ -667,14 +688,16 @@ export class ClusterLockDO extends DurableObject {
         }
         if (Array.isArray(body.object_shas)) {
           const cleanObjs = [...new Set(body.object_shas.map((x) => String(x || "").toLowerCase().trim()).filter((x) => /^[0-9a-f]{64}$/.test(x)))];
-          if (cleanObjs.length > 4000) {
-            return jsonResp({ ok: false, msg: "Too many object_shas in pin-manifest (max 4000)" }, 400);
+          if (cleanObjs.length > 20000) {
+            return jsonResp({ ok: false, msg: "Too many object_shas in pin-manifest (max 20000)" }, 400);
           }
-          curObjMap[sha] = cleanObjs;
+          this.ctx.storage.sql.exec("DELETE FROM pinned_objects WHERE manifest_sha = ?", sha);
+          for (const objSha of cleanObjs) {
+            this.ctx.storage.sql.exec("INSERT OR IGNORE INTO pinned_objects (manifest_sha, obj_sha) VALUES (?, ?)", sha, objSha);
+          }
         }
       }
       state.trusted_manifests = nextPinned;
-      state.trusted_manifest_objects = curObjMap;
       const saved = this._saveState(state, unpin ? "manifest_unpinned" : "manifest_pinned", `by=${reqId} manifest=${sha.slice(0, 12)}`);
       return jsonResp({ ok: true, state: saved });
     }
@@ -824,12 +847,13 @@ export class ClusterLockDO extends DurableObject {
             if (pinnedManifests.some((pSha) => `manifests/${String(pSha).toLowerCase().trim()}.json` === relRaw.toLowerCase())) {
               return jsonResp({ ok: false, msg: `Refused delete presign for owner-pinned trusted manifest '${relRaw}'` }, 409);
             }
-            if (relRaw.toLowerCase().startsWith("objects/") && state.trusted_manifest_objects && typeof state.trusted_manifest_objects === "object") {
+            if (relRaw.toLowerCase().startsWith("objects/")) {
               const targetObjSha = relRaw.toLowerCase().slice("objects/".length);
-              for (const pSha of pinnedManifests) {
-                const refList = state.trusted_manifest_objects[String(pSha).toLowerCase().trim()];
-                if (Array.isArray(refList) && refList.includes(targetObjSha)) {
-                  return jsonResp({ ok: false, msg: `Refused delete presign: object '${targetObjSha.slice(0, 12)}' is referenced by pinned manifest '${String(pSha).slice(0, 12)}'` }, 409);
+              const hitRows = this.ctx.storage.sql.exec("SELECT manifest_sha FROM pinned_objects WHERE obj_sha = ?", targetObjSha).toArray();
+              for (const row of hitRows) {
+                const refM = String(row.manifest_sha || "").toLowerCase().trim();
+                if (pinnedManifests.includes(refM)) {
+                  return jsonResp({ ok: false, msg: `Refused delete presign: object '${targetObjSha.slice(0, 12)}' is referenced by pinned manifest '${refM.slice(0, 12)}'` }, 409);
                 }
               }
             }
@@ -843,7 +867,8 @@ export class ClusterLockDO extends DurableObject {
           cleanRel = `${scopedPrefix}${relRaw}`;
         }
 
-        const isImmutablePut = op === "put" || op === "multipart_complete";
+        const allowImmutableMp = String((this.env && this.env.IMMUTABLE_MULTIPART) || "true").trim().toLowerCase() !== "false";
+        const isImmutablePut = op === "put" || (allowImmutableMp && op === "multipart_complete");
         const signed = storageCfg.type === "azure"
           ? await signAzureBlobSasUrl(storageCfg, {
               relKey: storageCfg.type === "azure" && azRes === "c" ? "" : cleanRel,

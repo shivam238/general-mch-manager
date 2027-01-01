@@ -1083,12 +1083,13 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
         sync_body: dict[str, Any] = {"admins": new_admins, "cluster_owner": owner_id}
         try:
             from utils.cluster_state import sign_permission_policy
-            cur_for_pol = c.load_cluster_config()
-            if str(cur_for_pol.get("node_id") or "").strip() == owner_id:
-                signed_pol = sign_permission_policy(cur_for_pol)
-                cur_for_pol["signed_policy"] = signed_pol
-                c.save_cluster_config(cur_for_pol)
-                sync_body["signed_policy"] = signed_pol
+            with c.cluster_mutex(timeout_seconds=10.0):
+                cur_for_pol = c.load_cluster_config()
+                if str(cur_for_pol.get("node_id") or "").strip() == owner_id:
+                    signed_pol = sign_permission_policy(cur_for_pol)
+                    cur_for_pol["signed_policy"] = signed_pol
+                    c.save_cluster_config(cur_for_pol)
+                    sync_body["signed_policy"] = signed_pol
         except Exception:
             pass
         res_p = _post_to_peers_parallel(
@@ -1168,6 +1169,7 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
         if target_id in cur_perms:
             cur_perms.pop(target_id, None)
             cur_cfg["member_permissions"] = cur_perms
+        cur_cfg["signed_policy"] = {}
         c.save_cluster_config(cur_cfg)
 
     if c.cloud_configured(cfg):
