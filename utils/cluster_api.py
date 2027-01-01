@@ -53,6 +53,29 @@ from utils.sync_manifest import (
 )
 
 win_providers = WindowsProviderManager()
+_SENSITIVE_CONSOLE_CMDS = {"login", "l", "register", "reg", "changepassword", "changepass", "cp"}
+
+
+def _sanitize_console_cmd_for_history(cmd: str, max_len: int = 80) -> str:
+    cleaned = "".join(ch if ch.isprintable() else "?" for ch in str(cmd or "").strip())
+    if not cleaned:
+        return ""
+    first_tok = cleaned.split(None, 1)[0]
+    if first_tok.lstrip("/").lower() in _SENSITIVE_CONSOLE_CMDS:
+        return f"{first_tok} [redacted]"
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+def _record_local_history(cfg: dict[str, Any], event: str, detail: str = "") -> None:
+    try:
+        with cluster_mutex(timeout_seconds=5.0):
+            own = load_ownership(cfg)
+            append_history(own, event, detail)
+            save_ownership(own)
+    except Exception:
+        pass
 _local_op_lock = threading.Lock()
 _active_ops_lock = threading.Lock()
 _active_ops: dict[str, dict[str, Any]] = {}
@@ -1420,11 +1443,17 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 _send_json(handler, {"ok": False, "msg": "Invalid command"}, code=400)
                 return True
             ok_cmd, msg_cmd = is_console_command_allowed(cfg, cmd)
+            my_id = str(cfg.get("node_id") or "-")
+            safe_cmd = _sanitize_console_cmd_for_history(cmd)
             if not ok_cmd:
                 code_cmd = 400 if "Invalid command" in msg_cmd else 403
+                if code_cmd == 403:
+                    _record_local_history(cfg, "console_command_blocked", f"by={my_id} cmd={safe_cmd}")
                 _send_json(handler, {"ok": False, "msg": msg_cmd}, code=code_cmd)
                 return True
             ok = mc_server.send_command(cmd)
+            if ok:
+                _record_local_history(cfg, "console_command_sent", f"by={my_id} cmd={safe_cmd}")
             _send_json(handler, {"ok": bool(ok), "msg": "Sent" if ok else "Server offline"})
             return True
 
@@ -1448,9 +1477,16 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     cluster_id=str(cfg.get("cluster_id") or ""),
                 )
                 arc_p = res.get("archive")
+                b_kind = str(res.get("kind") or "")
+                if b_kind != "unchanged" and arc_p:
+                    _record_local_history(
+                        cfg,
+                        "backup_created",
+                        f"by={cfg.get('node_id') or '-'} kind={b_kind} name={arc_p.name}",
+                    )
                 _send_json(handler, {
                     "ok": True,
-                    "kind": res.get("kind"),
+                    "kind": b_kind,
                     "archive": str(arc_p) if arc_p else "",
                     "name": arc_p.name if arc_p else "",
                     "msg": res.get("msg") or "",

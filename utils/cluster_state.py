@@ -905,12 +905,15 @@ def load_ownership(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     return raw
 
 
+MAX_OWNERSHIP_HISTORY = 100
+
+
 def save_ownership(ownership: dict[str, Any]) -> dict[str, Any]:
     out = dict(ownership)
     out["updated_at_utc"] = utc_now_iso()
     hist = list(out.get("history") or [])
-    if len(hist) > 25:
-        out["history"] = hist[-25:]
+    if len(hist) > MAX_OWNERSHIP_HISTORY:
+        out["history"] = hist[-MAX_OWNERSHIP_HISTORY:]
     _atomic_write_json(cluster_ownership_path(), out)
     return out
 
@@ -924,7 +927,7 @@ def append_history(ownership: dict[str, Any], event: str, detail: str = "") -> N
         "owner_id": ownership.get("owner_id", ""),
         "detail": detail,
     })
-    ownership["history"] = hist[-25:]
+    ownership["history"] = hist[-MAX_OWNERSHIP_HISTORY:]
 
 
 def generate_cluster_secret() -> str:

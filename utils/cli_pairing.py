@@ -1349,7 +1349,11 @@ def _format_history_lines(entries: list[Any], limit: int) -> list[str]:
     for item in (entries or [])[-limit:]:
         if not isinstance(item, dict):
             continue
-        at = str(item.get("at") or "").replace("T", " ").replace("Z", "Z")[:20]
+        raw_at = str(item.get("at") or "").strip().replace("T", " ")
+        if len(raw_at) >= 19 and (raw_at.endswith("Z") or raw_at.endswith("+00:00")):
+            at = f"{raw_at[:19]}Z"
+        else:
+            at = raw_at[:19]
         ev = str(item.get("event") or "-")
         ep = item.get("epoch", "-")
         own_id = str(item.get("owner_id") or "-")

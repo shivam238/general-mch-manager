@@ -783,6 +783,13 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
         return 0
     arc_name = Path(arc).name if arc else "-"
     detail = res.get("msg") or arc_name
+    try:
+        with c.cluster_mutex(timeout_seconds=5.0):
+            own_h = c.load_ownership(cfg)
+            c.append_history(own_h, "backup_created", f"by={cfg.get('node_id') or '-'} kind={kind} name={arc_name}")
+            c.save_ownership(own_h)
+    except Exception:
+        pass
     print(c.format_status_row("ok", "Backup Verified", detail, f"{bkp_s:.2f}s", msg_width=0) if c.ui_is_live() else f"[ OK ] Verified backup: {detail}")
     return 0
 
@@ -907,6 +914,13 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
     if not ok_res:
         print(f"[FAIL] Restore aborted safely: {res_msg}", file=sys.stderr)
         return 1
+    try:
+        with c.cluster_mutex(timeout_seconds=5.0):
+            own_h = c.load_ownership(cfg)
+            c.append_history(own_h, "backup_restored", f"by={cfg.get('node_id') or '-'} name={target.name} force={force_restore}")
+            c.save_ownership(own_h)
+    except Exception:
+        pass
     print(c.format_status_row("ok", "Restore Complete", target.name, f"{rst_s:.2f}s", msg_width=0) if c.ui_is_live() else f"[ OK ] Restored backup '{target.name}'.")
     return 0
 

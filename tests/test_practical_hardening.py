@@ -391,6 +391,12 @@ def test_restricted_console_allowlist_blocks_op_and_allows_list_say(tmp_path: Pa
         assert r_ok.status_code == 200
         # Logs endpoint accessible in restricted mode
         assert requests.get(f"http://127.0.0.1:{ag_port}/v1/local/console/logs", headers=hdrs, timeout=3).status_code == 200
+        # Blocked commands must be recorded in local ownership history
+        own_after = json.loads((prof_dir / "cluster_ownership.json").read_text())
+        blocked = [e for e in (own_after.get("history") or []) if e.get("event") == "console_command_blocked"]
+        assert len(blocked) == 2
+        assert "op attacker" in blocked[0]["detail"]
+        assert "minecraft:op attacker" in blocked[1]["detail"]
     finally:
         proc.terminate()
         proc.wait(timeout=4)
@@ -453,3 +459,94 @@ def test_signed_owner_permission_policy_verification_expiry_and_rollback(monkeyp
         min_revision=2,
         now=pol2["expires_at"] + 5,
     )[0]
+
+
+def test_console_and_backup_history_logging_and_redaction(tmp_path: Path, monkeypatch):
+    from utils import cluster_api, cluster_state
+
+    assert cluster_api._sanitize_console_cmd_for_history("/login supersecret123") == "/login [redacted]"
+    assert cluster_api._sanitize_console_cmd_for_history("register pw1 pw1") == "register [redacted]"
+    assert cluster_api._sanitize_console_cmd_for_history("op bob") == "op bob"
+    long_cmd = "say " + ("a" * 120)
+    san_long = cluster_api._sanitize_console_cmd_for_history(long_cmd)
+    assert len(san_long) == 80 and san_long.endswith("…")
+
+    # History cap retains up to 100 entries (matching cmd_history --limit 100)
+    own = {"cluster_id": "c1", "epoch": 1, "owner_id": "h1", "history": []}
+    for i in range(115):
+        cluster_state.append_history(own, "console_command_sent", f"cmd=say {i}")
+    assert len(own["history"]) == 100
+    assert own["history"][0]["detail"] == "cmd=say 15"
+    assert own["history"][-1]["detail"] == "cmd=say 114"
+
+    # End-to-end local POST handler records sent/blocked console commands and backup_created
+    prof_dir = tmp_path / "prof"
+    srv_dir = tmp_path / "srv"
+    bak_dir = tmp_path / "bak"
+    prof_dir.mkdir()
+    srv_dir.mkdir()
+    bak_dir.mkdir()
+    monkeypatch.setattr(cluster_state, "get_cluster_state_dir", lambda: prof_dir)
+    monkeypatch.setattr(cluster_api, "get_cluster_state_dir", lambda: prof_dir)
+    tok = cluster_state.get_or_create_local_token(prof_dir)
+    cfg = {
+        "enabled": True,
+        "profile_name": "p1",
+        "cluster_id": "c1",
+        "node_id": "h1",
+        "node_name": "H1",
+        "server_dir": str(srv_dir),
+        "backups_dir": str(bak_dir),
+        "mc_port": 25565,
+        "allow_console": True,
+        "console_mode": "full",
+    }
+    cluster_state.save_cluster_config(cfg)
+    cluster_state.save_ownership({"cluster_id": "c1", "epoch": 2, "owner_id": "h1", "history": []})
+
+    class FakeHandler:
+        def __init__(self, body_obj):
+            self.path = ""
+            self.client_address = ("127.0.0.1", 55555)
+            self.headers = {"X-MC-Local-Token": tok, "Host": "127.0.0.1:7842"}
+            self.raw_body = json.dumps(body_obj).encode()
+            self.resp = None
+
+    monkeypatch.setattr(cluster_api, "_send_json", lambda h, obj, code=200: setattr(h, "resp", (code, obj)))
+    monkeypatch.setattr(cluster_api, "_read_raw_body", lambda h: h.raw_body)
+    monkeypatch.setattr(cluster_api, "inspect_minecraft_runtime", lambda *a, **kw: {"running": False})
+
+    class FakeServer:
+        def send_command(self, cmd):
+            return True
+
+    h1 = FakeHandler({"cmd": "/login topsecret99"})
+    assert cluster_api.handle_cluster_post(h1, "/v1/local/console/send", FakeServer())
+    assert h1.resp[0] == 200 and h1.resp[1]["ok"] is True
+
+    # Backup creation also records backup_created
+    arc_file = bak_dir / "diff-2027.tar.gz"
+    arc_file.write_bytes(b"ok")
+    monkeypatch.setattr(
+        cluster_api.backup_manager,
+        "create_smart_backup",
+        lambda *a, **kw: {"kind": "diff", "archive": arc_file, "msg": "ok"},
+    )
+    h2 = FakeHandler({"mode": "diff"})
+    assert cluster_api.handle_cluster_post(h2, "/v1/local/backup", FakeServer())
+    assert h2.resp[0] == 200 and h2.resp[1]["ok"] is True
+
+    saved = cluster_state.load_ownership(cfg)
+    events = [(e["event"], e["detail"]) for e in saved["history"]]
+    assert ("console_command_sent", "by=h1 cmd=/login [redacted]") in events
+    assert "topsecret99" not in json.dumps(saved)
+    assert any(ev == "backup_created" and "diff-2027.tar.gz" in det for ev, det in events)
+
+    # _format_history_lines strips microseconds cleanly without leaving a trailing dot
+    from utils import cli_pairing
+    fmt = cli_pairing._format_history_lines([
+        {"at": "2027-01-01T11:19:24.123456+00:00", "event": "backup_created", "epoch": 1, "owner_id": "h1", "detail": "ok"},
+        {"at": "2027-01-01T12:00:00Z", "event": "owner_transferred", "epoch": 2, "owner_id": "h2", "detail": ""},
+    ], 10)
+    assert "[2027-01-01 11:19:24Z]" in fmt[0]
+    assert "[2027-01-01 12:00:00Z]" in fmt[1]
