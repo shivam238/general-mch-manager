@@ -30,9 +30,16 @@ mcserver off   # save, stop, and hand it on
 ```
 
 <p align="center">
-  <img src="assets/screenshot-menu.png" alt="PassMyWorld interactive terminal dashboard" width="49%" />
-  <img src="assets/screenshot-status.png" alt="PassMyWorld live cluster status" width="49%" />
+  <img src="assets/screenshot-menu.png" alt="PassMyWorld interactive terminal dashboard" width="100%" />
 </p>
+
+<details>
+<summary><b>Preview: <code>mcserver status</code></b></summary>
+<br>
+<p align="center">
+  <img src="assets/screenshot-status.png" alt="PassMyWorld live cluster status" width="100%" />
+</p>
+</details>
 
 <br>
 
