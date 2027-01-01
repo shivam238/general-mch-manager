@@ -439,18 +439,40 @@ def run_setup_wizard(
         profile=profile,
         new_profile=new_profile,
     )
+    prev_env_prof = os.environ.get("MC_SERVER_PROFILE")
+    prev_active_prof = get_active_profile_name()
+    rc = 1
     try:
-        return _run_setup_wizard_impl(**call_kwargs, non_interactive=non_interactive)
+        rc = _run_setup_wizard_impl(**call_kwargs, non_interactive=non_interactive)
+        return rc
     except EOFError:
         if not non_interactive and _PROMPT_COUNTER <= 1:
             print("[INFO] No interactive input available (EOF); running setup with non-interactive defaults.")
-            return _run_setup_wizard_impl(**call_kwargs, non_interactive=True)
+            rc = _run_setup_wizard_impl(**call_kwargs, non_interactive=True)
+            return rc
         print(
             "[FAIL] Setup aborted: stdin reached EOF (no interactive terminal attached). "
             "Re-run inside a terminal or pass '--non-interactive'.",
             file=sys.stderr,
         )
         return 1
+    finally:
+        if rc != 0:
+            if prev_env_prof is None:
+                os.environ.pop("MC_SERVER_PROFILE", None)
+            else:
+                os.environ["MC_SERVER_PROFILE"] = prev_env_prof
+            try:
+                cur_active = get_active_profile_name()
+                if cur_active != prev_active_prof:
+                    if prev_active_prof:
+                        set_active_profile_name(prev_active_prof)
+                    else:
+                        ap_path = base_state_dir() / "active_profile.txt"
+                        if ap_path.is_file():
+                            ap_path.unlink()
+            except Exception:
+                pass
 
 
 def _run_setup_wizard_impl(

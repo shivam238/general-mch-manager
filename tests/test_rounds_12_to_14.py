@@ -1552,3 +1552,5 @@ def test_python_and_windows_deep_audit_fixes(tmp_path: Path, monkeypatch):
     assert "--record-current" in lch_txt
     set_txt = (REPO_ROOT / "windows/setup.bat").read_text(encoding="utf-8")
     assert "PMW_SETUP_RC" in set_txt
+    # Also verify failed wizard validation leaves MC_SERVER_PROFILE untouched
+    assert "MC_SERVER_PROFILE" not in os.environ
