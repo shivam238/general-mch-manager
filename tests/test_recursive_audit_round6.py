@@ -373,27 +373,43 @@ async function post(d, action, body) {
   return { status: r.status, data: await r.json() };
 }
 
+const crypto0 = await import("node:crypto");
+const { publicKey: pkO1, privateKey: skO1 } = crypto0.generateKeyPairSync("ed25519");
+const pkO1B64 = Buffer.from(pkO1.export({ type: "spki", format: "der" }).subarray(-32)).toString("base64url");
+async function postSignedO1(dObj, action, body) {
+  const bs = JSON.stringify(body);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto0.randomBytes(12).toString("hex");
+  const bh = crypto0.createHash("sha256").update(bs).digest("hex");
+  const sig = crypto0.sign(null, Buffer.from(`${ts}\n${nonce}\no1\nPOST\n${action}\n${bh}`), skO1);
+  const r = await dObj.fetch(new Request(`https://do.internal/r11/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-MC-Node-Id": "o1", "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce, "X-MC-Node-PubKey": pkO1B64, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url") },
+    body: bs,
+  }));
+  return { status: r.status, data: await r.json() };
+}
 const d = makeDO({ S3_ENDPOINT: "https://s3.invalid", S3_BUCKET: "b", S3_ACCESS_KEY: "ak", S3_SECRET_KEY: "sk" });
-await post(d, "register-peer", { node_id: "o1", endpoints: ["10.0.0.1:7842"] });
-await post(d, "set-admins", { requester_id: "o1", admins: ["o1"] });
+await postSignedO1(d, "register-peer", { node_id: "o1", endpoints: ["10.0.0.1:7842"], public_key: pkO1B64 });
+await postSignedO1(d, "set-admins", { requester_id: "o1", admins: ["o1"] });
 
 // R11-009: boolean/float/string expected_epoch rejected (400)
-await post(d, "acquire", { requester_id: "o1" });
+await postSignedO1(d, "acquire", { requester_id: "o1" });
 for (const badEp of [true, false, "1", 1.5, -1, "abc"]) {
-  const r = await post(d, "mark-synced", { node_id: "o1", manifest_sha256: "a".repeat(64), expected_epoch: badEp });
+  const r = await postSignedO1(d, "mark-synced", { node_id: "o1", manifest_sha256: "a".repeat(64), expected_epoch: badEp });
   if (r.status !== 400) throw new Error(`expected 400 for expected_epoch=${JSON.stringify(badEp)}, got ${r.status}`);
 }
 
 // R11-011: reserved IDs rejected on acquire/reserve/recover/pin-manifest, non-string rejected in set-admins
-for (const [act, body] of [
-  ["acquire", { requester_id: "constructor" }],
-  ["reserve", { requester_id: "__proto__", phase: "starting" }],
-  ["recover", { requester_id: "prototype", confirm_peer_offline: true }],
-  ["pin-manifest", { requester_id: "constructor", manifest_sha256: "a".repeat(64) }],
-  ["set-admins", { requester_id: "o1", admins: ["o1", 123] }],
-  ["set-admins", { requester_id: "o1", admins: ["o1", null] }],
+for (const [act, body, signed] of [
+  ["acquire", { requester_id: "constructor" }, false],
+  ["reserve", { requester_id: "__proto__", phase: "starting" }, false],
+  ["recover", { requester_id: "prototype", confirm_peer_offline: true }, false],
+  ["pin-manifest", { requester_id: "constructor", manifest_sha256: "a".repeat(64) }, false],
+  ["set-admins", { requester_id: "o1", admins: ["o1", 123] }, true],
+  ["set-admins", { requester_id: "o1", admins: ["o1", null] }, true],
 ]) {
-  const r = await post(d, act, body);
+  const r = signed ? await postSignedO1(d, act, body) : await post(d, act, body);
   if (r.status !== 400) throw new Error(`expected 400 for ${act} ${JSON.stringify(body)}, got ${r.status}`);
 }
 

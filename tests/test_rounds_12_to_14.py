@@ -358,3 +358,143 @@ console.log("ROUND14_SM_FUZZ_200_OK");
     res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
     assert "ROUND14_SM_FUZZ_200_OK" in res.stdout
+
+
+def test_unpinned_owner_admin_impersonation_blocked_p2p(tmp_path: Path, monkeypatch):
+    """Block Sharma ji's unpinned-owner impersonation and peer-join key-squatting attacks on P2P."""
+    from utils import cluster_api, cluster_state
+
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    monkeypatch.setattr(cluster_state, "get_cluster_state_dir", lambda: prof)
+    monkeypatch.setattr(cluster_api, "get_cluster_state_dir", lambda: prof)
+    secret = "s" * 48
+    sk_sam, pk_sam = ed25519.generate_keypair()
+    pk_sam_b64 = ed25519.b64u_encode(pk_sam)
+
+    # Role-enabled cluster where 'alex' (owner) and 'bob' (admin) have NO pinned public keys yet
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c-legacy",
+        "node_id": "victim-host",
+        "cluster_owner": "alex",
+        "admins": ["alex", "bob"],
+        "cluster_secret": secret,
+        "peers": {
+            "alex": {"name": "Alex", "endpoints": ["10.0.0.1:7842"]},
+            "sam": {"name": "Sam", "endpoints": ["10.0.0.2:7842"], "public_key": pk_sam_b64},
+        },
+    }
+    cluster_state.save_cluster_config(cfg)
+
+    class FakeHandler:
+        def __init__(self, headers, raw_body):
+            self.headers = headers
+            self.raw_body = raw_body
+            self.resp = None
+
+    monkeypatch.setattr(cluster_api, "_send_json", lambda h, obj, code=200: setattr(h, "resp", (code, obj)))
+    monkeypatch.setattr(cluster_api, "_read_raw_body", lambda h: h.raw_body)
+    monkeypatch.setattr(cluster_api, "_verify_cluster_auth", lambda *_a, **_kw: (True, cluster_state.load_cluster_config()))
+
+    # 1. Spoofing unpinned owner 'alex' on privileged routes -> MUST fail closed 403
+    for path, payload in (
+        ("/v1/cluster/owner-transfer", {"new_owner": "sam"}),
+        ("/v1/cluster/admins-sync", {"admins": ["alex", "sam"]}),
+        ("/v1/cluster/perms-sync", {"target_id": "sam", "permissions": {"can_host": True}}),
+        ("/v1/cluster/rotate-secret", {"new_secret": "n" * 48}),
+    ):
+        raw = json.dumps(payload).encode("utf-8")
+        hdrs = sign_cluster_headers(secret, "POST", path, raw, sender_id="alex")
+        h = FakeHandler(hdrs, raw)
+        assert cluster_api.handle_cluster_post(h, path, None)
+        assert h.resp[0] == 403, (path, h.resp)
+
+    # 2. Sam tries to squat unpinned owner 'alex' and admin 'bob' keys via peer-join -> MUST fail 403
+    for target_priv in ("alex", "bob"):
+        raw_pj = json.dumps({
+            "node_id": target_priv,
+            "name": target_priv,
+            "endpoints": ["10.0.0.9:7842"],
+            "port": 7842,
+            "public_key": pk_sam_b64,
+        }).encode("utf-8")
+        hdrs_pj = sign_cluster_headers(secret, "POST", "/v1/cluster/peer-join", raw_pj, sender_id=target_priv, ed25519_seed=sk_sam)
+        h_pj = FakeHandler(hdrs_pj, raw_pj)
+        assert cluster_api.handle_cluster_post(h_pj, "/v1/cluster/peer-join", None)
+        assert h_pj.resp[0] == 403, (target_priv, h_pj.resp)
+    after = cluster_state.load_cluster_config()
+    assert after["cluster_owner"] == "alex"
+    assert not after["peers"]["alex"].get("public_key")
+
+
+@pytest.mark.skipif(not _node_supports_sqlite(), reason="node:sqlite not supported in current Node.js runtime")
+def test_unpinned_owner_admin_impersonation_blocked_worker():
+    """Block unpinned owner/admin spoofing and self-registration key squatting on Worker ClusterLockDO."""
+    js = r"""
+import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs";
+
+let src = fs.readFileSync("cloudflare_worker/worker.js", "utf8");
+src = src.replace('import { DurableObject } from "cloudflare:workers";', 'class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }');
+const modUrl = "data:text/javascript;base64," + Buffer.from(src).toString("base64");
+const { ClusterLockDO } = await import(modUrl);
+
+const db = new DatabaseSync(":memory:");
+const sql = {
+  exec(q, ...args) {
+    const stmt = db.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => stmt.all(...args) };
+    stmt.run(...args);
+    return { toArray: () => [] };
+  }
+};
+const d = new ClusterLockDO({ storage: { sql }, blockConcurrencyWhile: (fn) => fn() }, {});
+async function post(action, body, hdrs = {}) {
+  const r = await d.fetch(new Request(`https://do.internal/leg/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...hdrs },
+    body: JSON.stringify(body),
+  }));
+  return { status: r.status, data: await r.json() };
+}
+
+// Bootstrap legacy roles with NO pinned Ed25519 keys
+await post("register-peer", { node_id: "alex", endpoints: ["10.0.0.1:7842"] });
+await post("register-peer", { node_id: "sam", endpoints: ["10.0.0.2:7842"] });
+let r = await post("set-admins", { requester_id: "alex", admins: ["alex", "bob"] });
+if (r.status !== 200) throw new Error("bootstrap set-admins failed");
+
+// 1. Unsigned/unpinned privileged actions MUST return 403
+for (const [act, body] of [
+  ["transfer-owner", { requester_id: "alex", new_owner: "sam" }],
+  ["set-admins", { requester_id: "alex", admins: ["alex", "sam"] }],
+  ["set-permissions", { requester_id: "alex", target_id: "sam", permissions: { can_host: true } }],
+  ["pin-manifest", { requester_id: "alex", manifest_sha256: "a".repeat(64) }],
+]) {
+  const res = await post(act, body);
+  if (res.status !== 403) throw new Error(`expected 403 unpinned ${act}, got ${res.status}`);
+}
+
+// 2. Self-registering an unpinned key for existing owner 'alex' OR admin 'bob' MUST return 403
+const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+const pkB64 = Buffer.from(publicKey.export({ type: "spki", format: "der" }).subarray(-32)).toString("base64url");
+for (const privId of ["alex", "bob"]) {
+  const body = { node_id: privId, endpoints: ["10.0.0.9:7842"], public_key: pkB64 };
+  const bs = JSON.stringify(body);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomBytes(12).toString("hex");
+  const bh = crypto.createHash("sha256").update(bs).digest("hex");
+  const sig = crypto.sign(null, Buffer.from(`${ts}\n${nonce}\n${privId}\nPOST\nregister-peer\n${bh}`), privateKey);
+  const res = await post("register-peer", body, {
+    "X-MC-Node-Id": privId, "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce,
+    "X-MC-Node-PubKey": pkB64, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url"),
+  });
+  if (res.status !== 403) throw new Error(`expected 403 squatting ${privId}, got ${res.status}`);
+}
+console.log("WORKER_UNPINNED_BLOCK_OK");
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert "WORKER_UNPINNED_BLOCK_OK" in res.stdout

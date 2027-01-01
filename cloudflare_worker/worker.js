@@ -677,6 +677,9 @@ export class ClusterLockDO extends DurableObject {
       if (!effectiveOwner || reqId !== effectiveOwner) {
         return jsonResp({ ok: false, msg: `Only Cluster Owner (${effectiveOwner || "unassigned"}) can pin/unpin trusted recovery manifests` }, 403);
       }
+      if ((ownerIdNow || (Array.isArray(state.admins) && state.admins.length > 0)) && verifiedEdActor !== reqId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' to pin/unpin manifests` }, 403);
+      }
       const curPinned = Array.isArray(state.trusted_manifests)
         ? state.trusted_manifests.map((x) => String(x || "").toLowerCase().trim()).filter((x) => /^[0-9a-f]{64}$/.test(x))
         : [];
@@ -1190,8 +1193,9 @@ export class ClusterLockDO extends DurableObject {
       }
       let allowedPk = "";
       if (hdrNode === nodeId && reqPk) {
-        if (!existingPk && ownerIdRevCheck && nodeId === ownerIdRevCheck && adminsRevCheck.length > 0 && !adminApprovedReadd) {
-          return jsonResp({ ok: false, msg: `Cannot self-register an unpinned key for existing Cluster Owner '${ownerIdRevCheck}'` }, 403);
+        const targetPriv = Boolean((ownerIdRevCheck && nodeId === ownerIdRevCheck) || adminsRevCheck.includes(nodeId));
+        if (!existingPk && targetPriv && (ownerIdRevCheck || adminsRevCheck.length > 0) && !adminApprovedReadd) {
+          return jsonResp({ ok: false, msg: `Cannot self-register an unpinned key for existing owner/admin '${nodeId}'` }, 403);
         }
         if (!hdrSig) {
           return jsonResp({ ok: false, msg: `Ed25519 signature required to register '${nodeId}' key` }, 403);
@@ -1272,6 +1276,9 @@ export class ClusterLockDO extends DurableObject {
       if (ownerId && reqId !== ownerId) {
         return jsonResp({ ok: false, msg: `Only the Cluster Owner (${ownerId}) can change admins` }, 403);
       }
+      if ((ownerId || (Array.isArray(state.admins) && state.admins.length > 0)) && verifiedEdActor !== reqId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' to change admins` }, 403);
+      }
       const rawAdmins = Array.isArray(body.admins) ? body.admins : [];
       if (rawAdmins.length === 0 || rawAdmins.some((x) => !isSafeMemberId(x))) {
         return jsonResp({ ok: false, msg: "admins must be a non-empty list of valid member IDs" }, 400);
@@ -1297,6 +1304,9 @@ export class ClusterLockDO extends DurableObject {
       const ownerId = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
       if (ownerId && reqId !== ownerId) {
         return jsonResp({ ok: false, msg: `Only the Cluster Owner (${ownerId}) can transfer ownership` }, 403);
+      }
+      if ((ownerId || (Array.isArray(state.admins) && state.admins.length > 0)) && verifiedEdActor !== reqId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' to transfer ownership` }, 403);
       }
       const knownPeers = state.peers && typeof state.peers === "object" ? state.peers : {};
       const knownKeys = state.public_keys && typeof state.public_keys === "object" ? state.public_keys : {};
@@ -1334,6 +1344,9 @@ export class ClusterLockDO extends DurableObject {
       const adminsList = Array.isArray(state.admins) ? state.admins : [];
       if ((ownerId || adminsList.length > 0) && reqId !== ownerId && !adminsList.includes(reqId)) {
         return jsonResp({ ok: false, msg: `Admin permission required (${reqId} is not an admin)` }, 403);
+      }
+      if ((ownerId || adminsList.length > 0) && verifiedEdActor !== reqId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' to modify permissions` }, 403);
       }
       if (ownerId && targetId === ownerId) {
         return jsonResp({ ok: false, msg: "Cannot modify permissions of the Cluster Owner" }, 403);

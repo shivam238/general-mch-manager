@@ -361,12 +361,17 @@ class AdminRolesTests(unittest.TestCase):
         from utils.cluster_state import load_cluster_config, save_cluster_config, sign_cluster_headers
 
         cfg = load_cluster_config()
+        from utils import ed25519
+
+        sk_a, pk_a = ed25519.generate_keypair()
+        sk_b, pk_b = ed25519.generate_keypair()
         cfg.update({
             "enabled": True,
             "node_id": "host-a",
             "cluster_secret": "a" * 48,
+            "public_key": ed25519.b64u_encode(pk_a),
             "admins": ["host-a"],
-            "peers": {"host-b": {"name": "B", "endpoints": ["100.64.0.2:7842"]}},
+            "peers": {"host-b": {"name": "B", "endpoints": ["100.64.0.2:7842"], "public_key": ed25519.b64u_encode(pk_b)}},
             "server_dir": str(self.srv),
         })
         save_cluster_config(cfg)
@@ -377,7 +382,7 @@ class AdminRolesTests(unittest.TestCase):
             "POST",
             "/v1/cluster/admins-sync",
             b_sync,
-            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/admins-sync", b_sync, sender_id="host-b"),
+            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/admins-sync", b_sync, sender_id="host-b", ed25519_seed=sk_b),
         )
         handle_cluster_post(h_forbid, "/v1/cluster/admins-sync", self.srv)
         self.assertEqual(h_forbid._status, 403)
@@ -388,7 +393,7 @@ class AdminRolesTests(unittest.TestCase):
             "POST",
             "/v1/cluster/rotate-secret",
             b_rot,
-            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/rotate-secret", b_rot, sender_id="host-b"),
+            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/rotate-secret", b_rot, sender_id="host-b", ed25519_seed=sk_b),
         )
         handle_cluster_post(h_rot_forbid, "/v1/cluster/rotate-secret", self.srv)
         self.assertEqual(h_rot_forbid._status, 403)
@@ -399,7 +404,7 @@ class AdminRolesTests(unittest.TestCase):
             "POST",
             "/v1/cluster/admins-sync",
             b_empty,
-            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/admins-sync", b_empty, sender_id="host-a"),
+            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/admins-sync", b_empty, sender_id="host-a", ed25519_seed=sk_a),
         )
         handle_cluster_post(h_empty, "/v1/cluster/admins-sync", self.srv)
         self.assertEqual(h_empty._status, 400)
@@ -409,7 +414,7 @@ class AdminRolesTests(unittest.TestCase):
             "POST",
             "/v1/cluster/admins-sync",
             b_sync,
-            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/admins-sync", b_sync, sender_id="host-a"),
+            headers=sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/admins-sync", b_sync, sender_id="host-a", ed25519_seed=sk_a),
         )
         handle_cluster_post(h_ok, "/v1/cluster/admins-sync", self.srv)
         self.assertEqual(h_ok._status, 200)
@@ -836,6 +841,7 @@ console.log("OK");
             self.skipTest("node not installed")
         js = r"""
 import { readFileSync } from "node:fs";
+import crypto from "node:crypto";
 const src = readFileSync("cloudflare_worker/worker.js", "utf8");
 const patched = src.replace(/^import\s+.*from\s+["']cloudflare:workers["'];\s*$/m, "class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }");
 const modUrl = "data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64");
@@ -854,16 +860,39 @@ const fakeCtx = {
   }
 };
 const doObj = new ClusterLockDO(fakeCtx, {});
-async function post(path, body) {
-  const r = await doObj.fetch(new Request("https://do.internal/c1" + path, { method: "POST", body: JSON.stringify(body) }));
+const keys = {};
+function getKey(id) {
+  if (!keys[id]) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+    keys[id] = {
+      sk: privateKey,
+      pk: Buffer.from(publicKey.export({ type: "spki", format: "der" }).subarray(-32)).toString("base64url"),
+    };
+  }
+  return keys[id];
+}
+async function post(path, body, signerId = "") {
+  const bs = JSON.stringify(body);
+  const hdrs = { "Content-Type": "application/json" };
+  const actor = signerId || body.requester_id || body.node_id || "";
+  if (actor && keys[actor]) {
+    const k = keys[actor];
+    const ts = String(Math.floor(Date.now() / 1000));
+    const nonce = crypto.randomBytes(12).toString("hex");
+    const bh = crypto.createHash("sha256").update(bs).digest("hex");
+    const act = path.replace(/^\//, "");
+    const sig = crypto.sign(null, Buffer.from(`${ts}\n${nonce}\n${actor}\nPOST\n${act}\n${bh}`), k.sk);
+    Object.assign(hdrs, { "X-MC-Node-Id": actor, "X-MC-Node-Ts": ts, "X-MC-Node-Nonce": nonce, "X-MC-Node-PubKey": k.pk, "X-MC-Node-Sig": Buffer.from(sig).toString("base64url") });
+  }
+  const r = await doObj.fetch(new Request("https://do.internal/c1" + path, { method: "POST", headers: hdrs, body: bs }));
   return { status: r.status, data: await r.json() };
 }
-// 1. Register host-a with admins=["host-a"]
-let r = await post("/register-peer", { node_id: "host-a", name: "A", admins: ["host-a"] });
-if (r.status !== 200 || JSON.stringify(r.data.state.admins) !== '["host-a"]') throw new Error("reg a failed");
-// 2. Register host-b and host-c
-await post("/register-peer", { node_id: "host-b", name: "B" });
-await post("/register-peer", { node_id: "host-c", name: "C" });
+// 1. Register host-a with admins=["host-a"] and Ed25519 key
+let r = await post("/register-peer", { node_id: "host-a", name: "A", admins: ["host-a"], public_key: getKey("host-a").pk }, "host-a");
+if (r.status !== 200 || JSON.stringify(r.data.state.admins) !== '["host-a"]') throw new Error("reg a failed: " + JSON.stringify(r));
+// 2. Register host-b and host-c with Ed25519 keys
+await post("/register-peer", { node_id: "host-b", name: "B", public_key: getKey("host-b").pk }, "host-b");
+await post("/register-peer", { node_id: "host-c", name: "C", public_key: getKey("host-c").pk }, "host-c");
 // 3. Non-admin host-b cannot set-admins (403)
 r = await post("/set-admins", { requester_id: "host-b", admins: ["host-a", "host-b"] });
 if (r.status !== 403) throw new Error("expected 403 set-admins got " + r.status);
@@ -886,7 +915,7 @@ if (r.status !== 403) throw new Error("expected 403 recover got " + r.status);
 r = await post("/recover", { requester_id: "host-a", confirm_peer_offline: true });
 if (r.status !== 200) throw new Error("expected 200 admin recover got " + r.status);
 // 10. Non-owner admin host-c cannot set-admins or transfer-owner (403), CAN set-permissions on non-admin
-r = await post("/register-peer", { node_id: "host-d", name: "D" });
+r = await post("/register-peer", { node_id: "host-d", name: "D", public_key: getKey("host-d").pk }, "host-d");
 r = await post("/set-admins", { requester_id: "host-c", admins: ["host-a", "host-c", "host-d"] });
 if (r.status !== 403) throw new Error("expected 403 non-owner set-admins got " + r.status);
 r = await post("/transfer-owner", { requester_id: "host-c", new_owner: "host-c" });
@@ -902,7 +931,7 @@ if (r.status !== 200) throw new Error("owner restrict admin failed " + r.status)
 r = await post("/recover", { requester_id: "host-c", confirm_peer_offline: true });
 if (r.status !== 403) throw new Error("expected 403 restricted admin recover got " + r.status);
 // 13. Non-owner admin host-c CANNOT modify another admin host-e's permissions (403)
-await post("/register-peer", { node_id: "host-e", name: "E" });
+await post("/register-peer", { node_id: "host-e", name: "E", public_key: getKey("host-e").pk }, "host-e");
 await post("/set-admins", { requester_id: "host-a", admins: ["host-a", "host-c", "host-e"] });
 r = await post("/set-permissions", { requester_id: "host-c", target_id: "host-e", permissions: { can_recover: false } });
 if (r.status !== 403) throw new Error("expected 403 admin-vs-admin set-permissions got " + r.status);

@@ -708,10 +708,14 @@ def _verify_sender_identity_ed25519(
     body_bytes: bytes,
     cur_cfg: dict[str, Any],
     sender_id: str,
+    *,
+    require_pinned: bool = False,
 ) -> tuple[bool, str]:
     """Enforce registered Ed25519 member signature (prevents sender spoofing with shared secret)."""
     reg_pk = _registered_sender_pubkey(cur_cfg, sender_id)
     if not reg_pk:
+        if require_pinned:
+            return False, f"Pinned Ed25519 identity required for '{sender_id}' on this privileged action"
         return True, "OK"
     return verify_cluster_ed25519(method, path, handler.headers, body_bytes, reg_pk)
 
@@ -797,12 +801,12 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
-                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender, require_pinned=bool(cur_owner or cur_admins))
                 if not ok_ed:
                     _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
                     return True
-                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
-                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if (cur_owner or cur_admins) and sender != cur_owner and sender not in cur_admins:
                     _send_json(handler, {"ok": False, "msg": "Only a cluster admin can rotate cluster_secret"}, code=403)
                     return True
@@ -850,12 +854,12 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             req_owner = str(body.get("cluster_owner") or "").strip()
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
-                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender, require_pinned=bool(cur_owner or cur_admins))
                 if not ok_ed:
                     _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
                     return True
-                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
-                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if cur_owner and sender != cur_owner:
                     _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can update admin roles"}, code=403)
                     return True
@@ -911,12 +915,12 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
-                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender, require_pinned=bool(cur_owner or cur_admins))
                 if not ok_ed:
                     _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
                     return True
-                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
-                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if cur_owner and sender != cur_owner:
                     _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can transfer ownership"}, code=403)
                     return True
@@ -953,12 +957,12 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
-                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender, require_pinned=bool(cur_owner or cur_admins))
                 if not ok_ed:
                     _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
                     return True
-                cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
-                cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if (cur_owner or cur_admins) and sender != cur_owner and sender not in cur_admins:
                     _send_json(handler, {"ok": False, "msg": "Only a cluster admin can update member permissions"}, code=403)
                     return True
@@ -1021,6 +1025,11 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     if not ok_ed:
                         _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
                         return True
+                cur_admins_pj = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
+                cur_owner_pj = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins_pj[0] if cur_admins_pj else "")
+                if not reg_pk and in_pk and ((cur_owner_pj and joining_id == cur_owner_pj) or joining_id in cur_admins_pj):
+                    _send_json(handler, {"ok": False, "msg": "Cannot register an unpinned key for existing owner/admin via peer-join"}, code=403)
+                    return True
                 revoked = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
                 if joining_id in revoked:
                     _send_json(handler, {"ok": False, "msg": "Peer has been revoked"}, code=403)
