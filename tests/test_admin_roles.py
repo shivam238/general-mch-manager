@@ -285,17 +285,36 @@ class AdminRolesTests(unittest.TestCase):
             {"can_host": False, "can_invite": True},
         )
 
-        # Restricted member-pc blocked from on/backup, allowed pair-init if can_invite=on
+        # Restricted member-pc blocked from on/backup/peer-remove, allowed pair-init if can_invite=on
         m_cfg = load_cluster_config()
         m_cfg["node_id"] = "member-pc"
         m_cfg["peers"] = {"owner-pc": {"name": "Owner", "endpoints": ["100.64.0.1:7842"]}}
         save_cluster_config(m_cfg)
         self.assertEqual(mc_cli.main(["on"]), 1)
         self.assertEqual(mc_cli.main(["backup"]), 1)
+        self.assertEqual(mc_cli.main(["peer-remove", "owner-pc"]), 1)
 
-        # Original owner-pc CAN transfer ownership to admin-pc
+        # Legacy open cluster (owner="", admins=[]) -> perms set auto-seeds owner & admins so restriction enforces
+        leg_cfg = load_cluster_config()
+        leg_cfg["node_id"] = "owner-pc"
+        leg_cfg["cluster_owner"] = ""
+        leg_cfg["admins"] = []
+        leg_cfg["member_permissions"] = {}
+        leg_cfg["peers"] = {"member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]}}
+        save_cluster_config(leg_cfg)
+        with mock.patch("utils.cli_pairing._post_to_peers_parallel", return_value=[]):
+            self.assertEqual(mc_cli.main(["perms", "set", "member-pc", "can_host=off"]), 0)
+        seeded = load_cluster_config()
+        self.assertEqual(seeded["cluster_owner"], "owner-pc")
+        self.assertEqual(seeded["admins"], ["owner-pc"])
+        self.assertFalse(mc_cli.has_cluster_perm(seeded, "can_host", "member-pc"))
+
+        # Original owner-pc CAN transfer ownership to admin-pc (and stale member_permissions for admin-pc are cleared)
         o_cfg = load_cluster_config()
         o_cfg["node_id"] = "owner-pc"
+        o_cfg["cluster_owner"] = "owner-pc"
+        o_cfg["admins"] = ["owner-pc", "admin-pc"]
+        o_cfg["member_permissions"] = {"admin-pc": {"can_cleanup": False}}
         o_cfg["peers"] = {
             "admin-pc": {"name": "AdminFriend", "endpoints": ["100.64.0.2:7842"]},
             "member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]},
@@ -306,6 +325,7 @@ class AdminRolesTests(unittest.TestCase):
         after = load_cluster_config()
         self.assertEqual(after["cluster_owner"], "admin-pc")
         self.assertIn("admin-pc", after["admins"])
+        self.assertNotIn("admin-pc", after["member_permissions"])
         # Old owner-pc can no longer transfer ownership or view owner-only history
         self.assertEqual(mc_cli.main(["owner", "transfer", "owner-pc"]), 1)
         self.assertEqual(mc_cli.main(["history"]), 1)

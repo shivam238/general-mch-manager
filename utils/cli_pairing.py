@@ -564,6 +564,9 @@ def cmd_peer_add(cfg: dict[str, Any], args) -> int:
 
 def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     c = _cli()
+    if cfg.get("enabled") and not c.is_cluster_admin(cfg):
+        print("[FAIL] Admin permission required to remove a cluster peer.", file=sys.stderr)
+        return 1
     pid = str(node_id or "").strip()
     if not pid:
         print("[FAIL] Usage: mcserver peer-remove <node_id>", file=sys.stderr)
@@ -758,6 +761,10 @@ def _rotate_cluster_secret_and_sync(cfg: dict[str, Any], *, revoked_node_id: str
             cur_admins = [a for a in c.normalize_admins_list(cur_cfg.get("admins")) if a != revoked_node_id]
             if cur_admins:
                 cur_cfg["admins"] = cur_admins
+            cur_perms = c.normalize_member_permissions(cur_cfg.get("member_permissions"))
+            if revoked_node_id in cur_perms:
+                cur_perms.pop(revoked_node_id, None)
+                cur_cfg["member_permissions"] = cur_perms
             rev = list(cur_cfg.get("revoked_peers") or [])
             if revoked_node_id not in rev:
                 rev.append(revoked_node_id)
@@ -1110,6 +1117,10 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
         cur_cfg = c.load_cluster_config()
         cur_cfg["cluster_owner"] = target_id
         cur_cfg["admins"] = new_admins
+        cur_perms = c.normalize_member_permissions(cur_cfg.get("member_permissions"))
+        if target_id in cur_perms:
+            cur_perms.pop(target_id, None)
+            cur_cfg["member_permissions"] = cur_perms
         c.save_cluster_config(cur_cfg)
 
     if c.cloud_configured(cfg):
@@ -1170,7 +1181,7 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
         print("\n========== MEMBER PERMISSIONS ==========")
         for mid in member_ids:
             p_name = cfg.get("node_name") if mid == my_id else str((peers.get(mid) or {}).get("name") or mid)
-            role = "OWNER" if mid == owner_id else ("ADMIN" if mid in admins else "HOST")
+            role = "OWNER" if mid == owner_id else ("ADMIN" if mid in admins else "HOST ")
             eff = c.get_member_permissions(cfg, mid)
             flags = ", ".join(f"{k}={'on' if v else 'off'}" for k, v in eff.items())
             print(f"  [{role}] {p_name} ({mid}): {flags}")
@@ -1216,12 +1227,17 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
             return 2
 
     prev_all_perms = c.normalize_member_permissions(cfg.get("member_permissions"))
+    prev_owner = str(cfg.get("cluster_owner") or "").strip()
+    prev_admins = c.normalize_admins_list(cfg.get("admins"))
+    was_legacy_empty = not owner_id and not admins
+    seeded_owner = my_id if was_legacy_empty else owner_id
+    seeded_admins = [my_id] if was_legacy_empty else admins
     next_all_perms = {k: dict(v) for k, v in prev_all_perms.items()}
     cur_target_perms = dict(next_all_perms.get(target_id) or {})
     cur_target_perms.update(updates)
     next_all_perms[target_id] = cur_target_perms
-    is_target_admin = target_id in admins
-    full_target_perms = dict(c.get_member_permissions({**cfg, "member_permissions": next_all_perms}, target_id))
+    is_target_admin = target_id in seeded_admins
+    full_target_perms = dict(c.get_member_permissions({**cfg, "cluster_owner": seeded_owner, "admins": seeded_admins, "member_permissions": next_all_perms}, target_id))
     # Persist full effective map when overrides exist so remote sync always carries explicit admin restrictions
     if is_target_admin:
         next_all_perms[target_id] = full_target_perms
@@ -1229,16 +1245,24 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
 
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()
+        if was_legacy_empty:
+            cur_cfg["cluster_owner"] = seeded_owner
+            cur_cfg["admins"] = seeded_admins
         cur_cfg["member_permissions"] = next_all_perms
         c.save_cluster_config(cur_cfg)
 
     if c.cloud_configured(cfg):
+        if was_legacy_empty:
+            c.set_cloud_admins(cfg, seeded_admins)
         ok_cp, msg_cp, _ = c.set_cloud_permissions(cfg, target_id, cur_target_perms)
         if not ok_cp:
             if "HTTP 403" in str(msg_cp) or "Admin" in str(msg_cp) or "Owner" in str(msg_cp):
                 with c.cluster_mutex(timeout_seconds=10.0):
                     rev_cfg = c.load_cluster_config()
                     rev_cfg["member_permissions"] = prev_all_perms
+                    if was_legacy_empty:
+                        rev_cfg["cluster_owner"] = prev_owner
+                        rev_cfg["admins"] = prev_admins
                     c.save_cluster_config(rev_cfg)
                 print(f"[FAIL] Cloud coordinator rejected permission update: {msg_cp}", file=sys.stderr)
                 return 1
@@ -1247,6 +1271,8 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
     secret = str(cfg.get("cluster_secret") or "")
     peer_list = sorted(peers.keys())
     if secret and peer_list:
+        if was_legacy_empty:
+            _post_to_peers_parallel(cfg, secret, peer_list, "/v1/cluster/admins-sync", {"admins": seeded_admins, "cluster_owner": seeded_owner})
         res_p = _post_to_peers_parallel(
             cfg,
             secret,

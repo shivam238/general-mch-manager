@@ -730,6 +730,10 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                         rem_admins = [a for a in cur_admins if a != revoked_id]
                         if rem_admins:
                             cur_cfg["admins"] = rem_admins
+                    cur_perms = cur_cfg.get("member_permissions") if isinstance(cur_cfg.get("member_permissions"), dict) else {}
+                    if revoked_id in cur_perms:
+                        cur_perms.pop(revoked_id, None)
+                        cur_cfg["member_permissions"] = cur_perms
                     rev = list(cur_cfg.get("revoked_peers") or [])
                     if revoked_id not in rev:
                         rev.append(revoked_id)
@@ -791,6 +795,10 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 if cur_owner and cur_owner not in cur_admins:
                     cur_admins.insert(0, cur_owner)
                 cur_cfg["admins"] = cur_admins
+                cur_perms = cur_cfg.get("member_permissions") if isinstance(cur_cfg.get("member_permissions"), dict) else {}
+                if new_owner in cur_perms:
+                    cur_perms.pop(new_owner, None)
+                    cur_cfg["member_permissions"] = cur_perms
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "cluster_owner": new_owner, "admins": cur_admins})
             return True

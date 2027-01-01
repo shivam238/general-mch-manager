@@ -532,6 +532,9 @@ export class ClusterLockDO extends DurableObject {
       if (!adminsList.includes(newOwner)) adminsList.push(newOwner);
       if (ownerId && !adminsList.includes(ownerId)) adminsList.unshift(ownerId);
       state.admins = adminsList;
+      if (state.member_permissions && typeof state.member_permissions === "object") {
+        delete state.member_permissions[newOwner];
+      }
       const saved = this._saveState(state, "owner_transferred", `from=${reqId} to=${newOwner}`);
       return jsonResp({ ok: true, state: saved });
     }
