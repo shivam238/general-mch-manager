@@ -148,6 +148,8 @@ class AdminRolesTests(unittest.TestCase):
         joined = load_cluster_config()
         self.assertEqual(joined["admins"], ["creator-linux"])
         self.assertFalse(mc_cli.is_cluster_admin(joined))
+        self.assertTrue(bool(joined.get("public_key")))
+        self.assertTrue(bool(joined["peers"]["creator-linux"].get("public_key")))
 
     def test_non_admin_cli_blocks_and_admin_promote_demote(self):
         import mc_cli
@@ -412,6 +414,189 @@ class AdminRolesTests(unittest.TestCase):
         handle_cluster_post(h_ok, "/v1/cluster/admins-sync", self.srv)
         self.assertEqual(h_ok._status, 200)
         self.assertEqual(load_cluster_config()["admins"], ["host-a", "host-b"])
+
+    def test_ed25519_prevents_sender_spoofing_on_peer_api_and_worker(self):
+        from utils import ed25519
+        from utils.cluster_api import handle_cluster_post
+        from utils.cluster_state import (
+            load_cluster_config,
+            save_cluster_config,
+            sign_cluster_headers,
+            sign_worker_headers,
+        )
+
+        # 1. RFC 8032 test vector #1 check
+        sk_rfc = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        pk_rfc = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        sig_rfc = bytes.fromhex(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+        self.assertEqual(ed25519.public_key_from_seed(sk_rfc), pk_rfc)
+        self.assertEqual(ed25519.sign(sk_rfc, b""), sig_rfc)
+        self.assertTrue(ed25519.verify(pk_rfc, b"", sig_rfc))
+
+        # 2. Peer API: attacker 'sam' knows shared cluster_secret and spoofs sender='alex'
+        sk_alex, pk_alex = ed25519.generate_keypair()
+        sk_sam, pk_sam = ed25519.generate_keypair()
+        pk_alex_b64 = ed25519.b64u_encode(pk_alex)
+        pk_sam_b64 = ed25519.b64u_encode(pk_sam)
+        shared_secret = "k" * 48
+
+        cfg = load_cluster_config()
+        cfg.update({
+            "enabled": True,
+            "node_id": "bob",
+            "cluster_secret": shared_secret,
+            "cluster_owner": "alex",
+            "admins": ["alex"],
+            "peers": {
+                "alex": {"name": "Alex", "endpoints": ["100.64.0.1:7842"], "public_key": pk_alex_b64},
+                "sam": {"name": "Sam", "endpoints": ["100.64.0.2:7842"], "public_key": pk_sam_b64},
+            },
+            "server_dir": str(self.srv),
+        })
+        save_cluster_config(cfg)
+
+        b_takeover = json.dumps({"new_owner": "sam"}).encode("utf-8")
+        # 2a. Spoofed sender='alex' with HMAC only (no Ed25519 sig) -> 403
+        h_nosig = _make_handler(
+            "POST",
+            "/v1/cluster/owner-transfer",
+            b_takeover,
+            headers=sign_cluster_headers(shared_secret, "POST", "/v1/cluster/owner-transfer", b_takeover, sender_id="alex"),
+        )
+        handle_cluster_post(h_nosig, "/v1/cluster/owner-transfer", self.srv)
+        self.assertEqual(h_nosig._status, 403)
+        self.assertEqual(load_cluster_config()["cluster_owner"], "alex")
+
+        # 2b. Spoofed sender='alex' signed with Sam's private key -> 403
+        h_samsig = _make_handler(
+            "POST",
+            "/v1/cluster/owner-transfer",
+            b_takeover,
+            headers=sign_cluster_headers(
+                shared_secret,
+                "POST",
+                "/v1/cluster/owner-transfer",
+                b_takeover,
+                sender_id="alex",
+                ed25519_seed=sk_sam,
+            ),
+        )
+        handle_cluster_post(h_samsig, "/v1/cluster/owner-transfer", self.srv)
+        self.assertEqual(h_samsig._status, 403)
+        self.assertEqual(load_cluster_config()["cluster_owner"], "alex")
+
+        # 2c. Spoofed rotate-secret / admins-sync / perms-sync -> 403
+        b_perms = json.dumps({"target_id": "sam", "permissions": {"can_invite": True}}).encode("utf-8")
+        h_perms_spoof = _make_handler(
+            "POST",
+            "/v1/cluster/perms-sync",
+            b_perms,
+            headers=sign_cluster_headers(shared_secret, "POST", "/v1/cluster/perms-sync", b_perms, sender_id="alex", ed25519_seed=sk_sam),
+        )
+        handle_cluster_post(h_perms_spoof, "/v1/cluster/perms-sync", self.srv)
+        self.assertEqual(h_perms_spoof._status, 403)
+
+        # 2d. Real Alex signature succeeds -> 200
+        h_real_alex = _make_handler(
+            "POST",
+            "/v1/cluster/owner-transfer",
+            b_takeover,
+            headers=sign_cluster_headers(
+                shared_secret,
+                "POST",
+                "/v1/cluster/owner-transfer",
+                b_takeover,
+                sender_id="alex",
+                ed25519_seed=sk_alex,
+            ),
+        )
+        handle_cluster_post(h_real_alex, "/v1/cluster/owner-transfer", self.srv)
+        self.assertEqual(h_real_alex._status, 200)
+        self.assertEqual(load_cluster_config()["cluster_owner"], "sam")
+
+        # 3. Cloudflare Worker DO: Ed25519 prevents requester_id spoofing
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        b_reg_alex = json.dumps({"node_id": "alex", "node_name": "Alex", "admins": ["alex"], "cluster_owner": "alex", "public_key": pk_alex_b64}).encode("utf-8")
+        hdr_reg_alex = sign_worker_headers("alex", "register-peer", b_reg_alex, ed25519_seed=sk_alex)
+
+        b_reg_sam = json.dumps({"node_id": "sam", "node_name": "Sam", "public_key": pk_sam_b64}).encode("utf-8")
+        hdr_reg_sam = sign_worker_headers("sam", "register-peer", b_reg_sam, ed25519_seed=sk_sam)
+
+        b_do_take = json.dumps({"requester_id": "alex", "new_owner": "sam"}).encode("utf-8")
+        hdr_do_spoof_sig = sign_worker_headers("alex", "transfer-owner", b_do_take, ed25519_seed=sk_sam)
+        hdr_do_sam_id = sign_worker_headers("sam", "transfer-owner", b_do_take, ed25519_seed=sk_sam)
+        hdr_do_real_alex = sign_worker_headers("alex", "transfer-owner", b_do_take, ed25519_seed=sk_alex)
+
+        test_cases = json.dumps({
+            "b_reg_alex": b_reg_alex.decode("utf-8"),
+            "hdr_reg_alex": hdr_reg_alex,
+            "b_reg_sam": b_reg_sam.decode("utf-8"),
+            "hdr_reg_sam": hdr_reg_sam,
+            "b_do_take": b_do_take.decode("utf-8"),
+            "hdr_do_spoof_sig": hdr_do_spoof_sig,
+            "hdr_do_sam_id": hdr_do_sam_id,
+            "hdr_do_real_alex": hdr_do_real_alex,
+        })
+        js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {test_cases};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const modUrl = "data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64");
+const {{ ClusterLockDO }} = await import(modUrl);
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{
+    sql: {{
+      exec: (sql, ...args) => {{
+        if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+        if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+        if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+        if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+        return {{ toArray: () => [] }};
+      }}
+    }}
+  }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function postRaw(action, rawBody, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/c1/" + action, {{ method: "POST", body: rawBody, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+let r = await postRaw("register-peer", tc.b_reg_alex, tc.hdr_reg_alex);
+if (r.status !== 200 || !r.data.state.public_keys.alex) throw new Error("reg alex failed: " + JSON.stringify(r));
+r = await postRaw("register-peer", tc.b_reg_sam, tc.hdr_reg_sam);
+if (r.status !== 200 || !r.data.state.public_keys.sam) throw new Error("reg sam failed: " + JSON.stringify(r));
+// Spoofing alex without Ed25519 signature -> 403
+r = await postRaw("transfer-owner", tc.b_do_take, {{}});
+if (r.status !== 403) throw new Error("expected 403 unsigned spoof got " + r.status);
+// Spoofing alex with sam's key -> 403
+r = await postRaw("transfer-owner", tc.b_do_take, tc.hdr_do_spoof_sig);
+if (r.status !== 403) throw new Error("expected 403 spoofed sig got " + r.status);
+// Header node_id sam != requester_id alex -> 403
+r = await postRaw("transfer-owner", tc.b_do_take, tc.hdr_do_sam_id);
+if (r.status !== 403) throw new Error("expected 403 mismatched node id got " + r.status);
+// Cannot replace alex's pinned pubkey via register-peer -> 403
+r = await postRaw("register-peer", JSON.stringify({{ node_id: "alex", public_key: "{pk_sam_b64}" }}), tc.hdr_reg_sam);
+if (r.status !== 403) throw new Error("expected 403 key overwrite got " + r.status);
+// Genuine alex Ed25519 signature -> 200
+r = await postRaw("transfer-owner", tc.b_do_take, tc.hdr_do_real_alex);
+if (r.status !== 200 || r.data.state.cluster_owner !== "sam") throw new Error("expected 200 real alex got " + JSON.stringify(r));
+// Replay same alex Ed25519 nonce -> 403
+r = await postRaw("transfer-owner", tc.b_do_take, tc.hdr_do_real_alex);
+if (r.status !== 403) throw new Error("expected 403 replay got " + r.status);
+console.log("OK");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
     def test_worker_do_admin_enforcement(self):
         node = shutil.which("node")

@@ -14,6 +14,8 @@ from utils import backup_manager
 from utils.cluster_state import (
     CorruptStateError,
     LOCAL_TOKEN_HEADER,
+    NODE_PUBKEY_HEADER,
+    NODE_SIG_HEADER,
     append_history,
     cluster_mutex,
     get_cluster_state_dir,
@@ -26,6 +28,7 @@ from utils.cluster_state import (
     save_cluster_config,
     save_ownership,
     sync_local_server_port_files,
+    verify_cluster_ed25519,
     verify_cluster_headers,
 )
 from utils.handover import (
@@ -659,6 +662,31 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
     return False
 
 
+def _registered_sender_pubkey(cur_cfg: dict[str, Any], sender_id: str) -> str:
+    sid = str(sender_id or "").strip()
+    if not sid:
+        return ""
+    if sid == str(cur_cfg.get("node_id") or "").strip():
+        return str(cur_cfg.get("public_key") or "").strip()
+    pinfo = (cur_cfg.get("peers") or {}).get(sid)
+    return str(pinfo.get("public_key") or "").strip() if isinstance(pinfo, dict) else ""
+
+
+def _verify_sender_identity_ed25519(
+    handler,
+    method: str,
+    path: str,
+    body_bytes: bytes,
+    cur_cfg: dict[str, Any],
+    sender_id: str,
+) -> tuple[bool, str]:
+    """Enforce registered Ed25519 member signature (prevents sender spoofing with shared secret)."""
+    reg_pk = _registered_sender_pubkey(cur_cfg, sender_id)
+    if not reg_pk:
+        return True, "OK"
+    return verify_cluster_ed25519(method, path, handler.headers, body_bytes, reg_pk)
+
+
 def handle_cluster_post(handler, path: str, mc_server) -> bool:
     if path.startswith("/v1/cluster/"):
         try:
@@ -710,6 +738,10 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                if not ok_ed:
+                    _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                    return True
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
                 cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if (cur_owner or cur_admins) and sender != cur_owner and sender not in cur_admins:
@@ -759,6 +791,10 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             req_owner = str(body.get("cluster_owner") or "").strip()
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                if not ok_ed:
+                    _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                    return True
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
                 cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if cur_owner and sender != cur_owner:
@@ -784,6 +820,10 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                if not ok_ed:
+                    _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                    return True
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
                 cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if cur_owner and sender != cur_owner:
@@ -812,6 +852,10 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender)
+                if not ok_ed:
+                    _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                    return True
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
                 cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 if (cur_owner or cur_admins) and sender != cur_owner and sender not in cur_admins:
@@ -859,15 +903,33 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             if not eps_list:
                 _send_json(handler, {"ok": False, "msg": "No endpoints provided"}, code=400)
                 return True
+            in_pk = str(body.get("public_key") or handler.headers.get(NODE_PUBKEY_HEADER) or "").strip()
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                reg_pk = _registered_sender_pubkey(cur_cfg, joining_id)
+                if reg_pk:
+                    ok_ed, msg_ed = verify_cluster_ed25519("POST", path, handler.headers, body_bytes, reg_pk)
+                    if not ok_ed:
+                        _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                        return True
+                    if in_pk and in_pk != reg_pk:
+                        _send_json(handler, {"ok": False, "msg": "Ed25519 public key mismatch for peer"}, code=403)
+                        return True
+                elif in_pk and str(handler.headers.get(NODE_SIG_HEADER) or "").strip():
+                    ok_ed, msg_ed = verify_cluster_ed25519("POST", path, handler.headers, body_bytes, in_pk)
+                    if not ok_ed:
+                        _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                        return True
                 revoked = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
                 if joining_id in revoked:
                     _send_json(handler, {"ok": False, "msg": "Peer has been revoked"}, code=403)
                     return True
+                peer_meta = {"name": joining_name, "endpoints": eps_list, "port": joining_port, "os": str(body.get("os") or "")}
+                if in_pk:
+                    peer_meta["public_key"] = in_pk
                 merge_remote_peers(
                     cur_cfg,
-                    {joining_id: {"name": joining_name, "endpoints": eps_list, "port": joining_port, "os": str(body.get("os") or "")}},
+                    {joining_id: peer_meta},
                     persist=True,
                 )
                 cur_cfg = load_cluster_config()
@@ -885,6 +947,10 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, leaving_id)
+                if not ok_ed:
+                    _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                    return True
                 peers = dict(cur_cfg.get("peers") or {})
                 existed = leaving_id in peers
                 peers.pop(leaving_id, None)

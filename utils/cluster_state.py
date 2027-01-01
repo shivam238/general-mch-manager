@@ -39,9 +39,16 @@ DEFAULT_AGENT_PORT = 7842
 HMAC_WINDOW_SECONDS = 120
 LOCAL_TOKEN_HEADER = "X-MC-Local-Token"
 LOCAL_TOKEN_FILENAME = ".mc-local-token"
+NODE_KEYPAIR_FILENAME = "node_ed25519.json"
+NODE_PUBKEY_HEADER = "X-MC-Node-PubKey"
+NODE_SIG_HEADER = "X-MC-Node-Sig"
+NODE_ID_HEADER = "X-MC-Node-Id"
+NODE_TS_HEADER = "X-MC-Node-Ts"
+NODE_NONCE_HEADER = "X-MC-Node-Nonce"
 MAX_CACHED_NONCES = 4096
 
 _LOCAL_TOKEN_LOCK = threading.Lock()
+_KEYPAIR_LOCK = threading.Lock()
 _NONCE_LOCK = threading.Lock()
 _CONFIG_MERGE_LOCK = threading.Lock()
 _USED_NONCES: dict[tuple[str, str], float] = {}
@@ -600,6 +607,7 @@ def load_cluster_config() -> dict[str, Any]:
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
         "portable_cli": bool(raw.get("portable_cli", False)),
         "peers": raw.get("peers") if isinstance(raw.get("peers"), dict) else {},
+        "public_key": str(raw.get("public_key") or "").strip(),
         "cluster_owner": str(raw.get("cluster_owner") or "").strip(),
         "admins": normalize_admins_list(raw.get("admins")),
         "member_permissions": normalize_member_permissions(raw.get("member_permissions")),
@@ -750,13 +758,17 @@ def _apply_peer_merge(
                     eps.append(ep_s)
 
         existing = peers.get(pid_clean)
+        in_pk = str(meta.get("public_key") or "").strip()
         if not isinstance(existing, dict):
-            peers[pid_clean] = {
+            entry = {
                 "name": name,
                 "endpoints": eps,
                 "port": port,
                 "os": str(meta.get("os") or ""),
             }
+            if in_pk:
+                entry["public_key"] = in_pk
+            peers[pid_clean] = entry
             changed = True
             continue
 
@@ -765,14 +777,18 @@ def _apply_peer_merge(
             old_s = str(old_ep or "").strip()
             if old_s and old_s not in merged_eps:
                 merged_eps.append(old_s)
+        pin_pk = not str(existing.get("public_key") or "").strip() and bool(in_pk)
         if (
             existing.get("name") != name
             or list(existing.get("endpoints") or []) != merged_eps
             or int(existing.get("port") or port) != port
+            or pin_pk
         ):
             existing["name"] = name
             existing["endpoints"] = merged_eps
             existing["port"] = port
+            if pin_pk:
+                existing["public_key"] = in_pk
             if meta.get("os"):
                 existing["os"] = str(meta["os"])
             changed = True
@@ -867,6 +883,70 @@ def generate_cluster_secret() -> str:
     return secrets.token_hex(32)
 
 
+def node_keypair_path(state_dir: Path | None = None) -> Path:
+    base = Path(state_dir) if state_dir is not None else get_cluster_state_dir()
+    return base / NODE_KEYPAIR_FILENAME
+
+
+def load_node_keypair_if_exists(state_dir: Path | None = None) -> tuple[bytes, bytes, str] | None:
+    """Return (seed_bytes, pub_bytes, pub_b64u) if local node Ed25519 keypair exists and is valid."""
+    from utils import ed25519
+
+    kp_path = node_keypair_path(state_dir)
+    if not kp_path.is_file():
+        return None
+    try:
+        raw = json.loads(kp_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        seed = ed25519.b64u_decode(str(raw.get("seed") or ""))
+        if len(seed) != 32:
+            return None
+        pub = ed25519.public_key_from_seed(seed)
+        return seed, pub, ed25519.b64u_encode(pub)
+    except Exception:
+        return None
+
+
+def ensure_node_keypair(state_dir: Path | None = None) -> tuple[bytes, bytes, str]:
+    """Load or generate per-node Ed25519 keypair stored locally with 0600 permissions."""
+    from utils import ed25519
+
+    with _KEYPAIR_LOCK:
+        existing = load_node_keypair_if_exists(state_dir)
+        if existing is not None:
+            kp_path = node_keypair_path(state_dir)
+            if os.name != "nt":
+                try:
+                    if (kp_path.stat().st_mode & 0o777) != 0o600:
+                        os.chmod(kp_path, 0o600)
+                except OSError:
+                    pass
+            return existing
+        kp_path = node_keypair_path(state_dir)
+        kp_path.parent.mkdir(parents=True, exist_ok=True)
+        seed, pub = ed25519.generate_keypair()
+        pub_b64 = ed25519.b64u_encode(pub)
+        _atomic_write_json(kp_path, {"seed": ed25519.b64u_encode(seed), "public_key": pub_b64})
+        if os.name != "nt":
+            try:
+                os.chmod(kp_path, 0o600)
+            except OSError:
+                pass
+        return seed, pub, pub_b64
+
+
+def _local_config_node_id_no_create() -> str:
+    cfg_p = cluster_config_path()
+    if not cfg_p.is_file():
+        return ""
+    try:
+        raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+        return str((raw or {}).get("node_id") or "").strip() if isinstance(raw, dict) else ""
+    except Exception:
+        return ""
+
+
 def sign_cluster_headers(
     cluster_secret: str,
     method: str,
@@ -874,7 +954,10 @@ def sign_cluster_headers(
     body_bytes: bytes = b"",
     *,
     sender_id: str = "",
+    ed25519_seed: bytes | None = None,
 ) -> dict[str, str]:
+    from utils import ed25519
+
     ts = str(int(time.time()))
     nonce = secrets.token_hex(8)
     body_hash = hashlib.sha256(body_bytes).hexdigest()
@@ -883,11 +966,99 @@ def sign_cluster_headers(
         canonical += f"\n{sender_id}"
     canonical_bytes = canonical.encode("utf-8")
     sig = hmac.new(cluster_secret.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
-    return {
+    hdrs: dict[str, str] = {
         "X-MC-Cluster-TS": ts,
         "X-MC-Cluster-Nonce": nonce,
         "X-MC-Cluster-Sig": sig,
         "X-MC-Cluster-Sender": sender_id,
+    }
+    kp_seed = ed25519_seed
+    kp_pub_b64 = ""
+    if kp_seed is not None:
+        kp_pub_b64 = ed25519.b64u_encode(ed25519.public_key_from_seed(kp_seed))
+    else:
+        local_nid = _local_config_node_id_no_create()
+        if not sender_id or (local_nid and sender_id == local_nid):
+            loaded = load_node_keypair_if_exists()
+            if loaded is not None:
+                kp_seed, _pub, kp_pub_b64 = loaded
+    if kp_seed is not None and kp_pub_b64:
+        node_sig = ed25519.sign(kp_seed, canonical_bytes)
+        hdrs[NODE_PUBKEY_HEADER] = kp_pub_b64
+        hdrs[NODE_SIG_HEADER] = ed25519.b64u_encode(node_sig)
+    return hdrs
+
+
+def verify_cluster_ed25519(
+    method: str,
+    path: str,
+    headers: Any,
+    body_bytes: bytes,
+    expected_pubkey_b64u: str,
+) -> tuple[bool, str]:
+    """Verify per-member Ed25519 signature bound to the request canonical string."""
+    from utils import ed25519
+
+    exp_pk_str = str(expected_pubkey_b64u or "").strip()
+    if not exp_pk_str:
+        return False, "No registered Ed25519 public key for sender"
+    hdr_pk = str(headers.get(NODE_PUBKEY_HEADER, "") or "").strip()
+    if hdr_pk and hdr_pk != exp_pk_str:
+        return False, "Sender Ed25519 public key mismatch"
+    sig_str = str(headers.get(NODE_SIG_HEADER, "") or "").strip()
+    if not sig_str:
+        return False, "Missing Ed25519 signature header"
+    ts_raw = str(headers.get("X-MC-Cluster-TS", "") or "").strip()
+    nonce = str(headers.get("X-MC-Cluster-Nonce", "") or "").strip()
+    sender = str(headers.get("X-MC-Cluster-Sender", "") or "").strip()
+    body_hash = hashlib.sha256(body_bytes).hexdigest()
+    canonical = f"{method.upper()}\n{path}\n{ts_raw}\n{nonce}\n{body_hash}"
+    if sender:
+        canonical += f"\n{sender}"
+    try:
+        pub_bytes = ed25519.b64u_decode(exp_pk_str)
+        sig_bytes = ed25519.b64u_decode(sig_str)
+    except Exception:
+        return False, "Malformed Ed25519 key or signature encoding"
+    if not ed25519.verify(pub_bytes, canonical.encode("utf-8"), sig_bytes):
+        return False, "Invalid Ed25519 member signature"
+    return True, "OK"
+
+
+def sign_worker_headers(
+    node_id: str,
+    action: str,
+    body_bytes: bytes = b"",
+    *,
+    ed25519_seed: bytes | None = None,
+) -> dict[str, str]:
+    """Create Ed25519 auth headers for Cloudflare Worker actions."""
+    from utils import ed25519
+
+    nid = str(node_id or "").strip()
+    if not nid:
+        return {}
+    kp_seed = ed25519_seed
+    kp_pub_b64 = ""
+    if kp_seed is not None:
+        kp_pub_b64 = ed25519.b64u_encode(ed25519.public_key_from_seed(kp_seed))
+    else:
+        local_nid = _local_config_node_id_no_create()
+        if not local_nid or nid == local_nid:
+            kp_seed, _pub, kp_pub_b64 = ensure_node_keypair()
+    if kp_seed is None or not kp_pub_b64:
+        return {}
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(8)
+    body_hash = hashlib.sha256(body_bytes).hexdigest()
+    canonical = f"{ts}\n{nonce}\n{nid}\nPOST\n{action}\n{body_hash}".encode("utf-8")
+    sig_b64 = ed25519.b64u_encode(ed25519.sign(kp_seed, canonical))
+    return {
+        NODE_ID_HEADER: nid,
+        NODE_TS_HEADER: ts,
+        NODE_NONCE_HEADER: nonce,
+        NODE_PUBKEY_HEADER: kp_pub_b64,
+        NODE_SIG_HEADER: sig_b64,
     }
 
 

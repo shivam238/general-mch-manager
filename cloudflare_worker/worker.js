@@ -3,6 +3,35 @@ import { DurableObject } from "cloudflare:workers";
 const HMAC_WINDOW_SECONDS = 180;
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 
+function base64UrlToBytes(b64u) {
+  const clean = String(b64u || "").trim();
+  if (!clean || !/^[A-Za-z0-9_-]+$/.test(clean)) return null;
+  const pad = "=".repeat((4 - (clean.length % 4)) % 4);
+  const b64 = clean.replace(/-/g, "+").replace(/_/g, "/") + pad;
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyEd25519(pubB64u, sigB64u, canonicalStr) {
+  const pubBytes = base64UrlToBytes(pubB64u);
+  const sigBytes = base64UrlToBytes(sigB64u);
+  if (!pubBytes || pubBytes.length !== 32 || !sigBytes || sigBytes.length !== 64) {
+    return false;
+  }
+  try {
+    const key = await crypto.subtle.importKey("raw", pubBytes, { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify("Ed25519", key, sigBytes, new TextEncoder().encode(canonicalStr));
+  } catch {
+    return false;
+  }
+}
+
 async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -139,6 +168,7 @@ export class ClusterLockDO extends DurableObject {
       cluster_owner: "",
       admins: [],
       member_permissions: {},
+      public_keys: {},
       peers: {},
       updated_at_utc: new Date().toISOString(),
       history: [],
@@ -155,7 +185,7 @@ export class ClusterLockDO extends DurableObject {
     return p;
   }
 
-  _upsertPeer(state, nodeId, nodeName, endpoints, port = 7842, osName = "") {
+  _upsertPeer(state, nodeId, nodeName, endpoints, port = 7842, osName = "", publicKey = "") {
     const id = String(nodeId || "").trim();
     if (!id) return;
     if (!state.peers || typeof state.peers !== "object") {
@@ -173,13 +203,64 @@ export class ClusterLockDO extends DurableObject {
         dedupEps.push(ep);
       }
     }
-    state.peers[id] = {
+    const existingPk = String((state.public_keys && state.public_keys[id]) || prev.public_key || "").trim();
+    const cleanPk = existingPk || String(publicKey || "").trim();
+    const peerObj = {
       name: String(nodeName || prev.name || id).trim() || id,
       endpoints: dedupEps,
       port: Number(port || prev.port || 7842),
       os: String(osName || prev.os || "").trim(),
       updated_at_utc: new Date().toISOString(),
     };
+    if (cleanPk) {
+      peerObj.public_key = cleanPk;
+      if (!state.public_keys || typeof state.public_keys !== "object") state.public_keys = {};
+      if (!state.public_keys[id]) state.public_keys[id] = cleanPk;
+    }
+    state.peers[id] = peerObj;
+  }
+
+  async _verifyEd25519Actor(state, action, rawText, headers, expectedActorId, overridePubKey = "") {
+    const actor = String(expectedActorId || "").trim();
+    const pinnedPk = overridePubKey || (state.public_keys && state.public_keys[actor]) || "";
+    if (!pinnedPk) {
+      return { ok: true, unpinned: true };
+    }
+    if (!actor) {
+      return { ok: false, msg: "Missing actor node identity" };
+    }
+    const hdrNode = String(headers.get("X-MC-Node-Id") || "").trim();
+    const hdrTs = String(headers.get("X-MC-Node-Ts") || "").trim();
+    const hdrNonce = String(headers.get("X-MC-Node-Nonce") || "").trim();
+    const hdrPub = String(headers.get("X-MC-Node-PubKey") || "").trim();
+    const hdrSig = String(headers.get("X-MC-Node-Sig") || "").trim();
+    if (!hdrNode || !hdrTs || !hdrNonce || !hdrSig) {
+      return { ok: false, msg: `Ed25519 signature required for '${actor}'` };
+    }
+    if (hdrNode !== actor) {
+      return { ok: false, msg: `Ed25519 node identity mismatch (${hdrNode} != ${actor})` };
+    }
+    if (hdrPub && hdrPub !== pinnedPk) {
+      return { ok: false, msg: `Ed25519 public key mismatch for '${actor}'` };
+    }
+    const ts = Number(hdrTs);
+    const now = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(ts) || Math.abs(now - ts) > HMAC_WINDOW_SECONDS) {
+      return { ok: false, msg: "Ed25519 timestamp outside allowed window" };
+    }
+    const edNonceKey = `ed:${actor}:${hdrNonce}`;
+    const dupEd = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", edNonceKey).toArray();
+    if (dupEd.length > 0) {
+      return { ok: false, msg: "Replay detected: duplicate Ed25519 nonce" };
+    }
+    const bodyHash = await sha256Hex(new TextEncoder().encode(rawText || ""));
+    const canonical = `${hdrTs}\n${hdrNonce}\n${actor}\nPOST\n${action}\n${bodyHash}`;
+    const valid = await verifyEd25519(pinnedPk, hdrSig, canonical);
+    if (!valid) {
+      return { ok: false, msg: `Invalid Ed25519 signature for '${actor}'` };
+    }
+    this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", edNonceKey, ts + HMAC_WINDOW_SECONDS + 5);
+    return { ok: true, unpinned: false };
   }
 
   _saveState(state, event, detail = "") {
@@ -237,9 +318,11 @@ export class ClusterLockDO extends DurableObject {
       return jsonResp({ ok: false, msg: "Method not allowed" }, 405);
     }
 
+    let rawText = "";
     let body = {};
     try {
-      body = await request.json();
+      rawText = await request.text();
+      body = rawText ? JSON.parse(rawText) : {};
     } catch {
       body = {};
     }
@@ -249,6 +332,24 @@ export class ClusterLockDO extends DurableObject {
       state = this._loadState(clusterId);
     } catch (err) {
       return jsonResp({ ok: false, msg: err && err.message ? err.message : "Corrupt cluster state (fail-closed)" }, 500);
+    }
+
+    // Verify per-member Ed25519 signature whenever caller's public key is pinned (or self-registering)
+    let edActor = "";
+    if (action === "acquire" || action === "remove-peer" || action === "set-admins" || action === "transfer-owner" || action === "set-permissions" || action === "recover" || action === "reserve") {
+      edActor = String(body.requester_id || (action === "remove-peer" ? body.node_id : "") || "").trim();
+    } else if (action === "abort-start" || action === "mark-synced" || action === "mark-stopped" || action === "release-reserve") {
+      edActor = String(body.node_id || "").trim();
+    } else if (action === "commit-transfer") {
+      edActor = String(body.new_owner_id || "").trim();
+    } else if (action === "register-peer") {
+      edActor = String(request.headers.get("X-MC-Node-Id") || body.node_id || "").trim();
+    }
+    if (edActor) {
+      const edAuth = await this._verifyEd25519Actor(state, action, rawText, request.headers, edActor);
+      if (!edAuth.ok) {
+        return jsonResp({ ok: false, msg: edAuth.msg }, 403);
+      }
     }
 
     if (action === "acquire") {
@@ -452,7 +553,31 @@ export class ClusterLockDO extends DurableObject {
       const nodeId = String(body.node_id || "").trim();
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
       const nodeName = String(body.node_name || nodeId).trim();
-      this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "");
+      const hdrNode = String(request.headers.get("X-MC-Node-Id") || "").trim();
+      const hdrPub = String(request.headers.get("X-MC-Node-PubKey") || "").trim();
+      const hdrSig = String(request.headers.get("X-MC-Node-Sig") || "").trim();
+      const reqPk = String(body.public_key || (hdrNode === nodeId ? hdrPub : "") || "").trim();
+      const existingPk = String((state.public_keys && state.public_keys[nodeId]) || "").trim();
+      if (existingPk && reqPk && reqPk !== existingPk) {
+        return jsonResp({ ok: false, msg: `Cannot replace pinned Ed25519 public key for '${nodeId}'` }, 403);
+      }
+      if (existingPk && hdrNode && hdrNode !== nodeId) {
+        const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
+        const adminsNow = Array.isArray(state.admins) ? state.admins : [];
+        if (hdrNode !== ownerIdNow && !adminsNow.includes(hdrNode)) {
+          return jsonResp({ ok: false, msg: `Only '${nodeId}' or an admin can update '${nodeId}' registration` }, 403);
+        }
+      }
+      if (!existingPk && hdrNode === nodeId && reqPk) {
+        if (!hdrSig) {
+          return jsonResp({ ok: false, msg: `Ed25519 signature required to register '${nodeId}' key` }, 403);
+        }
+        const selfReg = await this._verifyEd25519Actor(state, action, rawText, request.headers, nodeId, reqPk);
+        if (!selfReg.ok) {
+          return jsonResp({ ok: false, msg: selfReg.msg }, 403);
+        }
+      }
+      this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "", reqPk);
       if (Array.isArray(body.admins) && (!Array.isArray(state.admins) || state.admins.length === 0)) {
         const cleanAdmins = [...new Set(body.admins.map((x) => String(x || "").trim()).filter(Boolean))];
         if (cleanAdmins.length > 0) state.admins = cleanAdmins;
@@ -487,6 +612,9 @@ export class ClusterLockDO extends DurableObject {
       }
       if (state.member_permissions && typeof state.member_permissions === "object") {
         delete state.member_permissions[nodeId];
+      }
+      if (state.public_keys && typeof state.public_keys === "object") {
+        delete state.public_keys[nodeId];
       }
       if (Array.isArray(state.admins) && state.admins.length > 1) {
         const remAdmins = state.admins.filter((a) => a !== nodeId);
@@ -698,6 +826,11 @@ export default {
         "Content-Type": "application/json",
         "X-MC-Cluster-Nonce": request.headers.get("X-MC-Cluster-Nonce") || "",
         "X-MC-Cluster-TS": request.headers.get("X-MC-Cluster-TS") || "",
+        "X-MC-Node-Id": request.headers.get("X-MC-Node-Id") || "",
+        "X-MC-Node-Ts": request.headers.get("X-MC-Node-Ts") || "",
+        "X-MC-Node-Nonce": request.headers.get("X-MC-Node-Nonce") || "",
+        "X-MC-Node-PubKey": request.headers.get("X-MC-Node-PubKey") || "",
+        "X-MC-Node-Sig": request.headers.get("X-MC-Node-Sig") || "",
       },
       body: request.method === "GET" ? undefined : bodyBytes,
     });

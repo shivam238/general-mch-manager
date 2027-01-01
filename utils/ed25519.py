@@ -1,0 +1,170 @@
+"""Zero-dependency pure-Python RFC 8032 Ed25519 signing and verification."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import secrets
+
+# Curve25519 / Ed25519 constants (RFC 8032 Section 5.1)
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+_BY = 4 * pow(5, _P - 2, _P) % _P
+_BX = None
+
+
+def _xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P)
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P != 0:
+        x = (x * _I) % _P
+    if x % 2 != 0:
+        x = _P - x
+    return x
+
+
+_BX = _xrecover(_BY)
+_B = (_BX % _P, _BY % _P, 1, (_BX * _BY) % _P)
+_ID = (0, 1, 1, 0)
+
+
+def _edwards_add(P1: tuple[int, int, int, int], P2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    X1, Y1, Z1, T1 = P1
+    X2, Y2, Z2, T2 = P2
+    A = ((Y1 - X1) * (Y2 - X2)) % _P
+    B = ((Y1 + X1) * (Y2 + X2)) % _P
+    C = (T1 * 2 * _D * T2) % _P
+    D = (Z1 * 2 * Z2) % _P
+    E = (B - A) % _P
+    F = (D - C) % _P
+    G = (D + C) % _P
+    H = (B + A) % _P
+    return ((E * F) % _P, (G * H) % _P, (F * G) % _P, (E * H) % _P)
+
+
+def _edwards_double(P1: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    X1, Y1, Z1, _ = P1
+    A = (X1 * X1) % _P
+    B = (Y1 * Y1) % _P
+    C = (2 * Z1 * Z1) % _P
+    H = (A + B) % _P
+    E = (H - ((X1 + Y1) * (X1 + Y1)) % _P) % _P
+    G = (A - B) % _P
+    F = (C + G) % _P
+    return ((E * F) % _P, (G * H) % _P, (F * G) % _P, (E * H) % _P)
+
+
+def _scalarmult(P1: tuple[int, int, int, int], e: int) -> tuple[int, int, int, int]:
+    Q = _ID
+    R = P1
+    while e > 0:
+        if e & 1:
+            Q = _edwards_add(Q, R)
+        R = _edwards_double(R)
+        e >>= 1
+    return Q
+
+
+def _encodepoint(P1: tuple[int, int, int, int]) -> bytes:
+    X, Y, Z, _ = P1
+    zi = pow(Z, _P - 2, _P)
+    x = (X * zi) % _P
+    y = (Y * zi) % _P
+    bits = y | ((x & 1) << 255)
+    return bits.to_bytes(32, "little")
+
+
+def _decodepoint(s: bytes) -> tuple[int, int, int, int] | None:
+    if len(s) != 32:
+        return None
+    bits = int.from_bytes(s, "little")
+    y = bits & ((1 << 255) - 1)
+    if y >= _P:
+        return None
+    sign = (bits >> 255) & 1
+    yy = (y * y) % _P
+    u = (yy - 1) % _P
+    v = (_D * yy + 1) % _P
+    # Candidate root: x = u * v^3 * (u * v^7)^((p-5)//8) mod p
+    v3 = (v * v % _P) * v % _P
+    v7 = (v3 * v3 % _P) * v % _P
+    x = (u * v3 % _P) * pow((u * v7) % _P, (_P - 5) // 8, _P) % _P
+    vx2 = (v * x % _P) * x % _P
+    if vx2 == u:
+        pass
+    elif vx2 == (-u) % _P:
+        x = (x * _I) % _P
+    else:
+        return None
+    if x == 0 and sign:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return (x, y, 1, (x * y) % _P)
+
+
+def _clamp_scalar(h_prefix: bytes) -> int:
+    a = bytearray(h_prefix)
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    return int.from_bytes(a, "little")
+
+
+def b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def b64u_decode(text: str) -> bytes:
+    s = str(text or "").strip()
+    if not s:
+        return b""
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
+def generate_keypair() -> tuple[bytes, bytes]:
+    """Return (seed_32_bytes, public_key_32_bytes)."""
+    seed = secrets.token_bytes(32)
+    return seed, public_key_from_seed(seed)
+
+
+def public_key_from_seed(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(seed).digest()
+    a = _clamp_scalar(h[:32])
+    return _encodepoint(_scalarmult(_B, a))
+
+
+def sign(seed: bytes, msg: bytes) -> bytes:
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(seed).digest()
+    a = _clamp_scalar(h[:32])
+    prefix = h[32:]
+    pub = _encodepoint(_scalarmult(_B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _L
+    R = _encodepoint(_scalarmult(_B, r))
+    k = int.from_bytes(hashlib.sha512(R + pub + msg).digest(), "little") % _L
+    S = (r + k * a) % _L
+    return R + S.to_bytes(32, "little")
+
+
+def verify(pub_bytes: bytes, msg: bytes, sig_bytes: bytes) -> bool:
+    if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+    A = _decodepoint(pub_bytes)
+    R = _decodepoint(sig_bytes[:32])
+    if A is None or R is None:
+        return False
+    S = int.from_bytes(sig_bytes[32:], "little")
+    if S >= _L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig_bytes[:32] + pub_bytes + msg).digest(), "little") % _L
+    left = _encodepoint(_scalarmult(_B, S))
+    right = _encodepoint(_edwards_add(R, _scalarmult(A, k)))
+    return hmac.compare_digest(left, right)

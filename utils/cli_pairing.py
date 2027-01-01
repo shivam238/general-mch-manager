@@ -150,6 +150,8 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
     cfg["node_name"] = my_name
     cfg["agent_port"] = port
     cfg["cluster_secret"] = secret
+    _, _, my_pub = c.ensure_node_keypair()
+    cfg["public_key"] = my_pub
     cfg["peers"] = existing_peers
     cur_admins = c.normalize_admins_list(cfg.get("admins"))
     cur_owner = str(cfg.get("cluster_owner") or "").strip()
@@ -164,6 +166,8 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
             cfg["cluster_owner"] = str(cfg["admins"][0]).strip() if cfg["admins"] else my_id
     if args.coordinator_url is not None:
         cfg["coordinator_url"] = args.coordinator_url
+    _, _, my_pub = c.ensure_node_keypair()
+    cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)
 
     own = c.load_ownership(cfg)
@@ -195,6 +199,7 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         "endpoints": my_endpoints,
         "port": port,
         "os": cfg.get("os", ""),
+        "public_key": my_pub,
     }
 
     token_payload = {
@@ -228,6 +233,7 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
             "name": my_name,
             "endpoints": my_endpoints,
             "port": port,
+            "public_key": my_pub,
         },
         "all_peers": all_peers,
         "target": {} if universal_invite else {
@@ -453,6 +459,8 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         cfg["cluster_owner"] = str(cfg["admins"][0]).strip()
     if isinstance(payload.get("member_permissions"), dict):
         cfg["member_permissions"] = c.normalize_member_permissions(payload.get("member_permissions"))
+    _, _, my_pub = c.ensure_node_keypair()
+    cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)
     try:
         c.ensure_server_marker(cfg)
@@ -575,6 +583,8 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     existed = pid in peers
     peers.pop(pid, None)
     cfg["peers"] = peers
+    _, _, my_pub = c.ensure_node_keypair()
+    cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)
     if c.cloud_configured(cfg):
         c.remove_cloud_peer(cfg, pid)
@@ -631,12 +641,14 @@ def announce_self_to_peers(
     if not peer_ids:
         return []
 
+    _, _, my_pub = c.ensure_node_keypair()
     payload = {
         "node_id": my_id,
         "name": str(cfg.get("node_name") or my_id),
         "endpoints": eps,
         "port": eff_port,
         "os": str(cfg.get("os") or ""),
+        "public_key": my_pub,
     }
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 

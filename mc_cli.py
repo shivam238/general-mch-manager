@@ -111,6 +111,7 @@ from utils.cluster_state import (
     cluster_mutex,
     default_smp_root,
     effective_cluster_owner,
+    ensure_node_keypair,
     ensure_server_marker,
     evaluate_local_start_safety,
     find_conflicting_server_profile,
@@ -129,6 +130,7 @@ from utils.cluster_state import (
     is_console_allowed,
     list_server_profiles,
     load_cluster_config,
+    load_node_keypair_if_exists,
     load_ownership,
     merge_remote_peers,
     normalize_admins_list,
@@ -145,7 +147,9 @@ from utils.cluster_state import (
     set_active_profile_name,
     suggest_unique_smp_root,
     sign_cluster_headers,
+    sign_worker_headers,
     sync_local_server_port_files,
+    verify_cluster_ed25519,
 )
 from utils.handover import abort_stuck_handover, perform_handover_to_me, recover_ownership
 from utils.process_guard import inspect_minecraft_runtime, is_port_listening_tcp

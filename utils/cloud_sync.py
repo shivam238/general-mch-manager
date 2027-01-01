@@ -24,12 +24,14 @@ except ImportError:
 
 from utils.cluster_state import (
     effective_cluster_owner,
+    ensure_node_keypair,
     load_cluster_config,
     merge_remote_peers,
     normalize_admins_list,
     normalize_member_permissions,
     save_cluster_config,
     sign_cluster_headers,
+    sign_worker_headers,
 )
 from utils import s3_client
 from utils.sync_manifest import (
@@ -137,6 +139,9 @@ def _do_request(
     headers = sign_cluster_headers(secret, method.upper(), path, body)
     if method.upper() != "GET":
         headers["Content-Type"] = "application/json"
+        nid_self = str(cfg.get("node_id") or "").strip()
+        if nid_self:
+            headers.update(sign_worker_headers(nid_self, action, body))
 
     try:
         r = requests.request(method.upper(), f"{coord}{path}", data=(body if body else None), headers=headers, timeout=timeout)
@@ -181,6 +186,14 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
         return
     if isinstance(state.get("peers"), dict):
         merge_remote_peers(cfg, state["peers"], persist=True)
+    if isinstance(state.get("public_keys"), dict):
+        pk_peers = {
+            str(pid).strip(): {"name": str((state.get("peers") or {}).get(pid, {}).get("name") or pid), "public_key": str(pk).strip()}
+            for pid, pk in state["public_keys"].items()
+            if str(pid).strip() and str(pk).strip() and str(pid).strip() != str(cfg.get("node_id") or "").strip()
+        }
+        if pk_peers:
+            merge_remote_peers(cfg, pk_peers, persist=True)
     remote_admins = normalize_admins_list(state.get("admins"))
     remote_owner = str(state.get("cluster_owner") or "").strip() or (remote_admins[0] if remote_admins else "")
     has_remote_perms = isinstance(state.get("member_permissions"), dict)
@@ -505,13 +518,24 @@ def register_cloud_peer(
     os_name: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
     meta = _local_node_meta(cfg)
+    target_nid = node_id or cfg["node_id"]
     payload: dict[str, Any] = {
-        "node_id": node_id or cfg["node_id"],
+        "node_id": target_nid,
         "node_name": node_name or cfg["node_name"],
         "endpoints": meta["endpoints"] if endpoints is None else list(endpoints),
         "port": int(port or meta["port"]),
         "os": os_name or meta["os"],
     }
+    if target_nid == cfg.get("node_id"):
+        try:
+            _, _, my_pub = ensure_node_keypair()
+            payload["public_key"] = my_pub
+        except Exception:
+            pass
+    else:
+        peer_pk = str(((cfg.get("peers") or {}).get(target_nid) or {}).get("public_key") or "").strip()
+        if peer_pk:
+            payload["public_key"] = peer_pk
     admins = normalize_admins_list(cfg.get("admins"))
     if admins:
         payload["admins"] = admins

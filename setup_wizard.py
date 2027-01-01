@@ -305,6 +305,9 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
     if lan and lan != "127.0.0.1" and f"{lan}:{port}" not in eps:
         eps.append(f"{lan}:{port}")
 
+    from utils.cluster_state import effective_cluster_owner, ensure_node_keypair, normalize_admins_list, normalize_member_permissions
+    _, _, my_pub = ensure_node_keypair()
+
     all_peers = dict(cfg.get("peers") or {})
     all_peers[my_id] = {
         "node_id": my_id,
@@ -312,6 +315,7 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         "endpoints": eps,
         "port": port,
         "os": cfg.get("os", ""),
+        "public_key": my_pub,
     }
 
     payload = {
@@ -337,11 +341,15 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         "initial_owner_id": own.get("owner_id") or my_id,
         "initial_owner_name": own.get("owner_name") or my_name,
         "epoch": int(own.get("epoch") or 1),
+        "cluster_owner": effective_cluster_owner(cfg) or my_id,
+        "admins": normalize_admins_list(cfg.get("admins")) or [my_id],
+        "member_permissions": normalize_member_permissions(cfg.get("member_permissions")),
         "peer": {
             "node_id": my_id,
             "name": my_name,
             "endpoints": eps,
             "port": port,
+            "public_key": my_pub,
         },
         "all_peers": all_peers,
         "target": {},
@@ -687,7 +695,9 @@ def _run_setup_wizard_impl(
         if isinstance(payload.get("all_peers"), dict):
             merge_remote_peers(cfg, payload["all_peers"], persist=False)
         cfg["peers"].pop(d_id, None)
-        from utils.cluster_state import normalize_admins_list, normalize_member_permissions
+        from utils.cluster_state import ensure_node_keypair, normalize_admins_list, normalize_member_permissions
+        _, _, my_pub = ensure_node_keypair()
+        cfg["public_key"] = my_pub
         tok_admins = normalize_admins_list(payload.get("admins"))
         if tok_admins:
             cfg["admins"] = tok_admins
@@ -969,9 +979,11 @@ def _run_setup_wizard_impl(
     cfg["voicechat_port"] = chosen_vc_port
     cfg["min_ram"] = chosen_min
     cfg["max_ram"] = chosen_max
+    from utils.cluster_state import ensure_node_keypair, normalize_admins_list
+    _, _, my_pub = ensure_node_keypair()
+    cfg["public_key"] = my_pub
     if already_enabled_same_cluster:
         cfg["allow_console"] = bool(cfg.get("allow_console", False))
-        from utils.cluster_state import normalize_admins_list
         if not normalize_admins_list(cfg.get("admins")):
             cfg["admins"] = [d_id]
         if not str(cfg.get("cluster_owner") or "").strip():
