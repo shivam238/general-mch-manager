@@ -2847,9 +2847,17 @@ console.log('WORKER_LIVE_HANDOVER_RESERVE_OK');
                 def fake_download(_cfg, _ep, stage_root, rel_path, sz, expected_sha):
                     sync_manifest.write_staged_file_from_stream(stage_root, rel_path, sz, expected_sha, [data])
 
-                def fake_post(_cfg, _ep, path, _payload, timeout=30.0):
+                def fake_post(_cfg, _ep, path, payload, timeout=30.0):
                     if path == "/v1/cluster/handover/prepare":
-                        return 200, {"ok": True, "transfer_id": "tid-1", "manifest": manifest}
+                        from utils.handover import sign_handover_manifest_response
+                        sig = sign_handover_manifest_response(
+                            _cfg["cluster_secret"],
+                            str(payload.get("nonce") or ""),
+                            "tid-1",
+                            1,
+                            manifest["manifest_sha256"],
+                        )
+                        return 200, {"ok": True, "transfer_id": "tid-1", "epoch": 1, "manifest": manifest, "manifest_hmac": sig}
                     if path == "/v1/cluster/handover/commit":
                         raise ConnectionError("reply packet dropped")
                     return 200, {"ok": True}
@@ -2953,7 +2961,15 @@ console.log('WORKER_LIVE_HANDOVER_RESERVE_OK');
                 def fake_post(_cfg, _ep, path, payload, timeout=30.0):
                     posted_paths.append((path, payload))
                     if path == "/v1/cluster/handover/prepare":
-                        return 200, {"ok": True, "transfer_id": "tid-abort-1", "manifest": manifest}
+                        from utils.handover import sign_handover_manifest_response
+                        sig = sign_handover_manifest_response(
+                            _cfg["cluster_secret"],
+                            str(payload.get("nonce") or ""),
+                            "tid-abort-1",
+                            1,
+                            manifest["manifest_sha256"],
+                        )
+                        return 200, {"ok": True, "transfer_id": "tid-abort-1", "epoch": 1, "manifest": manifest, "manifest_hmac": sig}
                     return 200, {"ok": True}
 
                 with (

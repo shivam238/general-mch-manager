@@ -596,10 +596,20 @@ class SharmaAuditFixesTests(unittest.TestCase):
                     "duckdns_token": "DUCK_SECRET",
                 })
                 manifest = build_manifest(srv)
+                def _fake_signed_post(_c, _ep, _p, payload, timeout=30.0):
+                    sig = handover.sign_handover_manifest_response(
+                        _c["cluster_secret"],
+                        str(payload.get("nonce") or ""),
+                        "tid-bad",
+                        1,
+                        manifest["manifest_sha256"],
+                    )
+                    return 200, {"ok": True, "transfer_id": "tid-bad", "epoch": 1, "manifest": manifest, "manifest_hmac": sig}
+
                 with mock.patch("utils.cloud_sync.fetch_cloud_state", return_value=(True, "ok", {"owner_id": "node-a", "epoch": 1, "mc_state": "running"})), \
                      mock.patch("utils.handover.query_peers_parallel", return_value=[]), \
                      mock.patch("utils.handover.query_peer_status", return_value=(True, "ok", {"_endpoint": "100.1.2.3:7842", "ownership": {"owner_id": "node-a", "epoch": 1}})), \
-                     mock.patch("utils.handover._signed_post", return_value=(200, {"ok": True, "transfer_id": "tid-bad", "manifest": manifest})), \
+                     mock.patch("utils.handover._signed_post", side_effect=_fake_signed_post), \
                      mock.patch("utils.handover.compute_sync_plan", side_effect=ValueError("incompatible Windows filename")), \
                      mock.patch("utils.handover._abort_peer_handover") as m_abort:
                     ok_h, msg_h, _ = handover.perform_handover_to_me(cfg)

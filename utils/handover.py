@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
+import hmac
 import json
 import os
 import platform
+import secrets
 import shutil
 import subprocess
 import threading
@@ -57,6 +60,18 @@ def _fedora_mcserver_bin() -> str | None:
     if cand.is_file():
         return str(cand)
     return shutil.which("mcserver")
+
+
+def sign_handover_manifest_response(
+    cluster_secret: str,
+    nonce: str,
+    transfer_id: str,
+    epoch: int,
+    manifest_sha256: str,
+) -> str:
+    """Compute HMAC-SHA256 binding a handover manifest response to the requester's nonce."""
+    msg = f"HANDOVER-PREPARE-RESP\n{nonce}\n{transfer_id}\n{int(epoch)}\n{manifest_sha256}".encode("utf-8")
+    return hmac.new(str(cluster_secret).encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -252,12 +267,21 @@ def handle_handover_prepare(
                     _atomic_write_text(manifest_path, json.dumps(manifest, separators=(",", ":")))
                     own["last_manifest_sha256"] = manifest["manifest_sha256"]
                     save_ownership(own)
+                    req_nonce = str(req_body.get("nonce") or "").strip()
+                    resp_hmac = sign_handover_manifest_response(
+                        str(cfg.get("cluster_secret") or ""),
+                        req_nonce,
+                        requested_tid,
+                        cur_epoch,
+                        str(manifest.get("manifest_sha256") or ""),
+                    )
                     return 200, {
                         "ok": True,
                         "transfer_id": requested_tid,
                         "epoch": cur_epoch,
                         "backup_file": own.get("last_backup_file", ""),
                         "manifest": manifest,
+                        "manifest_hmac": resp_hmac,
                         "idempotent": True,
                     }
                 except Exception:
@@ -364,6 +388,14 @@ def handle_handover_prepare(
         append_history(own, "handover_prepared", f"to={requester_id} backup={backup_name or 'unchanged'}")
         save_ownership(own)
 
+        req_nonce = str(req_body.get("nonce") or "").strip()
+        resp_hmac = sign_handover_manifest_response(
+            str(cfg.get("cluster_secret") or ""),
+            req_nonce,
+            transfer_id,
+            cur_epoch,
+            str(manifest.get("manifest_sha256") or ""),
+        )
         return 200, {
             "ok": True,
             "transfer_id": transfer_id,
@@ -372,6 +404,7 @@ def handle_handover_prepare(
             "owner_name": cfg["node_name"],
             "backup_file": backup_name,
             "manifest": manifest,
+            "manifest_hmac": resp_hmac,
         }
 
 
@@ -892,6 +925,7 @@ def perform_handover_to_me(
             req_eps = _detect_local_endpoints(req_port)
         except Exception:
             req_eps = []
+        req_nonce = secrets.token_hex(16)
         status_code, prep = _signed_post(
             cfg,
             endpoint,
@@ -903,6 +937,7 @@ def perform_handover_to_me(
                 "requester_port": req_port,
                 "expected_epoch": p_epoch,
                 "transfer_id": reuse_tid,
+                "nonce": req_nonce,
             },
             timeout=300.0,
         )
@@ -914,6 +949,19 @@ def perform_handover_to_me(
         if not verify_manifest_digest(manifest):
             _abort_peer_handover(cfg, endpoint, transfer_id)
             return False, "Received corrupted sync manifest from owner; aborting handover.", own
+
+        resp_epoch = int(prep.get("epoch") or p_epoch)
+        actual_hmac = str(prep.get("manifest_hmac") or "").strip().lower()
+        expected_hmac = sign_handover_manifest_response(
+            str(cfg.get("cluster_secret") or ""),
+            req_nonce,
+            transfer_id,
+            resp_epoch,
+            str(manifest.get("manifest_sha256") or ""),
+        )
+        if not actual_hmac or not hmac.compare_digest(actual_hmac, expected_hmac):
+            _abort_peer_handover(cfg, endpoint, transfer_id)
+            return False, "Handover manifest response failed HMAC verification; aborting handover.", own
 
         # Step 6: Compute incremental delta & download missing/changed files into staging
         progress(35, "Computing incremental file delta...")

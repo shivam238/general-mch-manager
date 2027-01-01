@@ -348,6 +348,69 @@ class CloudSyncAndHandoverAdversarialTests(unittest.TestCase):
         self.assertEqual(c_ab, 200)
         self.assertEqual(load_ownership(cfg)["owner_id"], "host-b")
 
+    def test_handover_manifest_response_hmac_prevents_mitm_tampering_and_downgrade(self):
+        from utils.cluster_state import load_cluster_config, load_ownership, save_cluster_config, save_ownership
+        from utils.handover import handle_handover_prepare, perform_handover_to_me, sign_handover_manifest_response
+        from utils.sync_manifest import build_manifest
+
+        cfg_a = load_cluster_config()
+        cfg_a.update({
+            "enabled": True,
+            "cluster_id": "mitm-smp",
+            "cluster_secret": "m" * 48,
+            "node_id": "host-a",
+            "node_name": "HostA",
+            "server_dir": str(self.srv),
+            "backups_dir": str(self.tmp / "backups"),
+            "peers": {"host-b": {"name": "HostB", "endpoints": ["10.0.0.2:7842"]}},
+        })
+        save_cluster_config(cfg_a)
+        own_a = load_ownership(cfg_a)
+        own_a["owner_id"] = "host-a"
+        own_a["epoch"] = 1
+        save_ownership(own_a)
+        (self.srv / "world").mkdir(exist_ok=True)
+        (self.srv / "world" / "level.dat").write_bytes(b"LEGIT")
+
+        # 1. Server prepare binds manifest_hmac to requester's nonce
+        with mock.patch("utils.handover._stop_local_minecraft_for_handover", return_value=(True, "stopped")):
+            c_p, r_p = handle_handover_prepare(cfg_a, {"requester_id": "host-b", "requester_name": "HostB", "expected_epoch": 1, "nonce": "nonce-123"})
+        self.assertEqual(c_p, 200)
+        self.assertEqual(
+            r_p["manifest_hmac"],
+            sign_handover_manifest_response(cfg_a["cluster_secret"], "nonce-123", r_p["transfer_id"], 1, r_p["manifest"]["manifest_sha256"]),
+        )
+
+        # 2. Client rejects stripped manifest_hmac (downgrade) & wrong-nonce replay / tampered manifest
+        cfg_b = dict(cfg_a)
+        cfg_b["node_id"] = "host-b"
+        cfg_b["node_name"] = "HostB"
+        cfg_b["peers"] = {"host-a": {"name": "HostA", "endpoints": ["10.0.0.1:7842"]}}
+        evil_manifest = build_manifest(self.srv)
+
+        for mode in ("stripped", "wrong_nonce"):
+            aborted = []
+            def _fake_post(_c, _ep, path, payload, timeout=30.0):
+                if path == "/v1/cluster/handover/prepare":
+                    resp = {"ok": True, "transfer_id": "tid-x", "epoch": 1, "manifest": evil_manifest}
+                    if mode == "wrong_nonce":
+                        resp["manifest_hmac"] = sign_handover_manifest_response(
+                            cfg_b["cluster_secret"], "stale-other-nonce", "tid-x", 1, evil_manifest["manifest_sha256"]
+                        )
+                    return 200, resp
+                if path == "/v1/cluster/handover/abort":
+                    aborted.append(payload)
+                    return 200, {"ok": True}
+                return 200, {"ok": True}
+
+            with mock.patch("utils.handover.inspect_minecraft_runtime", return_value={"running": False}), \
+                 mock.patch("utils.handover.query_peer_status", return_value=(True, "OK", {"_endpoint": "10.0.0.1:7842", "ownership": {"owner_id": "host-a", "epoch": 1, "transfer_state": "idle"}})), \
+                 mock.patch("utils.handover._signed_post", side_effect=_fake_post):
+                ok_h, msg_h, _ = perform_handover_to_me(cfg_b, expected_owner_id="host-a")
+            self.assertFalse(ok_h)
+            self.assertIn("HMAC", msg_h)
+            self.assertTrue(aborted)
+
 
 class BackupSecurityAndManifestPerfTests(unittest.TestCase):
     def setUp(self):
