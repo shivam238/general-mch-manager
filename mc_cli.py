@@ -462,7 +462,7 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
     cmd = args[0].lower()
     rest = args[1:]
     if cmd not in ("launch-check", "status-brief"):
-        set_terminal_title("PassMyWorld")
+        set_terminal_title()
 
     if cmd == "set-path":
         p = argparse.ArgumentParser()
