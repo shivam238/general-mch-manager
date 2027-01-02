@@ -374,15 +374,57 @@ def graceful_stop_and_sync(
             ok_p, msg_p = cloud_push(cfg)
             return True, f"Stopped & synced: {msg_p}" if ok_p else f"Stopped (sync deferred: {msg_p})"
         from utils.cloud_sync import cloud_configured, mark_cloud_stopped, push_server_to_cloud
+        from utils.s3_client import redact_cloud_secrets
         if cloud_configured(cfg):
+            def _mark_pending_sync(err_msg: str) -> None:
+                try:
+                    with cluster_mutex(timeout_seconds=10.0):
+                        o_err = load_ownership(cfg)
+                        o_err["pending_cloud_sync"] = True
+                        o_err["last_cloud_sync_error"] = redact_cloud_secrets(str(err_msg))[:400]
+                        save_ownership(o_err)
+                except Exception:
+                    pass
+
             ok_ms, msg_ms, cs = mark_cloud_stopped(cfg)
             if not ok_ms or cs.get("epoch") is None:
+                _mark_pending_sync(msg_ms)
                 return True, f"Stopped (sync deferred: {msg_ms})"
             if str(cs.get("owner_id") or "") and str(cs.get("owner_id")) != str(cfg.get("node_id") or ""):
                 return True, f"Stopped (sync deferred: cloud owner is {cs.get('owner_id')})"
-            ok_p, msg_p, _ = push_server_to_cloud(cfg, expected_epoch=int(cs["epoch"]))
-            return True, f"Stopped & synced: {msg_p}" if ok_p else f"Stopped (sync deferred: {msg_p})"
+            ok_p, msg_p, push_info = push_server_to_cloud(cfg, expected_epoch=int(cs["epoch"]))
+            if ok_p:
+                try:
+                    with cluster_mutex(timeout_seconds=10.0):
+                        o_ok = load_ownership(cfg)
+                        if isinstance(push_info, dict):
+                            if push_info.get("epoch") is not None:
+                                o_ok["epoch"] = int(push_info["epoch"])
+                            if push_info.get("manifest_sha256"):
+                                o_ok["last_manifest_sha256"] = str(push_info["manifest_sha256"])
+                        o_ok.pop("pending_cloud_sync", None)
+                        o_ok.pop("last_cloud_sync_error", None)
+                        o_ok.pop("last_cloud_sync_error_at", None)
+                        save_ownership(o_ok)
+                except Exception:
+                    pass
+                return True, f"Stopped & synced: {msg_p}"
+            _mark_pending_sync(msg_p)
+            return True, f"Stopped (sync deferred: {msg_p})"
     except Exception as exc:
-        return True, f"Stopped (sync deferred: {exc})"
+        try:
+            from utils.s3_client import redact_cloud_secrets as _redact_err
+            safe_exc = _redact_err(str(exc))[:400]
+        except Exception:
+            safe_exc = type(exc).__name__
+        try:
+            with cluster_mutex(timeout_seconds=10.0):
+                o_ex = load_ownership(cfg)
+                o_ex["pending_cloud_sync"] = True
+                o_ex["last_cloud_sync_error"] = safe_exc
+                save_ownership(o_ex)
+        except Exception:
+            pass
+        return True, f"Stopped (sync deferred: {safe_exc})"
 
     return True, "Minecraft stopped cleanly"

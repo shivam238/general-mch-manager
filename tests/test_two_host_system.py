@@ -885,7 +885,6 @@ class TwoHostSystemTests(unittest.TestCase):
                 return False
 
         def fake_do_request(cfg, method, action, payload=None, timeout=10.0):
-            nonlocal do_state
             if action == "state":
                 return True, 200, {"ok": True, "state": dict(do_state)}
             if action == "acquire":

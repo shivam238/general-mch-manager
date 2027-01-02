@@ -6,10 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +42,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Verify syntax (shell, Worker JS, Python, and batch CRLF)
         shell: bash
@@ -56,8 +64,8 @@ jobs:
       - name: Run full unit test suite (parallel)
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
-            python -m pytest -n 2 --dist load -v tests
+            python -m pytest -n 2 --dist load -v -rs tests
           else
-            python -m pytest -n auto --dist load -v tests
+            python -m pytest -n auto --dist load -v -rs tests
           fi
         shell: bash

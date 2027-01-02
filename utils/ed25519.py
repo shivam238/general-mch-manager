@@ -122,8 +122,16 @@ def b64u_decode(text: str) -> bytes:
     s = str(text or "").strip()
     if not s:
         return b""
+    import re as _re
+    if not _re.fullmatch(r"[A-Za-z0-9_-]+", s) or (len(s) % 4) == 1:
+        raise ValueError("Invalid base64url string")
     pad = "=" * ((4 - len(s) % 4) % 4)
     return base64.urlsafe_b64decode((s + pad).encode("ascii"))
+
+
+def _is_small_order_point(pt: tuple[int, int, int, int]) -> bool:
+    X, Y, Z, _ = _scalarmult(pt, 8)
+    return Z % _P != 0 and X % _P == 0 and (Y - Z) % _P == 0
 
 
 def normalize_public_key_b64u(pub_b64u: str) -> str:
@@ -132,17 +140,32 @@ def normalize_public_key_b64u(pub_b64u: str) -> str:
         raw = b64u_decode(pub_b64u)
     except Exception as exc:
         raise ValueError("Invalid base64url Ed25519 public key") from exc
-    if len(raw) != 32 or _decodepoint(raw) is None:
+    if len(raw) != 32:
         raise ValueError("Expected a valid 32-byte Ed25519 public key")
+    pt = _decodepoint(raw)
+    if pt is None or _is_small_order_point(pt):
+        raise ValueError("Expected a valid non-torsion 32-byte Ed25519 public key")
     return b64u_encode(raw)
 
 
 def public_key_fingerprint(pub_b64u: str) -> str:
     """Return a short deterministic SHA-256 hex fingerprint (16 chars) for an Ed25519 public key."""
-    raw = b64u_decode(pub_b64u)
+    try:
+        raw = b64u_decode(pub_b64u)
+    except Exception:
+        return ""
     if len(raw) != 32:
         return ""
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _check_grant_field(value: str, field_name: str, *, required: bool = True) -> str:
+    s = str(value or "").strip()
+    if required and not s:
+        raise ValueError(f"{field_name} must be non-empty")
+    if any(ch in s for ch in ("\0", "\r", "\n")):
+        raise ValueError(f"{field_name} must not contain control/newline characters")
+    return s
 
 
 def sign_invite_grant(
@@ -158,10 +181,10 @@ def sign_invite_grant(
     """Mint an Ed25519-signed one-time invite grant authorizing a new member to register."""
     import time
 
-    cid = str(cluster_id or "").strip()
-    issuer = str(issuer_id or "").strip()
-    target = str(target_node_id or "").strip()
-    gid = str(grant_id or "").strip() or secrets.token_hex(12)
+    cid = _check_grant_field(cluster_id, "cluster_id")
+    issuer = _check_grant_field(issuer_id, "issuer_id")
+    target = _check_grant_field(target_node_id, "target_node_id", required=False)
+    gid = _check_grant_field(grant_id or secrets.token_hex(12), "grant_id")
     cur = int(time.time() if now_ts is None else now_ts)
     exp = cur + max(60, min(604800, int(ttl_s)))
     canonical = f"INVITE\n{cid}\n{issuer}\n{target}\n{gid}\n{exp}".encode("utf-8")
@@ -190,11 +213,11 @@ def sign_transfer_grant(
     """Mint an Ed25519-signed grant from the departing owner authorizing unsynced P2P commit-transfer."""
     import time
 
-    cid = str(cluster_id or "").strip()
-    frm = str(from_owner_id or "").strip()
-    to = str(to_owner_id or "").strip()
-    msha = str(manifest_sha256 or "").strip().lower()
-    tid = str(transfer_id or "").strip()
+    cid = _check_grant_field(cluster_id, "cluster_id")
+    frm = _check_grant_field(from_owner_id, "from_owner_id")
+    to = _check_grant_field(to_owner_id, "to_owner_id")
+    msha = _check_grant_field(manifest_sha256, "manifest_sha256", required=False).lower()
+    tid = _check_grant_field(transfer_id, "transfer_id")
     cur = int(time.time() if now_ts is None else now_ts)
     exp = cur + max(60, min(3600, int(ttl_s)))
     canonical = f"TRANSFER\n{cid}\n{frm}\n{to}\n{msha}\n{tid}\n{exp}".encode("utf-8")
@@ -243,7 +266,7 @@ def verify(pub_bytes: bytes, msg: bytes, sig_bytes: bytes) -> bool:
         return False
     A = _decodepoint(pub_bytes)
     R = _decodepoint(sig_bytes[:32])
-    if A is None or R is None:
+    if A is None or R is None or _is_small_order_point(A):
         return False
     S = int.from_bytes(sig_bytes[32:], "little")
     if S >= _L:

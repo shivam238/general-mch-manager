@@ -8,6 +8,32 @@ import hmac
 import re
 import time
 import xml.etree.ElementTree as ET
+
+
+def safe_xml_fromstring(data: bytes | str) -> ET.Element:
+    """Parse XML safely with DTD and entity declarations forbidden (blocks XXE & billion laughs)."""
+    import xml.parsers.expat as expat
+
+    raw = data.encode("utf-8", errors="strict") if isinstance(data, str) else bytes(data)
+    tb = ET.TreeBuilder()
+    p = expat.ParserCreate(namespace_separator="}")
+    p.buffer_text = True
+
+    def _reject_dtd(*_args: Any) -> None:
+        raise ET.ParseError("DTD/entity declarations are forbidden in XML responses")
+
+    p.StartDoctypeDeclHandler = _reject_dtd
+    p.EntityDeclHandler = _reject_dtd
+    p.UnparsedEntityDeclHandler = _reject_dtd
+    p.NotationDeclHandler = _reject_dtd
+    p.StartElementHandler = lambda tag, attrs: tb.start(f"{{{tag}" if "}" in tag else tag, attrs)
+    p.EndElementHandler = lambda tag: tb.end(f"{{{tag}" if "}" in tag else tag)
+    p.CharacterDataHandler = tb.data
+    try:
+        p.Parse(raw, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
+    return tb.close()
 from xml.sax.saxutils import escape as _xml_escape
 from pathlib import Path
 from typing import Any
@@ -54,7 +80,7 @@ def infer_s3_region(endpoint: str, explicit_region: str = "") -> str:
     m_b2 = re.search(r"^s3\.([a-z0-9-]+)\.backblazeb2\.com$", host)
     if m_b2:
         return m_b2.group(1)
-    m_aws = re.search(r"\.s3[.-]([a-z0-9-]+)\.amazonaws\.com$", host)
+    m_aws = re.search(r"(?:^|\.)s3[.-]([a-z0-9-]+)\.amazonaws\.com$", host)
     if m_aws:
         return m_aws.group(1)
     return "us-east-1"
@@ -128,8 +154,13 @@ def _sign_s3_headers(
     amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = dt.strftime("%Y%m%d")
 
+    host_name = (parsed.hostname or "").lower()
+    host_hdr = f"[{host_name}]" if ":" in host_name else host_name
+    port_num = parsed.port
+    if port_num is not None and not ((parsed.scheme == "https" and port_num == 443) or (parsed.scheme == "http" and port_num == 80)):
+        host_hdr = f"{host_hdr}:{port_num}"
     headers_low: dict[str, str] = {
-        "host": parsed.netloc,
+        "host": host_hdr,
         "x-amz-content-sha256": payload_sha256,
         "x-amz-date": amz_date,
     }
@@ -185,6 +216,7 @@ def list_objects(
     s3 = None if sign_fn is not None else normalize_s3_config(cfg)
     existing: dict[str, dict[str, Any]] = {}
     token = ""
+    seen_tokens: set[str] = set()
     while True:
         qp: dict[str, str] = {"list-type": "2", "prefix": prefix}
         if token:
@@ -209,9 +241,21 @@ def list_objects(
                     raise RuntimeError(f"S3 list ({prefix}) failed: {redact_cloud_secrets(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
         try:
-            root = ET.fromstring(r.content)
+            root = safe_xml_fromstring(r.content)
         except ET.ParseError as exc:
             raise RuntimeError(f"S3 list ({prefix}) returned invalid XML: {exc}") from exc
+        root_name = _strip_ns(root.tag)
+        if root_name != "ListBucketResult":
+            err_msg = " / ".join(
+                el.text.strip()
+                for tag in ("Code", "Message")
+                for el in root.iter()
+                if _strip_ns(el.tag) == tag and el.text and el.text.strip()
+            )
+            raise RuntimeError(
+                f"S3 list ({prefix}) returned unexpected XML root '{root_name}': "
+                f"{redact_cloud_secrets(err_msg or r.text)[:200]}"
+            )
         next_tok = ""
         is_trunc = False
         for child in root:
@@ -226,16 +270,16 @@ def list_objects(
                 lm_str = ""
                 for el in child:
                     en = _strip_ns(el.tag)
-                    txt = (el.text or "").strip()
+                    raw_txt = el.text or ""
                     if en == "Key":
-                        k_val = txt
-                    elif en == "Size" and txt:
+                        k_val = raw_txt
+                    elif en == "Size" and raw_txt.strip():
                         try:
-                            sz_val = int(txt)
+                            sz_val = int(raw_txt.strip())
                         except ValueError:
                             sz_val = -1
                     elif en == "LastModified":
-                        lm_str = txt
+                        lm_str = raw_txt.strip()
                 if k_val:
                     lm_ts = 0.0
                     if lm_str:
@@ -250,6 +294,9 @@ def list_objects(
                     existing[k_val] = {"size": sz_val, "last_modified": lm_str, "last_modified_ts": lm_ts}
         if not is_trunc or not next_tok:
             break
+        if next_tok in seen_tokens:
+            raise RuntimeError(f"S3 list ({prefix}) returned repeated continuation token; aborting infinite pagination.")
+        seen_tokens.add(next_tok)
         token = next_tok
     return existing
 
@@ -308,16 +355,22 @@ def upload_file(
 ) -> None:
     exp_sha = str(expected_sha256 or "").strip().lower()
     if expected_size <= BLOCK_THRESHOLD_BYTES:
-        data = fp.read_bytes()
+        with open(fp, "rb") as fh:
+            data = fh.read(max(0, int(expected_size)) + 1)
         if len(data) != expected_size:
             raise RuntimeError(f"{fp.name} size changed during upload (expected {expected_size}, got {len(data)}); retry push")
         actual_sha = hashlib.sha256(data).hexdigest()
         if exp_sha and actual_sha != exp_sha:
             raise RuntimeError(f"{fp.name} changed during upload (SHA-256 mismatch); retry push")
+        eff_extra = dict(extra_headers or {})
         if not presigned_url and sign_fn is not None:
-            url, _ = sign_fn("put", key, None, actual_sha, {"Content-Type": "application/octet-stream"})
+            sign_hdrs = {"Content-Type": "application/octet-stream"}
+            sign_hdrs.update(eff_extra)
+            url, signed_hdrs = sign_fn("put", key, None, actual_sha, sign_hdrs)
             presigned_url = url
-        upload_bytes(sess, cfg, key, data, presigned_url=presigned_url, extra_headers=extra_headers)
+            if isinstance(signed_hdrs, dict):
+                eff_extra = dict(signed_hdrs)
+        upload_bytes(sess, cfg, key, data, presigned_url=presigned_url, extra_headers=eff_extra)
         return
 
     s3 = None if sign_fn is not None else normalize_s3_config(cfg)
@@ -347,7 +400,7 @@ def upload_file(
                 raise RuntimeError(f"S3 multipart init failed for {key}: {redact_cloud_secrets(exc)}") from exc
         time.sleep(0.4 * (attempt + 1))
     try:
-        init_root = ET.fromstring(r_init.content)
+        init_root = safe_xml_fromstring(r_init.content)
     except ET.ParseError as exc:
         raise RuntimeError(f"S3 multipart init returned invalid XML for {key}: {exc}") from exc
     if _strip_ns(init_root.tag) == "Error":
@@ -413,8 +466,10 @@ def upload_file(
         comp_sha = hashlib.sha256(comp_body).hexdigest()
         r_comp = None
         comp_hdrs = {"Content-Type": "application/xml"}
-        if extra_headers and extra_headers.get("If-None-Match"):
-            comp_hdrs["If-None-Match"] = extra_headers["If-None-Match"]
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if hk.lower().strip() == "if-none-match" and hv:
+                    comp_hdrs["If-None-Match"] = hv
         for attempt in range(3):
             c_url, c_hdrs = (
                 sign_fn("multipart_complete", key, {"uploadId": upload_id}, comp_sha, comp_hdrs)
@@ -441,7 +496,7 @@ def upload_file(
                     raise RuntimeError(f"S3 multipart complete failed for {key}: {redact_cloud_secrets(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
         try:
-            comp_root = ET.fromstring(r_comp.content)
+            comp_root = safe_xml_fromstring(r_comp.content)
         except ET.ParseError as exc:
             raise RuntimeError(f"S3 multipart complete returned invalid XML for {key}: {exc}") from exc
         if _strip_ns(comp_root.tag) != "CompleteMultipartUploadResult":
@@ -455,7 +510,7 @@ def upload_file(
                 f"S3 multipart complete returned unexpected XML root '{_strip_ns(comp_root.tag)}' for {key}: "
                 f"{redact_cloud_secrets(err_msg or r_comp.text)[:200]}"
             )
-    except Exception:
+    except BaseException:
         try:
             ab_url, ab_hdrs = (
                 sign_fn("multipart_abort", key, {"uploadId": upload_id}, _EMPTY_SHA256, None)

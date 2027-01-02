@@ -1096,15 +1096,6 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         )
         return 1
 
-    secret = str(cfg.get("cluster_secret") or "")
-    notified: list[str] = []
-    peer_list = sorted(peers.keys())
-    if secret and peer_list:
-        notified = [
-            pid_done
-            for pid_done, ok_l, _ in _post_to_peers_parallel(cfg, secret, peer_list, "/v1/cluster/peer-leave", {"node_id": my_id})
-            if ok_l
-        ]
     if c.cloud_configured(cfg):
         ok_rm, msg_rm, _ = c.remove_cloud_peer(cfg, my_id)
         if not ok_rm and not force_abandon:
@@ -1116,6 +1107,16 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
             return 1
         if not ok_rm:
             print(f"[WARN] Proceeding with --force-abandon despite Cloud remove-peer error: {msg_rm}", file=sys.stderr)
+
+    secret = str(cfg.get("cluster_secret") or "")
+    notified: list[str] = []
+    peer_list = sorted(peers.keys())
+    if secret and peer_list:
+        notified = [
+            pid_done
+            for pid_done, ok_l, _ in _post_to_peers_parallel(cfg, secret, peer_list, "/v1/cluster/peer-leave", {"node_id": my_id})
+            if ok_l
+        ]
 
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()

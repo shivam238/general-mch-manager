@@ -129,8 +129,11 @@ function Install-PortablePython([string]$TargetDir) {
 
         $pthFile = Join-Path $TargetDir "python312._pth"
         if (Test-Path $pthFile) {
-            $content = Get-Content -Path $pthFile
+            $content = @(Get-Content -Path $pthFile)
             $content = $content -replace '#import site', 'import site'
+            if ($content -notcontains '..\repo') {
+                $content += '..\repo'
+            }
             Set-Content -Path $pthFile -Value $content -Encoding ASCII
         }
 
@@ -645,13 +648,25 @@ if ($PairToken) {
     Write-Step "Joining cluster..."
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & (Join-Path $binDir "mcserver.cmd") pair-join $PairToken --my-id $NodeId --my-name $NodeName --smp-root $SmpRoot
+    # Invoke Python directly so cmd.exe never splits base64 '=' padding in $PairToken.
+    $env:PYTHONIOENCODING = "utf-8"
+    & $pythonExe (Join-Path $repoLink "mc_cli.py") pair-join $PairToken --my-id $NodeId --my-name $NodeName --smp-root $SmpRoot
+    $pjExit = $LASTEXITCODE
     $ErrorActionPreference = $prev
+    if ($pjExit -ne 0) {
+        Write-Err "Pairing failed (exit $pjExit). Re-run 'mcserver pair-join' with a valid invite token."
+        exit $pjExit
+    }
 } elseif (-not $NonInteractive -and -not $SkipWizard) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & (Join-Path $binDir "mcserver.cmd") wizard
+    $env:PYTHONIOENCODING = "utf-8"
+    & $pythonExe (Join-Path $repoLink "mc_cli.py") wizard
+    $wizExit = $LASTEXITCODE
     $ErrorActionPreference = $prev
+    if ($wizExit -ne 0) {
+        Write-Warn "Setup wizard exited with code $wizExit. You can re-run 'mcserver wizard' anytime."
+    }
 }
 
 Write-Host ""

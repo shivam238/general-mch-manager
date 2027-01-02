@@ -1136,7 +1136,10 @@ console.log('WORKER_PER_CLUSTER_SECRETS_OK');
                 s_free.bind(("127.0.0.1", 0))
                 free_port = s_free.getsockname()[1]
 
-            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(15)", "none.jar"],
+                cwd=str(srv),
+            )
             try:
                 (srv / ".mc-runner.pid").write_text(str(proc.pid), encoding="utf-8")
                 rt_up = process_guard.inspect_minecraft_runtime(srv, server_jar="none.jar", tmux_session="", mc_port=free_port)
@@ -1980,7 +1983,7 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                 # Mock ensure_local_agent so setup does not leave a background mc_agent holding mc-agent.log open on Windows.
                 with mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
                      mock.patch.object(mc_cli, "_detect_local_endpoints", return_value=["127.0.0.1:7842"]), \
-                     mock.patch("setup_wizard.register_cloud_peer", return_value=(True, "ok")):
+                     mock.patch("setup_wizard.register_cloud_peer", return_value=(True, "ok", {})):
                     rc1 = mc_cli.main([
                         "setup", "--non-interactive", "--role", "host", "--profile", "p1",
                         "--cluster", "smp-one", "--my-id", "host-a", "--my-name", "HostA",
@@ -4092,7 +4095,7 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                     "mc_state": "stopped",
                     "transfer_state": "idle",
                 })
-                with mock.patch("setup_wizard.register_cloud_peer"):
+                with mock.patch("setup_wizard.register_cloud_peer", return_value=(True, "OK", {})):
                     rc_w = setup_wizard.run_setup_wizard(non_interactive=True)
                 self.assertEqual(rc_w, 0)
                 cfg_after = load_cluster_config()

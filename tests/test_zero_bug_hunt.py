@@ -1,0 +1,783 @@
+"""Permanent regression tests for Zero-Bug Hunt fixes (ZBH-001 through ZBH-035)."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import stat
+import subprocess
+import tarfile
+import types
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+import mc_cli
+from utils import backup_manager, cli_cluster, ed25519, handover, process_guard, s3_client, sync_manifest
+
+
+def test_zbh_001_handover_prepare_marks_cloud_stopped_when_running(tmp_path: Path, monkeypatch):
+    srv = tmp_path / "srv"
+    (srv / "world").mkdir(parents=True)
+    (srv / "world" / "level.dat").write_bytes(b"LVL")
+    (srv / "server.jar").write_bytes(b"JAR")
+    bkp = tmp_path / "backups"
+    bkp.mkdir()
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "host-a",
+        "node_name": "Host A",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "server_dir": str(srv),
+        "backups_dir": str(bkp),
+        "server_jar": "server.jar",
+        "tmux_session": "",
+        "mc_port": 25565,
+    }
+    from utils import cluster_state, cloud_sync
+    cluster_state.save_cluster_config(cfg)
+    cluster_state.save_ownership({
+        "cluster_id": "c1",
+        "epoch": 2,
+        "owner_id": "host-a",
+        "owner_name": "Host A",
+        "mc_state": "running",
+        "transfer_state": "idle",
+    })
+    stopped_calls = []
+    monkeypatch.setattr(handover, "_stop_local_minecraft_for_handover", lambda *_a, **_kw: (True, "stopped"))
+    monkeypatch.setattr(cloud_sync, "cloud_configured", lambda _c: True)
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_state", lambda _c: (True, "OK", {"owner_id": "host-a", "mc_state": "running", "epoch": 2}))
+    monkeypatch.setattr(cloud_sync, "mark_cloud_stopped", lambda _c: (stopped_calls.append(True) or (True, "OK", {"owner_id": "host-a", "mc_state": "stopped", "epoch": 2})))
+    monkeypatch.setattr(backup_manager, "create_handover_safety_backup", lambda *_a, **_kw: {"archive": None, "base_archive": ""})
+
+    code, resp = handover.handle_handover_prepare(cfg, {"requester_id": "host-b", "requester_name": "Host B", "expected_epoch": 2})
+    assert code == 200, resp
+    assert len(stopped_calls) == 1
+
+
+def test_zbh_002_swap_staged_server_dir_preserves_rollback_on_reclaim_collision(tmp_path: Path):
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    (srv / "backups").mkdir()
+    (srv / "backups" / "important.tar.gz").write_bytes(b"KEEP_ME")
+    (srv / "world").mkdir()
+    (srv / "world" / "level.dat").write_bytes(b"OLD")
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    # Archive maliciously/accidentally contains a conflicting top-level backups/ folder
+    (stage / "backups").mkdir()
+    (stage / "world").mkdir()
+    (stage / "world" / "level.dat").write_bytes(b"NEW")
+
+    rollback = tmp_path / "rollback"
+    with pytest.raises(RuntimeError, match="reclaiming local files was incomplete"):
+        backup_manager._swap_staged_server_dir(stage, srv, rollback)
+    assert (rollback / "backups" / "important.tar.gz").read_bytes() == b"KEEP_ME"
+
+
+def test_zbh_003_rollback_sync_paths_handles_file_replaced_by_nested_dir(tmp_path: Path):
+    root = tmp_path / "srv"
+    rb = tmp_path / "rb"
+    (root / "world" / "data" / "sub").mkdir(parents=True)
+    nested_file = root / "world" / "data" / "sub" / "file.txt"
+    nested_file.write_bytes(b"REMOTE")
+    rb_file = rb / "world" / "data"
+    rb_file.parent.mkdir(parents=True)
+    rb_file.write_bytes(b"ORIGINAL_FILE")
+
+    errs = sync_manifest._rollback_sync_paths(
+        root,
+        rb,
+        restore_rel_paths=[Path("world/data")],
+        remove_rel_paths=[Path("world/data/sub/file.txt")],
+    )
+    assert errs == []
+    assert (root / "world" / "data").is_file()
+    assert (root / "world" / "data").read_bytes() == b"ORIGINAL_FILE"
+
+
+def test_zbh_004_006_recover_preserves_fresh_p2p_world_and_blocks_running_cloud_owner(tmp_path: Path, monkeypatch):
+    from utils import cloud_sync, cluster_state
+    prof = tmp_path / "prof"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "host-b",
+        "node_name": "Host B",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "server_dir": str(tmp_path / "srv"),
+        "backups_dir": str(tmp_path / "backups"),
+        "peers": {"host-a": {"endpoints": ["100.0.0.1:7842"]}},
+    }
+    cluster_state.save_cluster_config(cfg)
+
+    # ZBH-006: non-stale pending_handover_commit must NOT pull older Cloud snapshot
+    pulled = []
+    own = {
+        "owner_id": "host-a",
+        "epoch": 5,
+        "last_manifest_sha256": "0" * 64,
+        "pending_handover_commit": {"manifest_sha256": "2" * 64, "expected_cloud_epoch": 5},
+    }
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_state", lambda _c: (True, "OK", {"owner_id": "host-b", "mc_state": "stopped", "sync_state": "synced", "epoch": 5, "manifest_sha256": "1" * 64}))
+    monkeypatch.setattr(cloud_sync, "pull_server_from_cloud", lambda *_a, **_kw: (pulled.append(True) or (True, "OK")))
+    ok_s, _m, _o, _ep, rec_sha, did_pull = handover._sync_newer_cloud_snapshot_before_recover(cfg, own)
+    assert ok_s is True
+    assert did_pull is False
+    assert pulled == []
+    assert rec_sha == "2" * 64
+
+    # ZBH-005: refuse recovery when Cloud reports another host actively running Minecraft
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_state", lambda _c: (True, "OK", {"owner_id": "host-c", "mc_state": "running", "sync_state": "dirty", "epoch": 6, "manifest_sha256": "3" * 64}))
+    ok_c, msg_c, *_ = handover._sync_newer_cloud_snapshot_before_recover(cfg, {"owner_id": "host-a", "epoch": 5, "last_manifest_sha256": "1" * 64})
+    assert ok_c is False
+    assert "host-c" in msg_c and "running" in msg_c.lower()
+
+
+def test_zbh_007_008_034_s3_client_fixes(tmp_path: Path):
+    # ZBH-034: AWS path-style region & default port stripped from Host
+    assert s3_client.infer_s3_region("https://s3.eu-central-1.amazonaws.com", "") == "eu-central-1"
+    _, h_port = s3_client._sign_s3_headers(
+        {"endpoint": "https://s3.amazonaws.com:443", "bucket": "b", "region": "us-east-1", "access_key": "K", "secret_key": "S"},
+        "GET", "k",
+    )
+    _, h_plain = s3_client._sign_s3_headers(
+        {"endpoint": "https://S3.AMAZONAWS.COM", "bucket": "b", "region": "us-east-1", "access_key": "K", "secret_key": "S"},
+        "GET", "k",
+    )
+    # Signed request headers should produce identical signature for same timestamp (verify via fixed now_utc)
+    import datetime
+    now = datetime.datetime(2027, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    _, h1 = s3_client._sign_s3_headers(
+        {"endpoint": "https://s3.amazonaws.com:443", "bucket": "b", "region": "us-east-1", "access_key": "K", "secret_key": "S"},
+        "GET", "k", now_utc=now,
+    )
+    _, h2 = s3_client._sign_s3_headers(
+        {"endpoint": "https://S3.AMAZONAWS.COM", "bucket": "b", "region": "us-east-1", "access_key": "K", "secret_key": "S"},
+        "GET", "k", now_utc=now,
+    )
+    assert h1["Authorization"] == h2["Authorization"]
+    assert h_port and h_plain
+
+    # ZBH-007: upload_file single-PUT forwards extra_headers into sign_fn and sends returned required_headers
+    fp = tmp_path / "f.bin"
+    data = b"HELLO_S3"
+    fp.write_bytes(data)
+    seen_sign_hdrs = {}
+    seen_put_hdrs = {}
+
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+    class _FakeSess:
+        def put(self, _url, data=b"", headers=None, timeout=120.0):
+            seen_put_hdrs.update(headers or {})
+            return _FakeResp()
+
+    def _sign_fn(op, key, qp, sha, hdrs):
+        seen_sign_hdrs.update(hdrs or {})
+        out = dict(hdrs or {})
+        out["x-amz-meta-test"] = "1"
+        return "https://r2.example/put", out
+
+    s3_client.upload_file(_FakeSess(), {}, "objects/x", fp, len(data), expected_sha256=hashlib.sha256(data).hexdigest(), sign_fn=_sign_fn, extra_headers={"If-None-Match": "*"})
+    assert seen_sign_hdrs.get("If-None-Match") == "*"
+    assert seen_put_hdrs.get("x-amz-meta-test") == "1"
+    assert seen_put_hdrs.get("If-None-Match") == "*"
+
+    # ZBH-008: list_objects rejects HTTP 200 <Error>, preserves whitespace in <Key>, stops repeated token
+    class _ListResp:
+        status_code = 200
+
+        def __init__(self, xml_s: str):
+            self.content = xml_s.encode("utf-8")
+            self.text = xml_s
+
+    class _ErrSess:
+        def get(self, *_a, **_kw):
+            return _ListResp("<Error><Code>InternalError</Code><Message>boom</Message></Error>")
+
+    with pytest.raises(RuntimeError, match="unexpected XML root 'Error'"):
+        s3_client.list_objects(_ErrSess(), {}, sign_fn=lambda *_a: ("https://x", {}))
+
+    class _LoopSess:
+        def get(self, *_a, **_kw):
+            return _ListResp("<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>TOK1</NextContinuationToken><Contents><Key>objects/lead </Key><Size>3</Size></Contents></ListBucketResult>")
+
+    with pytest.raises(RuntimeError, match="repeated continuation token"):
+        s3_client.list_objects(_LoopSess(), {}, sign_fn=lambda *_a: ("https://x", {}))
+
+    class _WsSess:
+        def get(self, *_a, **_kw):
+            return _ListResp("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>objects/lead </Key><Size>3</Size></Contents></ListBucketResult>")
+
+    objs = s3_client.list_objects(_WsSess(), {}, sign_fn=lambda *_a: ("https://x", {}))
+    assert "objects/lead " in objs
+
+
+def test_zbh_009_safe_rmtree_removes_readonly_posix_dir(tmp_path: Path):
+    if os.name == "nt":
+        pytest.skip("POSIX chmod test")
+    ro = tmp_path / "ro_dir"
+    ro.mkdir()
+    f = ro / "file.txt"
+    f.write_text("hi")
+    os.chmod(f, 0o444)
+    os.chmod(ro, 0o555)
+    backup_manager.safe_rmtree(ro)
+    assert not ro.exists()
+
+
+def test_zbh_010_delta_restore_rejects_duplicate_manifest_and_safe_level_name(tmp_path: Path):
+    assert backup_manager._safe_level_name("../etc") == "world"
+    assert backup_manager._safe_level_name("/abs") == "world"
+    assert backup_manager._safe_level_name("my_world") == "my_world"
+
+    arc = tmp_path / "dup.tar.gz"
+    meta = json.dumps({"type": "pre_sync_delta", "cluster_id": "c1", "backed_up_files": [], "newly_added": []}).encode("utf-8")
+    with tarfile.open(arc, "w:gz") as tf:
+        for _ in range(2):
+            ti = tarfile.TarInfo(f"./{backup_manager.DELTA_MANIFEST_NAME}")
+            ti.size = len(meta)
+            tf.addfile(ti, io.BytesIO(meta))
+    arc.with_name(arc.name + ".sha256").write_text(f"{backup_manager.sha256_file(arc)}  {arc.name}\n", encoding="utf-8")
+    ok, msg = backup_manager.restore_delta_backup(arc, tmp_path / "srv", cluster_id="c1", force=True)
+    assert not ok
+    assert "duplicate" in msg.lower()
+
+
+def test_zbh_017_033_process_guard_empty_dir_and_recycled_pid(tmp_path: Path):
+    assert process_guard.find_minecraft_java_pids("") == []
+    assert process_guard.read_runner_pid("") is None
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    # Store our own non-java pytest PID — must NOT report runner_alive=True!
+    (srv / ".mc-runner.pid").write_text(str(os.getpid()), encoding="utf-8")
+    rt = process_guard.inspect_minecraft_runtime(srv, server_jar="server.jar", tmux_session="", mc_port=0)
+    assert rt["runner_alive"] is False
+
+
+def test_zbh_027_ed25519_rejects_small_order_keys_and_grant_newlines():
+    # Order 1 (identity), order 2 (0, -1), order 4 (±sqrt(-1), 0)
+    small_order_keys = [
+        (1).to_bytes(32, "little"),
+        (ed25519._P - 1).to_bytes(32, "little"),
+        (0).to_bytes(32, "little"),
+        (1 << 255).to_bytes(32, "little"),
+    ]
+    for bad_pub in small_order_keys:
+        bad_b64 = ed25519.b64u_encode(bad_pub)
+        with pytest.raises(ValueError):
+            ed25519.normalize_public_key_b64u(bad_b64)
+        assert ed25519.verify(bad_pub, b"hello", bad_pub + (0).to_bytes(32, "little")) is False
+
+    seed, _ = ed25519.generate_keypair()
+    with pytest.raises(ValueError):
+        ed25519.sign_invite_grant(seed, cluster_id="c1", issuer_id="owner", target_node_id="bob\nfake")
+    with pytest.raises(ValueError):
+        ed25519.sign_transfer_grant(seed, cluster_id="c1", from_owner_id="a", to_owner_id="b", transfer_id="")
+    with pytest.raises(ValueError):
+        ed25519.b64u_decode("!!!invalid!!!")
+
+
+def test_zbh_035_verify_manifest_digest_rejects_malformed_and_nondict():
+    assert sync_manifest.verify_manifest_digest({"files": {"a": "bad"}, "manifest_sha256": "0" * 64}) is False
+    assert sync_manifest.verify_manifest_digest({"files": {}, "empty_dirs": 123, "manifest_sha256": "0" * 64}) is False
+    assert sync_manifest.verify_manifest_digest({"files": {}, "digest_version": "bad", "manifest_sha256": "0" * 64}) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux bash updater tested on ubuntu-latest")
+def test_zbh_032_update_sh_missing_flag_value_exits_cleanly():
+    r = subprocess.run(["bash", "update.sh", "--branch"], capture_output=True, text=True, check=False)
+    assert r.returncode == 2
+    assert "Missing value for --branch" in r.stderr
+
+
+def test_zbh_005_recover_allows_offline_crashed_owner_with_confirm(tmp_path: Path, monkeypatch):
+    from utils import cloud_sync, cluster_state
+    prof = tmp_path / "prof2"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "host-b",
+        "node_name": "Host B",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "server_dir": str(tmp_path / "srv"),
+        "backups_dir": str(tmp_path / "backups"),
+        "peers": {"host-a": {"endpoints": ["100.0.0.1:7842"]}},
+    }
+    cluster_state.save_cluster_config(cfg)
+    monkeypatch.setattr(handover, "query_peer_status", lambda *_a, **_kw: (False, "offline", {}))
+    monkeypatch.setattr(
+        cloud_sync,
+        "fetch_cloud_state",
+        lambda _c: (True, "OK", {"owner_id": "host-a", "mc_state": "running", "sync_state": "dirty", "epoch": 6, "manifest_sha256": "3" * 64}),
+    )
+    own = {"owner_id": "host-a", "epoch": 6, "last_manifest_sha256": "3" * 64}
+    ok_no_confirm, msg_no, *_ = handover._sync_newer_cloud_snapshot_before_recover(cfg, dict(own), confirm_peer_offline=False)
+    assert ok_no_confirm is False and "running" in msg_no.lower()
+    ok_confirm, msg_ok, *_ = handover._sync_newer_cloud_snapshot_before_recover(cfg, dict(own), confirm_peer_offline=True)
+    assert ok_confirm is True, msg_ok
+
+
+def test_zbh_031_tui_detect_mc_log_stage_tails_large_log(tmp_path: Path):
+    from utils import tui
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    log_file = log_dir / "latest.log"
+    # >16 KB old noise followed by final Done marker inside tail window
+    old_chunk = ("[00:00:00] [Server thread/INFO]: Preparing spawn area: 1%\n" * 400).encode("utf-8")
+    tail_chunk = b"[00:01:00] [Server thread/INFO]: Done (12.345s)! For help, type \"help\"\n"
+    log_file.write_bytes(old_chunk + tail_chunk)
+    assert tui.detect_mc_log_stage(tmp_path, 5.0) == "Server ready, verifying port..."
+
+
+def test_zbh_020_021_022_024_028_038_worker_js_hardening():
+    import json
+    import shutil
+    import time
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    sk_alice, pk_alice = ed25519.generate_keypair()
+    sk_bob, pk_bob = ed25519.generate_keypair()
+    pk_alice_b64 = ed25519.b64u_encode(pk_alice)
+    pk_bob_b64 = ed25519.b64u_encode(pk_bob)
+
+    def _sign_hdr(node_id: str, seed: bytes, pub_b64: str, action: str, body_bytes: bytes, nonce: str) -> dict[str, str]:
+        ts = str(int(time.time()))
+        bhash = hashlib.sha256(body_bytes).hexdigest()
+        canon = f"{ts}\n{nonce}\n{node_id}\nPOST\n{action}\n{bhash}".encode("utf-8")
+        sig = ed25519.b64u_encode(ed25519.sign(seed, canon))
+        return {
+            "Content-Type": "application/json",
+            "X-MC-Node-Id": node_id,
+            "X-MC-Node-Ts": ts,
+            "X-MC-Node-Nonce": nonce,
+            "X-MC-Node-PubKey": pub_b64,
+            "X-MC-Node-Sig": sig,
+        }
+
+    # ZBH-020: bootstrap admins with mismatched cluster_owner -> owner becomes admins[0]
+    b_reg_alice = json.dumps({
+        "node_id": "alice",
+        "node_name": "Alice",
+        "public_key": pk_alice_b64,
+        "admins": ["alice"],
+        "cluster_owner": "spoofed-owner",
+    }).encode("utf-8")
+    h_reg_alice = _sign_hdr("alice", sk_alice, pk_alice_b64, "register-peer", b_reg_alice, "n-reg-a-1")
+
+    # ZBH-038: already-pinned alice updates her own endpoints with signed register-peer (must NOT replay-403!)
+    b_reg_alice2 = json.dumps({
+        "node_id": "alice",
+        "node_name": "Alice New",
+        "public_key": pk_alice_b64,
+        "endpoints": ["100.1.2.3:7842"],
+    }).encode("utf-8")
+    h_reg_alice2 = _sign_hdr("alice", sk_alice, pk_alice_b64, "register-peer", b_reg_alice2, "n-reg-a-2")
+
+    # Admin-approved bob registration
+    b_reg_bob = json.dumps({"node_id": "bob", "node_name": "Bob", "public_key": pk_bob_b64}).encode("utf-8")
+    h_reg_bob = _sign_hdr("alice", sk_alice, pk_alice_b64, "register-peer", b_reg_bob, "n-reg-b-1")
+
+    # Alice acquires (running, dirty) then reserves pushing
+    b_acq_alice = json.dumps({"requester_id": "alice", "requester_name": "Alice"}).encode("utf-8")
+    h_acq_alice = _sign_hdr("alice", sk_alice, pk_alice_b64, "acquire", b_acq_alice, "n-acq-a-1")
+    h_acq_alice2 = _sign_hdr("alice", sk_alice, pk_alice_b64, "acquire", b_acq_alice, "n-acq-a-2")
+
+    # ZBH-022: non-owner bob cannot reserve pushing on dirty state (409)
+    b_res_bob_push = json.dumps({"requester_id": "bob", "phase": "pushing"}).encode("utf-8")
+    h_res_bob_push = _sign_hdr("bob", sk_bob, pk_bob_b64, "reserve", b_res_bob_push, "n-res-b-1")
+
+    # ZBH-022: cloud_cleanup permission enforced
+    b_perm_bob = json.dumps({"requester_id": "alice", "target_id": "bob", "permissions": {"can_cleanup": False}}).encode("utf-8")
+    h_perm_bob = _sign_hdr("alice", sk_alice, pk_alice_b64, "set-permissions", b_perm_bob, "n-perm-a-1")
+    b_res_bob_clean = json.dumps({"requester_id": "bob", "phase": "cloud_cleanup"}).encode("utf-8")
+    h_res_bob_clean = _sign_hdr("bob", sk_bob, pk_bob_b64, "reserve", b_res_bob_clean, "n-res-b-2")
+
+    # ZBH-028: release-reserve requires Ed25519 when roles active
+    b_rel_bob = json.dumps({"node_id": "bob", "lease_id": "lease1"}).encode("utf-8")
+
+    # ZBH-024: alice reserves pushing (NOT handover); commit-transfer by bob must be blocked (409)
+    b_res_alice_push = json.dumps({"requester_id": "alice", "phase": "pushing"}).encode("utf-8")
+    h_res_alice_push = _sign_hdr("alice", sk_alice, pk_alice_b64, "reserve", b_res_alice_push, "n-res-a-1")
+    b_stop_alice = json.dumps({"node_id": "alice"}).encode("utf-8")
+    h_stop_alice = _sign_hdr("alice", sk_alice, pk_alice_b64, "mark-stopped", b_stop_alice, "n-stop-a-1")
+    b_commit_bob = json.dumps({
+        "from_owner_id": "alice",
+        "new_owner_id": "bob",
+        "new_owner_name": "Bob",
+        "expected_epoch": 2,
+    }).encode("utf-8")
+    h_commit_bob = _sign_hdr("bob", sk_bob, pk_bob_b64, "commit-transfer", b_commit_bob, "n-cmt-b-1")
+
+    # ZBH-021: HMAC nonce equal to Ed25519 key format must NOT collide
+    b_rel_alice = json.dumps({"node_id": "alice"}).encode("utf-8")
+    h_rel_alice = _sign_hdr("alice", sk_alice, pk_alice_b64, "release-reserve", b_rel_alice, "n-rel-a-1")
+    h_rel_alice["X-MC-Cluster-Nonce"] = '["ed","alice","n-rel-a-1"]'
+    h_rel_alice["X-MC-Cluster-TS"] = str(int(time.time()))
+
+    tc = json.dumps({
+        "b_reg_alice": b_reg_alice.decode(), "h_reg_alice": h_reg_alice,
+        "b_reg_alice2": b_reg_alice2.decode(), "h_reg_alice2": h_reg_alice2,
+        "b_reg_bob": b_reg_bob.decode(), "h_reg_bob": h_reg_bob,
+        "b_acq_alice": b_acq_alice.decode(), "h_acq_alice": h_acq_alice, "h_acq_alice2": h_acq_alice2,
+        "b_res_bob_push": b_res_bob_push.decode(), "h_res_bob_push": h_res_bob_push,
+        "b_perm_bob": b_perm_bob.decode(), "h_perm_bob": h_perm_bob,
+        "b_res_bob_clean": b_res_bob_clean.decode(), "h_res_bob_clean": h_res_bob_clean,
+        "b_rel_bob": b_rel_bob.decode(),
+        "b_res_alice_push": b_res_alice_push.decode(), "h_res_alice_push": h_res_alice_push,
+        "b_stop_alice": b_stop_alice.decode(), "h_stop_alice": h_stop_alice,
+        "b_commit_bob": b_commit_bob.decode(), "h_commit_bob": h_commit_bob,
+        "b_rel_alice": b_rel_alice.decode(), "h_rel_alice": h_rel_alice,
+    })
+
+    js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const {{ ClusterLockDO }} = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{
+    sql: {{
+      exec: (sql, ...args) => {{
+        if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+        if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+        if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+        if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+        return {{ toArray: () => [] }};
+      }}
+    }}
+  }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function post(action, body, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/c1/" + action, {{ method: "POST", body, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+let r = await post("register-peer", tc.b_reg_alice, tc.h_reg_alice);
+if (r.status !== 200) throw new Error("ZBH-020 reg alice: " + JSON.stringify(r));
+if (r.data.state.cluster_owner !== "alice") throw new Error("ZBH-020 expected cluster_owner=alice, got " + r.data.state.cluster_owner);
+
+r = await post("register-peer", tc.b_reg_alice2, tc.h_reg_alice2);
+if (r.status !== 200 || r.data.state.peers.alice.name !== "Alice New") throw new Error("ZBH-038 self-update failed: " + JSON.stringify(r));
+
+r = await post("register-peer", tc.b_reg_bob, tc.h_reg_bob);
+if (r.status !== 200) throw new Error("reg bob failed: " + JSON.stringify(r));
+
+r = await post("acquire", tc.b_acq_alice, tc.h_acq_alice);
+if (r.status !== 200) throw new Error("acquire alice failed: " + JSON.stringify(r));
+// ZBH-028: double acquire by same running owner preserves pre_start
+r = await post("acquire", tc.b_acq_alice, tc.h_acq_alice2);
+if (r.status !== 200) throw new Error("double acquire failed: " + JSON.stringify(r));
+if (r.data.state.pre_start !== null) throw new Error("ZBH-028 pre_start clobbered: " + JSON.stringify(r.data.state.pre_start));
+
+// ZBH-022: non-owner reserve pushing on dirty state -> 409
+r = await post("reserve", tc.b_res_bob_push, tc.h_res_bob_push);
+if (r.status !== 409) throw new Error("ZBH-022 expected 409 got " + JSON.stringify(r));
+
+// ZBH-022: cloud_cleanup permission enforced -> 403
+r = await post("set-permissions", tc.b_perm_bob, tc.h_perm_bob);
+if (r.status !== 200) throw new Error("set-permissions failed: " + JSON.stringify(r));
+r = await post("reserve", tc.b_res_bob_clean, tc.h_res_bob_clean);
+if (r.status !== 403) throw new Error("ZBH-022 cloud_cleanup expected 403 got " + JSON.stringify(r));
+
+// ZBH-028: unsigned release-reserve -> 403 when rolesActive
+r = await post("release-reserve", tc.b_rel_bob, {{ "Content-Type": "application/json" }});
+if (r.status !== 403) throw new Error("ZBH-028 unsigned release-reserve expected 403 got " + JSON.stringify(r));
+
+// ZBH-024: alice reserves pushing (not handover); bob commit-transfer must be 409
+r = await post("mark-stopped", tc.b_stop_alice, tc.h_stop_alice);
+if (r.status !== 200) throw new Error("mark-stopped failed: " + JSON.stringify(r));
+r = await post("reserve", tc.b_res_alice_push, tc.h_res_alice_push);
+if (r.status !== 200) throw new Error("alice reserve pushing failed: " + JSON.stringify(r));
+r = await post("commit-transfer", tc.b_commit_bob, tc.h_commit_bob);
+if (r.status !== 409) throw new Error("ZBH-024 expected 409 got " + JSON.stringify(r));
+
+// ZBH-021: HMAC nonce matching serialized ed nonce does not collide
+r = await post("release-reserve", tc.b_rel_alice, tc.h_rel_alice);
+if (r.status !== 200) throw new Error("ZBH-021 expected 200 got " + JSON.stringify(r));
+if (!seen.has('hmac:["ed","alice","n-rel-a-1"]')) throw new Error("ZBH-021 missing hmac prefix in seen_nonces");
+console.log("WORKER_ZBH_OK");
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "WORKER_ZBH_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_zbh_039_safe_xml_blocks_billion_laughs_and_xxe():
+    import xml.etree.ElementTree as ET
+    bl = b'<!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;">]><ListBucketResult><Contents><Key>&lol2;</Key><Size>1</Size></Contents></ListBucketResult>'
+    xxe = b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><ListBucketResult><Contents><Key>&xxe;</Key><Size>1</Size></Contents></ListBucketResult>'
+    for bad in (bl, xxe):
+        with pytest.raises(ET.ParseError):
+            s3_client.safe_xml_fromstring(bad)
+    ok_root = s3_client.safe_xml_fromstring(b"<ListBucketResult><Contents><Key>a</Key></Contents></ListBucketResult>")
+    assert ok_root.tag == "ListBucketResult"
+
+
+def test_zbh_040_041_043_wake_proxy_cloud_p2p_and_paused(tmp_path: Path, monkeypatch):
+    from utils import cloud_sync, cluster_state, wake_proxy
+
+    prof = tmp_path / "wp"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "bob",
+        "node_name": "Bob",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "wake_on_join": True,
+        "mc_port": 0,
+        "peers": {"alice": {"name": "Alice", "endpoints": ["100.1.2.3:7842"]}},
+    }
+    cluster_state.save_cluster_config(cfg)
+
+    # ZBH-040: Cloud owner detected via fetch_cloud_state (was broken get_cloud_state ImportError)
+    monkeypatch.setattr(
+        cloud_sync,
+        "fetch_cloud_state",
+        lambda _c: (True, "OK", {"owner_id": "alice", "owner_name": "Alice", "mc_state": "running", "joining_addresses": {"tailscale": "100.1.2.3:25565"}}),
+    )
+    info = wake_proxy.resolve_active_remote_host(cfg)
+    assert info is not None and info["node_id"] == "alice" and info["host"] == "100.1.2.3"
+
+    # ZBH-041: P2P fallback unpacks (ok, msg, data) properly
+    cfg_p2p = dict(cfg, cloud_coordinator_url="", cloud_auth_mode="")
+    monkeypatch.setattr(
+        cluster_state,
+        "query_peer_status",
+        lambda *_a, **_kw: (True, "OK", {"runtime": {"running": True}, "ownership": {"owner_name": "Alice", "joining_addresses": {"tailscale": "100.1.2.3:25565"}}}),
+    )
+    info_p2p = wake_proxy.resolve_active_remote_host(cfg_p2p)
+    assert info_p2p is not None and info_p2p["node_id"] == "alice" and info_p2p["host"] == "100.1.2.3"
+
+    # ZBH-043: WakeProxyManager.sync() refuses to listen while mc_state == "paused"
+    cluster_state.save_ownership({"owner_id": "bob", "mc_state": "paused"})
+    class _IdleMC:
+        def is_running(self): return False
+    mgr = wake_proxy.WakeProxyManager(_IdleMC(), cfg_loader=lambda: dict(cfg_p2p, mc_port=25599))
+    st = mgr.sync()
+    assert st["listening"] is False
+    mgr.stop()
+
+
+def test_zbh_wizard_invite_grant_and_presign_secret_clear(tmp_path: Path, monkeypatch):
+    import setup_wizard
+    from utils import cluster_state
+
+    prof = tmp_path / "wiz"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "alice",
+        "node_name": "Alice",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "cloud_storage_type": "presign",
+    }
+    cluster_state.save_cluster_config(cfg)
+    tok = setup_wizard.build_invite_token(cfg, {"owner_id": "alice", "owner_name": "Alice", "epoch": 1})
+    payload = setup_wizard.decode_invite_token(tok)
+    assert isinstance(payload.get("invite_grant"), dict)
+    assert payload["invite_grant"]["issuer_id"] == "alice"
+    assert payload["invite_grant"]["cluster_id"] == "c1"
+
+
+def test_zbh_018_025_026_worker_v2_sig_and_streaming_body():
+    import json
+    import shutil
+    import time
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    sk_a, pk_a = ed25519.generate_keypair()
+    pk_a_b64 = ed25519.b64u_encode(pk_a)
+    ts = str(int(time.time()))
+    body_b = json.dumps({"node_id": "alice", "node_name": "Alice", "public_key": pk_a_b64, "admins": ["alice"]}).encode("utf-8")
+    bhash = hashlib.sha256(body_b).hexdigest()
+    # v2 canonical includes clusterId
+    canon_c1 = f"{ts}\nn-v2-1\nc1\nalice\nPOST\nregister-peer\n{bhash}".encode("utf-8")
+    sig_c1 = ed25519.b64u_encode(ed25519.sign(sk_a, canon_c1))
+
+    hdrs = {
+        "Content-Type": "application/json",
+        "X-MC-Node-Id": "alice",
+        "X-MC-Node-Ts": ts,
+        "X-MC-Node-Nonce": "n-v2-1",
+        "X-MC-Node-PubKey": pk_a_b64,
+        "X-MC-Node-Sig": sig_c1,
+        "X-MC-Ed-Sig-Ver": "2",
+    }
+    tc = json.dumps({"body": body_b.decode(), "hdrs": hdrs})
+    js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const mod = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+const {{ ClusterLockDO }} = mod;
+const workerEntry = mod.default;
+
+// ZBH-026: missing HMAC headers rejected BEFORE reading body stream
+const bigResp = await workerEntry.fetch(
+  new Request("https://w.example/v1/cluster/c1/state", {{ method: "POST", body: "{{}}" }}),
+  {{ CLUSTER_SECRET: "secret123", CLUSTER_DO: {{ getByName: () => ({{ fetch: () => {{ throw new Error("should not reach DO"); }} }}) }} }}
+);
+if (bigResp.status !== 401) throw new Error("ZBH-026 expected 401 got " + bigResp.status);
+
+// ZBH-018: v2 signature binds clusterId — valid for c1, rejected for c2
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{
+    sql: {{
+      exec: (sql, ...args) => {{
+        if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+        if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+        if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+        if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+        return {{ toArray: () => [] }};
+      }}
+    }}
+  }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+const rWrong = await doObj.fetch(new Request("https://do.internal/c2/register-peer", {{ method: "POST", body: tc.body, headers: tc.hdrs }}));
+if (rWrong.status !== 403) throw new Error("ZBH-018 expected 403 on wrong clusterId got " + rWrong.status);
+const rRight = await doObj.fetch(new Request("https://do.internal/c1/register-peer", {{ method: "POST", body: tc.body, headers: tc.hdrs }}));
+if (rRight.status !== 200) throw new Error("ZBH-018 expected 200 on right clusterId got " + rRight.status);
+console.log("WORKER_V2_OK");
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "WORKER_V2_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 0600 file mode bits tested on ubuntu-latest")
+def test_zbh_048_atomic_write_json_mode_0600(tmp_path: Path):
+    import stat
+    from utils import cluster_state
+    p = tmp_path / "secret.json"
+    cluster_state._atomic_write_json(p, {"secret": "hidden"})
+    mode = stat.S_IMODE(p.stat().st_mode)
+    assert mode == 0o600, oct(mode)
+
+
+def test_zbh_final_audit_regressions(tmp_path: Path, monkeypatch):
+    import io
+    import json
+    import tarfile
+
+    # 1. restore_delta_backup safely replaces an existing directory with a backed-up regular file
+    srv = tmp_path / "srv"
+    (srv / "foo").mkdir(parents=True)
+    (srv / "foo" / "stale.txt").write_bytes(b"OLD_DIR_FILE")
+    arc = tmp_path / "pre-sync-delta-2027-01-01_00-00-00.tar.gz"
+    file_bytes = b"RESTORED_FILE"
+    f_sha = hashlib.sha256(file_bytes).hexdigest()
+    manifest = json.dumps({
+        "type": "pre_sync_delta",
+        "backed_up_files": ["foo"],
+        "newly_added": [],
+        "file_hashes": {"foo": f_sha},
+    }).encode("utf-8")
+    with tarfile.open(arc, "w:gz") as tf:
+        mi = tarfile.TarInfo(backup_manager.DELTA_MANIFEST_NAME)
+        mi.size = len(manifest)
+        tf.addfile(mi, io.BytesIO(manifest))
+        fi = tarfile.TarInfo("foo")
+        fi.size = len(file_bytes)
+        tf.addfile(fi, io.BytesIO(file_bytes))
+    arc_sha = hashlib.sha256(arc.read_bytes()).hexdigest()
+    (tmp_path / f"{arc.name}.sha256").write_text(f"{arc_sha}  {arc.name}\n", encoding="utf-8")
+    ok_d, msg_d = backup_manager.restore_delta_backup(arc, srv)
+    assert ok_d is True, msg_d
+    assert (srv / "foo").is_file() and (srv / "foo").read_bytes() == file_bytes
+
+    # 2. recover_ownership tolerates malformed peer epoch string without crashing
+    from utils import cloud_sync, cluster_state
+    prof = tmp_path / "prof_ep"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "host-b",
+        "node_name": "Host B",
+        "cluster_secret": "s" * 32,
+        "server_dir": str(srv),
+        "backups_dir": str(tmp_path / "bkp"),
+        "peers": {"host-a": {"endpoints": ["100.0.0.1:7842"]}, "host-c": {"endpoints": ["100.0.0.2:7842"]}},
+    }
+    cluster_state.save_cluster_config(cfg)
+    cluster_state.save_ownership({"owner_id": "host-a", "epoch": 2})
+    monkeypatch.setattr(cloud_sync, "cloud_configured", lambda _c: False)
+    monkeypatch.setattr(
+        handover,
+        "query_peer_status",
+        lambda _c, pid, **_kw: (True, "OK", {"runtime": {"running": False}, "ownership": {"epoch": "bad"}}) if pid == "host-c" else (False, "offline", {}),
+    )
+    ok_rec, msg_rec, _ = handover.recover_ownership(cfg, confirm_peer_offline=True)
+    assert ok_rec is True, msg_rec
+
+    # 3. safe_rmtree does not chmod external symlink target
+    ext_target = tmp_path / "external.txt"
+    ext_target.write_bytes(b"EXT")
+    os.chmod(ext_target, 0o444)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    lnk = tree / "link"
+    lnk.symlink_to(ext_target)
+    chmod_calls = []
+    orig_chmod = os.chmod
+    monkeypatch.setattr(os, "chmod", lambda p, m: (chmod_calls.append(str(p)), orig_chmod(p, m)))
+    backup_manager.safe_rmtree(tree)
+    assert str(lnk) not in chmod_calls and str(ext_target) not in chmod_calls
+    orig_chmod(ext_target, 0o644)

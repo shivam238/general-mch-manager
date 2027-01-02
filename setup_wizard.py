@@ -306,8 +306,13 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
     if lan and lan != "127.0.0.1" and f"{lan}:{port}" not in eps:
         eps.append(f"{lan}:{port}")
 
-    from utils.cluster_state import effective_cluster_owner, ensure_node_keypair, normalize_admins_list, normalize_member_permissions
-    _, _, my_pub = ensure_node_keypair()
+    from utils.cluster_state import (
+        effective_cluster_owner,
+        ensure_node_keypair,
+        normalize_admins_list,
+        normalize_member_permissions,
+    )
+    my_seed, _, my_pub = ensure_node_keypair()
 
     all_peers = dict(cfg.get("peers") or {})
     all_peers[my_id] = {
@@ -363,6 +368,13 @@ def build_invite_token(cfg: dict[str, Any], own: dict[str, Any]) -> str:
         payload["cloud_s3_region"] = cfg.get("cloud_s3_region", "")
         payload["cloud_s3_access_key"] = cfg.get("cloud_s3_access_key", "")
         payload["cloud_s3_secret_key"] = cfg.get("cloud_s3_secret_key", "")
+    from utils import ed25519
+    payload["invite_grant"] = ed25519.sign_invite_grant(
+        my_seed,
+        cluster_id=str(cfg["cluster_id"]),
+        issuer_id=my_id,
+        target_node_id="",
+    )
     b64 = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
     return f"MCHOST-PAIR-v1:{b64}"
 
@@ -825,14 +837,20 @@ def _run_setup_wizard_impl(
             wiz_eps.append(f"{lan_wiz}:{wiz_port}")
 
         if cloud_configured(cfg):
-            register_cloud_peer(
+            inv_grant = payload.get("invite_grant") if isinstance(payload.get("invite_grant"), dict) else None
+            ok_reg, msg_reg, _ = register_cloud_peer(
                 cfg,
                 node_id=d_id,
                 node_name=d_name,
                 endpoints=wiz_eps,
                 port=wiz_port,
                 os_name=cfg.get("os", ""),
+                invite_grant=inv_grant,
             )
+            if not ok_reg:
+                print(f"[FAIL] Cloud registration failed: {msg_reg}", file=sys.stderr)
+                print("  Ask the Cluster Owner/Admin to generate a fresh invite with 'mcserver pair-init --invite'.", file=sys.stderr)
+                return 1
         try:
             from utils.cli_pairing import announce_self_to_peers
             announce_self_to_peers(cfg, my_endpoints=wiz_eps, port=wiz_port)
@@ -857,7 +875,7 @@ def _run_setup_wizard_impl(
         cur_cid = str(cfg.get("cluster_id") or "")
         if cfg.get("enabled") and cur_cid and cur_cid != cid:
             migrate_legacy_root_profile()
-            new_slug = set_active_profile_name(cid)
+            new_slug = set_active_profile_name(_unique_new_slug(cid))
             os.environ["MC_SERVER_PROFILE"] = new_slug
             old_name, old_id = cfg.get("node_name"), cfg.get("node_id")
             cfg = load_cluster_config()
@@ -1036,6 +1054,13 @@ def _run_setup_wizard_impl(
             c_s3_rg = ""
             c_s3_ak = ""
             c_s3_sk = ""
+    if c_store == "presign":
+        c_sas = ""
+        c_s3_ep = ""
+        c_s3_bk = ""
+        c_s3_rg = ""
+        c_s3_ak = ""
+        c_s3_sk = ""
     elif c_s3_ep and not c_store:
         c_store = "s3"
     elif c_sas and not c_store:
@@ -1131,9 +1156,13 @@ def _run_setup_wizard_impl(
         ensure_agent_cb(cfg)
 
     if cloud_configured(cfg):
-        register_cloud_peer(cfg, node_id=d_id, node_name=d_name)
+        ok_reg_h, msg_reg_h, _ = register_cloud_peer(cfg, node_id=d_id, node_name=d_name)
+        if not ok_reg_h:
+            print(f"[WARN] Could not register primary host on Cloud Worker: {msg_reg_h}", file=sys.stderr)
         if not non_interactive and any(server_dir.glob("*.jar")) and _prompt_yes_no("Upload/seed existing server files to Cloud right now?", default_yes=False):
-            push_server_to_cloud(cfg, progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}", flush=True))
+            ok_push_h, msg_push_h, _ = push_server_to_cloud(cfg, progress_cb=lambda pct, msg: print(f"  [{pct:3d}%] {msg}", flush=True))
+            if not ok_push_h:
+                print(f"[WARN] Initial Cloud upload failed: {msg_push_h}", file=sys.stderr)
 
     token = build_invite_token(cfg, own)
     print("\n========== SETUP COMPLETE! ==========")

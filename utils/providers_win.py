@@ -122,10 +122,9 @@ def sync_duckdns_for_active_host(
 
 def get_lan_ipv4() -> str:
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
         return ip or "127.0.0.1"
     except Exception:
         return "127.0.0.1"
@@ -242,8 +241,10 @@ def collect_tailscale_info(*, max_age_s: float = _TS_CACHE_TTL_S) -> dict[str, A
 def find_playit_exe(cfg: dict[str, Any]) -> str | None:
     prov = cfg.get("providers") or {}
     explicit = str(prov.get("playit_exe") or "").strip()
-    if explicit and Path(explicit).is_file():
-        return explicit
+    if explicit:
+        exp_p = Path(explicit).expanduser()
+        if exp_p.is_file():
+            return str(exp_p)
     on_path = shutil.which("playit") or shutil.which("playit.exe")
     if on_path:
         return on_path
@@ -602,26 +603,29 @@ class WindowsProviderManager:
 
         secret_file = str(prov.get("playit_secret_path") or "").strip()
         cmd = [exe]
-        if secret_file and Path(secret_file).is_file():
-            cmd.extend(["--secret_path", secret_file])
+        if secret_file:
+            sec_p = Path(secret_file).expanduser()
+            if sec_p.is_file():
+                cmd.extend(["--secret_path", str(sec_p)])
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creationflags,
-            )
-        except Exception as e:
-            return False, f"Failed to launch playit.exe: {e}"
-
         with self._lock:
+            if self.playit_proc is not None and self.playit_proc.poll() is None:
+                return True, self.playit_address or fallback_addr or "Playit agent already running"
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=creationflags,
+                )
+            except Exception as e:
+                return False, f"Failed to launch playit.exe: {e}"
             self.playit_proc = proc
             self.playit_address = fallback_addr
 
@@ -633,7 +637,8 @@ class WindowsProviderManager:
                     hit = _extract_playit_addr_from_text(line)
                     if hit:
                         with self._lock:
-                            self.playit_address = hit
+                            if self.playit_proc is proc:
+                                self.playit_address = hit
                     if proc.poll() is not None:
                         break
             except Exception:
@@ -746,16 +751,20 @@ class WindowsProviderManager:
             remote_target,
         ]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-        except Exception as e:
-            return False, f"Failed to start SSH relay: {e}"
+        with self._lock:
+            if self.relay_proc is not None and self.relay_proc.poll() is None:
+                return True, f"{relay_host}:{remote_port}"
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+            except Exception as e:
+                return False, f"Failed to start SSH relay: {e}"
+            self.relay_proc = proc
 
         from collections import deque
         stderr_tail: deque[str] = deque(maxlen=25)
@@ -781,11 +790,15 @@ class WindowsProviderManager:
         time.sleep(2.0)
         if proc.poll() is not None:
             err_th.join(timeout=1.0)
+            with self._lock:
+                if self.relay_proc is proc:
+                    self.relay_proc = None
             err = "\n".join(stderr_tail).strip()
             return False, f"SSH relay exited (code {proc.returncode}): {err}"
 
         with self._lock:
-            self.relay_proc = proc
+            if self.relay_proc is not proc:
+                return False, "SSH relay start cancelled by stop request."
         return True, f"{relay_host}:{remote_port}"
 
     def stop_relay(self) -> tuple[bool, str]:

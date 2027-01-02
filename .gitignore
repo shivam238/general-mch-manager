@@ -24,6 +24,10 @@ release/
 
 # Runtime data
 .env
+.dev.vars
+.dev.vars.*
+wrangler.dev.jsonc
+.wrangler/
 app_data/
 *.log
 *.tmp

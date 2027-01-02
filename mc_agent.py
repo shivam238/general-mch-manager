@@ -9,6 +9,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 
+_REPO_ROOT_STR = str(Path(__file__).resolve().parent)
+if _REPO_ROOT_STR not in sys.path:
+    sys.path.insert(0, _REPO_ROOT_STR)
+
 from utils.cluster_api import (
     InvalidContentLengthError,
     OfflineAutoSyncWatcher,
@@ -26,6 +30,7 @@ from utils.cluster_state import (
     get_cluster_state_dir,
     get_or_create_local_token,
     load_cluster_config,
+    load_ownership,
 )
 from utils.server_controller import ServerController
 from utils.shutdown_guard import ShutdownInhibitor, graceful_stop_and_sync
@@ -44,7 +49,14 @@ def _run_shutdown_sync_once(*, wait: bool = False) -> None:
         if mc_agent_server.is_running():
             graceful_stop_and_sync(mc_agent_server, providers_stop=win_providers.stop_all)
         else:
-            win_providers.stop_all()
+            preserve_paused = False
+            try:
+                own_sd = load_ownership(load_cluster_config())
+                preserve_paused = str(own_sd.get("mc_state") or "") == "paused"
+            except Exception:
+                preserve_paused = False
+            if not preserve_paused:
+                win_providers.stop_all()
     finally:
         mc_shutdown_guard.release()
         _shutdown_sync_lock.release()
@@ -58,6 +70,27 @@ class AgentHTTPServer(ThreadingMixIn, HTTPServer):
     # Windows SO_REUSEADDR allows two processes to bind the same active port simultaneously.
     allow_reuse_address = (os.name != "nt")
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._inflight_lock = threading.Lock()
+        self._inflight_count = 0
+        self._inflight_idle = threading.Event()
+        self._inflight_idle.set()
+
+    def begin_request(self) -> None:
+        with self._inflight_lock:
+            self._inflight_count += 1
+            self._inflight_idle.clear()
+
+    def end_request(self) -> None:
+        with self._inflight_lock:
+            self._inflight_count = max(0, self._inflight_count - 1)
+            if self._inflight_count == 0:
+                self._inflight_idle.set()
+
+    def wait_inflight(self, timeout: float = 3.0) -> bool:
+        return self._inflight_idle.wait(timeout=max(0.1, float(timeout)))
+
 
 class AgentHandler(BaseHTTPRequestHandler):
     timeout = 30
@@ -66,10 +99,17 @@ class AgentHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
-        if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
-            return
-        self.send_response(404)
-        self.end_headers()
+        srv_obj = getattr(self, "server", None)
+        if srv_obj is not None and hasattr(srv_obj, "begin_request"):
+            srv_obj.begin_request()
+        try:
+            if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
+                return
+            self.send_response(404)
+            self.end_headers()
+        finally:
+            if srv_obj is not None and hasattr(srv_obj, "end_request"):
+                srv_obj.end_request()
 
     def do_POST(self):
         if self.path.split("?", 1)[0] == "/v1/local/agent-shutdown":
@@ -86,13 +126,27 @@ class AgentHandler(BaseHTTPRequestHandler):
             if mc_agent_server.is_running():
                 _send_json(self, {"ok": False, "msg": "Minecraft is still running"}, code=409)
                 return
+            try:
+                own_chk = load_ownership(load_cluster_config())
+                if str(own_chk.get("mc_state") or "") == "paused":
+                    _send_json(self, {"ok": False, "msg": "Server is paused with providers active. Run 'mcserver off' first."}, code=409)
+                    return
+            except Exception:
+                pass
             _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
-        if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
-            return
-        self.send_response(404)
-        self.end_headers()
+        srv_obj = getattr(self, "server", None)
+        if srv_obj is not None and hasattr(srv_obj, "begin_request"):
+            srv_obj.begin_request()
+        try:
+            if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
+                return
+            self.send_response(404)
+            self.end_headers()
+        finally:
+            if srv_obj is not None and hasattr(srv_obj, "end_request"):
+                srv_obj.end_request()
 
 
 def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
@@ -112,7 +166,14 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
             str(cfg.get("profile_name") or cfg.get("cluster_id") or DEFAULT_CLUSTER_ID)
         )
     host = bind_host or os.environ.get("MC_AGENT_BIND", "0.0.0.0")
-    listen_port = int(port or os.environ.get("MC_AGENT_PORT") or cfg.get("agent_port") or 7842)
+    raw_port = port or os.environ.get("MC_AGENT_PORT") or cfg.get("agent_port") or 7842
+    try:
+        listen_port = int(raw_port)
+        if not (1 <= listen_port <= 65535):
+            raise ValueError("out of range")
+    except (TypeError, ValueError):
+        print(f"[mc-agent] [WARN] Invalid agent port {raw_port!r}; falling back to 7842", flush=True)
+        listen_port = 7842
     srv = AgentHTTPServer((host, listen_port), AgentHandler)
 
     shutting_down = threading.Event()
@@ -150,9 +211,11 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
         wake_poll_s = 5.0
 
     def _wake_loop() -> None:
-        while True:
+        while not stop_evt.is_set():
             try:
                 mc_wake_proxy.sync()
+                if stop_evt.is_set():
+                    break
                 cur_cfg = load_cluster_config()
                 guard_on = bool(cur_cfg.get("shutdown_guard_enabled", True))
                 mc_shutdown_guard.sync(guard_on and mc_agent_server.is_running())
@@ -179,13 +242,16 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     idle_thread = threading.Thread(target=_idle_loop, name="pmw-idle-stop", daemon=True)
     idle_thread.start()
 
-    print(f"[mc-agent] Listening on {host}:{listen_port} (node_id={cfg['node_id']})", flush=True)
+    print(f"[mc-agent] Listening on {host}:{listen_port} (node_id={cfg.get('node_id', 'unknown')})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         stop_evt.set()
+        srv.wait_inflight(timeout=3.0)
+        for bg_th in (wake_thread, sync_thread, idle_thread):
+            bg_th.join(timeout=1.5)
         mc_wake_proxy.stop()
         _run_shutdown_sync_once(wait=True)
         srv.server_close()

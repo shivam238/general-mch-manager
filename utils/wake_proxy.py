@@ -384,9 +384,9 @@ def resolve_active_remote_host(cfg: dict[str, Any]) -> dict[str, Any] | None:
         return host, port, vc_port, join_hint
 
     try:
-        from utils.cloud_sync import cloud_configured, get_cloud_state
+        from utils.cloud_sync import cloud_configured, fetch_cloud_state
         if cloud_configured(cfg):
-            ok_c, _, cstate = get_cloud_state(cfg)
+            ok_c, _, cstate = fetch_cloud_state(cfg)
             if ok_c and isinstance(cstate, dict):
                 owner_id = str(cstate.get("owner_id") or "").strip()
                 owner_name = str(cstate.get("owner_name") or owner_id)
@@ -412,7 +412,7 @@ def resolve_active_remote_host(cfg: dict[str, Any]) -> dict[str, Any] | None:
         for pid, pinfo in peers.items():
             if pid == my_id or not isinstance(pinfo, dict):
                 continue
-            ok_p, pdata, _ = query_peer_status(cfg, pid, timeout=1.5)
+            ok_p, _, pdata = query_peer_status(cfg, pid, timeout=1.5)
             if ok_p and isinstance(pdata, dict):
                 pr = pdata.get("runtime") or {}
                 if pr.get("running"):
@@ -629,7 +629,7 @@ class WakeProxyManager:
             return dict(self._runtime_inspector(cfg))
         from utils.process_guard import inspect_minecraft_runtime
         return inspect_minecraft_runtime(
-            cfg["server_dir"],
+            cfg.get("server_dir") or "",
             server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
             tmux_session=cfg.get("tmux_session", "mc-cardboard"),
             mc_port=int(cfg.get("mc_port", 25565)),
@@ -770,6 +770,12 @@ class WakeProxyManager:
         enabled = bool(cfg.get("wake_on_join", False))
         port = int(cfg.get("mc_port") or 25565)
         mc_running = bool(self._mc_server is not None and self._mc_server.is_running())
+        mc_paused = False
+        try:
+            from utils.cluster_state import load_ownership
+            mc_paused = str(load_ownership(cfg).get("mc_state") or "").strip().lower() == "paused"
+        except Exception:
+            mc_paused = False
         with self._lock:
             if mc_running:
                 self._saw_running = True
@@ -777,7 +783,7 @@ class WakeProxyManager:
                 # Server crashed or exited via in-game /stop without calling /v1/local/stop.
                 self._saw_running = False
                 self._suspended = False
-        if not enabled or mc_running:
+        if not enabled or mc_running or mc_paused:
             with self._lock:
                 self._stop_listener_locked()
             return self.status()

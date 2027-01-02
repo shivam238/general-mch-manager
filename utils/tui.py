@@ -569,7 +569,11 @@ def detect_mc_log_stage(server_dir: str | Path, elapsed_s: float) -> str:
     latest = Path(server_dir).expanduser() / "logs" / "latest.log"
     try:
         if latest.is_file():
-            tail = latest.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            with open(latest, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                sz = fh.tell()
+                fh.seek(max(0, sz - 8192), os.SEEK_SET)
+                tail = fh.read().decode("utf-8", errors="replace").splitlines()[-30:]
             joined = "\n".join(tail)
             if re.search(r"Done \(", joined):
                 return "Server ready, verifying port..."
