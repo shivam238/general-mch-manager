@@ -1271,3 +1271,118 @@ def test_expand_compatibility_jar_families_and_scripts(tmp_path: Path):
     lin_inst = (root / "linux/install-linux.sh").read_text(encoding="utf-8")
     for pm in ("dnf", "yum", "apt-get", "pacman", "zypper", "apk"):
         assert f"command -v {pm}" in lin_inst, f"Missing {pm} in linux/install-linux.sh"
+
+
+def test_zbh_064_to_070_startup_eula_sync_and_java_selection(tmp_path: Path, monkeypatch):
+    import platform
+    import shutil
+    from unittest import mock
+
+    import setup_wizard
+    from utils import sync_manifest
+    from utils.server_controller import ServerController
+
+    # ZBH-064 (#1): Answering No to EULA writes eula=false so start() refuses instead of auto-accepting
+    srv_eula = tmp_path / "eula_srv"
+    srv_eula.mkdir()
+    monkeypatch.setattr(setup_wizard.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(setup_wizard, "_prompt_yes_no", lambda *_a, **_kw: False)
+    setup_wizard._prompt_eula_if_needed(srv_eula, non_interactive=False)
+    assert (srv_eula / "eula.txt").read_text(encoding="utf-8").strip().lower() == "eula=false"
+    ok_e, msg_e = ServerController().start(srv_eula, "server.jar", "-Xms512M")
+    assert ok_e is False and "eula is set to false" in msg_e.lower()
+
+    # ZBH-065 (#2): run.sh and run.bat are synced (not excluded), while start.sh/start.bat remain excluded
+    assert not sync_manifest.is_excluded_rel(("run.sh",))
+    assert not sync_manifest.is_excluded_rel(("run.bat",))
+    assert sync_manifest.is_excluded_rel(("start.sh",))
+    assert sync_manifest.is_excluded_rel(("start.bat",))
+
+    # ZBH-066 (#3) & ZBH-070 (#7): Stale managed start.sh falls through to run.sh with 'nogui'
+    srv_nf = tmp_path / "nf_srv"
+    srv_nf.mkdir()
+    (srv_nf / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (srv_nf / "start.sh").write_text(
+        "#!/usr/bin/env bash\n# passmyworld-managed\nMIN_RAM=2G\nMAX_RAM=4G\nexec java -Xms$MIN_RAM -Xmx$MAX_RAM -XX:+UseG1GC -jar server.jar nogui\n",
+        encoding="utf-8",
+    )
+    (srv_nf / "run.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    with mock.patch("utils.server_controller.subprocess.Popen") as mock_popen:
+        mock_popen.return_value = mock.MagicMock(poll=mock.MagicMock(return_value=None), stdout=iter(()))
+        ok_nf, msg_nf = ServerController().start(srv_nf, "server.jar", "-Xms512M")
+        assert ok_nf is True, msg_nf
+        assert mock_popen.call_args[0][0] == ["bash", "run.sh", "nogui"]
+
+    # ZBH-067 (#4): Stale managed start.sh without run.sh falls through to resolved current JAR
+    srv_upd = tmp_path / "upd_srv"
+    srv_upd.mkdir()
+    (srv_upd / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (srv_upd / "start.sh").write_text(
+        "#!/usr/bin/env bash\n# passmyworld-managed\nMIN_RAM=2G\nMAX_RAM=4G\nexec java -Xms$MIN_RAM -Xmx$MAX_RAM -XX:+UseG1GC -jar old-paper-1.20.jar nogui\n",
+        encoding="utf-8",
+    )
+    (srv_upd / "paper-1.21.4.jar").write_bytes(b"JAR")
+    with mock.patch("utils.server_controller.subprocess.Popen") as mock_popen:
+        mock_popen.return_value = mock.MagicMock(poll=mock.MagicMock(return_value=None), stdout=iter(()))
+        ok_u, msg_u = ServerController().start(srv_upd, "old-paper-1.20.jar", "-Xms512M")
+        assert ok_u is True, msg_u
+        cmd_u = mock_popen.call_args[0][0]
+        assert "-jar" in cmd_u and "paper-1.21.4.jar" in cmd_u and "nogui" in cmd_u
+
+    # Custom (non-managed) start.sh is ALWAYS respected untouched
+    srv_cust = tmp_path / "cust_srv"
+    srv_cust.mkdir()
+    (srv_cust / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (srv_cust / "start.sh").write_text("#!/usr/bin/env bash\nexec java -jar missing-custom.jar\n", encoding="utf-8")
+    (srv_cust / "run.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    with mock.patch("utils.server_controller.subprocess.Popen") as mock_popen:
+        mock_popen.return_value = mock.MagicMock(poll=mock.MagicMock(return_value=None), stdout=iter(()))
+        ok_c, msg_c = ServerController().start(srv_cust, "server.jar", "-Xms512M")
+        assert ok_c is True, msg_c
+        assert mock_popen.call_args[0][0] == ["bash", "start.sh"]
+
+    # ZBH-068 (#5): _discover_java_binary picks Java 25 over Java 21 even when Java 21 is on PATH
+    fake_j21 = tmp_path / "jvm" / "java-21" / "bin" / "java"
+    fake_j25 = tmp_path / "jvm" / "java-25" / "bin" / "java"
+    fake_j21.parent.mkdir(parents=True)
+    fake_j25.parent.mkdir(parents=True)
+    fake_j21.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_j25.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(shutil, "which", lambda _name: str(fake_j21))
+    monkeypatch.setattr(
+        ServerController,
+        "_java_major_version",
+        classmethod(lambda _cls, p: 25 if "java-25" in str(p) else (21 if "java-21" in str(p) else 0)),
+    )
+    orig_path_cls = Path
+
+    class _FakeJvmGlob:
+        def is_dir(self):
+            return True
+
+        def glob(self, _pat):
+            return [fake_j21, fake_j25]
+
+    with mock.patch("utils.server_controller.Path", side_effect=lambda x: _FakeJvmGlob() if str(x) == "/usr/lib/jvm" else orig_path_cls(x)):
+        chosen_java = ServerController._discover_java_binary()
+    assert chosen_java == str(fake_j25)
+
+    # ZBH-069 (#6): _resolve_server_jar and _discover_server_jars ignore *-installer.jar
+    srv_inst = tmp_path / "inst_srv"
+    srv_inst.mkdir()
+    (srv_inst / "neoforge-26.3-installer.jar").write_bytes(b"INST")
+    assert setup_wizard._discover_server_jars(srv_inst) == []
+    assert ServerController._resolve_server_jar(srv_inst, "server.jar") is None
+
+    # ZBH-070 (#7): Windows run.bat also receives 'nogui'
+    srv_win_nf = tmp_path / "win_nf"
+    srv_win_nf.mkdir()
+    (srv_win_nf / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (srv_win_nf / "run.bat").write_text("@echo off\r\n", encoding="utf-8")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    with mock.patch("utils.server_controller.subprocess.Popen") as mock_popen:
+        mock_popen.return_value = mock.MagicMock(poll=mock.MagicMock(return_value=None), stdout=iter(()))
+        ok_wnf, msg_wnf = ServerController().start(srv_win_nf, "server.jar", "-Xms512M")
+        assert ok_wnf is True, msg_wnf
+        assert mock_popen.call_args[0][0] == ["cmd", "/d", "/s", "/c", "call", "run.bat", "nogui"]

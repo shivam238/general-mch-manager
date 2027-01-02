@@ -2,6 +2,17 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.2.2 — Startup, EULA, Forge/NeoForge Sync & Java Selection Fixes (2027-01-02)
+
+### Fixed
+- **EULA refusal honored (`ZBH-064`):** Answering "No" to the EULA prompt in `setup_wizard` now explicitly writes `eula=false` so `ServerController.start()` refuses instead of auto-creating `eula=true`.
+- **Forge / NeoForge run scripts synced (`ZBH-065`):** Removed `run.sh` and `run.bat` from `SYNC_EXCLUDE_FILES` so friends receive them automatically (`start.sh`/`start.bat` remain host-local).
+- **Join script no longer shadows Forge/NeoForge (`ZBH-066`):** Fresh join setup skips generating `start.sh`/`start.bat` before server files exist, and stale PassMyWorld-managed launch scripts fall through to `run.sh`/`run.bat`.
+- **Stale JAR in managed launch scripts (`ZBH-067`):** When a PassMyWorld-managed `start.sh`/`start.bat` references a JAR that no longer exists after an update/sync, `ServerController.start()` falls through to `run.sh`/`run.bat` or the resolved current JAR (custom scripts remain untouched).
+- **Highest Java version selected (`ZBH-068`):** `_discover_java_binary()` now scans all candidates and selects the highest major version (e.g. Java 25 over Java 21) instead of returning the first `>= 21`.
+- **Installer JARs filtered (`ZBH-069`):** `_discover_server_jars` and `_resolve_server_jar` ignore `*-installer.jar` files during auto-discovery.
+- **Headless `nogui` for run scripts (`ZBH-070`):** `ServerController.start()` now passes `nogui` to both `run.sh` and `run.bat`.
+
 ## v1.2.1 — Compatibility, Data-Safety & Polish (2027-01-02)
 
 ### Fixed

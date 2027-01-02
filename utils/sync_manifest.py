@@ -33,8 +33,6 @@ SYNC_EXCLUDE_ANY_DEPTH_DIRS = {".git", "__pycache__"}
 SYNC_EXCLUDE_FILES = {
     "start.sh",
     "start.bat",
-    "run.sh",
-    "run.bat",
     "session.lock",
     ".mc_project_key",
     ".remote_console.json",
