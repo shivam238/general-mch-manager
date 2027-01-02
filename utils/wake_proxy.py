@@ -866,10 +866,10 @@ class WakeProxyManager:
             if is_login:
                 conn.settimeout(None)
                 upstream.settimeout(None)
-                local_vc = int(cfg.get("voicechat_port") or 0)
                 remote_vc = int(remote_info.get("vc_port") or 0)
-                if local_vc > 0 and remote_vc > 0:
-                    vc_acquired = self._vc_forwarder.acquire(local_vc, r_host, remote_vc)
+                if 0 < remote_vc <= 65535:
+                    # Simple Voice Chat connects to the port advertised by the remote server.
+                    vc_acquired = self._vc_forwarder.acquire(remote_vc, r_host, remote_vc)
             else:
                 conn.settimeout(SOCKET_IO_TIMEOUT)
                 upstream.settimeout(SOCKET_IO_TIMEOUT)

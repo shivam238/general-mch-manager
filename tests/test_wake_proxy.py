@@ -660,6 +660,49 @@ class SmartWakeUxTests(unittest.TestCase):
             client.close()
             remote_sock.close()
 
+    def test_relay_tcp_uses_remote_voicechat_port_not_local(self):
+        friend_port = _free_port()
+        stop = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", friend_port))
+        srv.listen(2)
+        srv.settimeout(0.2)
+
+        def _accept_and_close():
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                    c.close()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        threading.Thread(target=_accept_and_close, daemon=True).start()
+        mgr = WakeProxyManager(_FakeMcServer(False), runtime_inspector=lambda _c: {"running": False})
+        client_a, client_b = socket.socketpair()
+        client_a.shutdown(socket.SHUT_WR)
+        try:
+            with mock.patch.object(mgr._vc_forwarder, "acquire", return_value=True) as m_acq, \
+                 mock.patch.object(mgr._vc_forwarder, "release") as m_rel:
+                ok = mgr._relay_tcp_stream(
+                    client_b,
+                    b"\x01\x00",
+                    {"host": "127.0.0.1", "mc_port": friend_port, "vc_port": 24459},
+                    {"mc_port": 25565, "voicechat_port": 24454},
+                    is_login=True,
+                )
+            self.assertTrue(ok)
+            m_acq.assert_called_once_with(24459, "127.0.0.1", 24459)
+            m_rel.assert_called_once()
+        finally:
+            stop.set()
+            srv.close()
+            client_a.close()
+            client_b.close()
+            mgr.stop()
+
     def test_wake_cli_auto_connect_and_notify_flags(self):
         tmp = Path(tempfile.mkdtemp(prefix="pmw_wk_flags_"))
         orig = dict(os.environ)
