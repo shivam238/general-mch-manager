@@ -260,7 +260,10 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
     """Detect any live Java processes associated with server_dir or server_jar."""
     if not str(server_dir or "").strip():
         return []
-    server_str = str(Path(server_dir).expanduser().resolve()).lower()
+    raw_server_str = str(Path(server_dir).expanduser().resolve())
+    if os.name == "nt":
+        raw_server_str = _win_long_path(raw_server_str)
+    server_str = raw_server_str.lower().replace("\\", "/").rstrip("/")
     jar_low = str(server_jar or "").lower()
     other_servers = _other_profile_server_strs(server_str)
     pids: list[int] = []
