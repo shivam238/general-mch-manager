@@ -148,18 +148,37 @@ PY
         return 1
     fi
 
-    local pt ss_out
+    local pt ss_out apid
     if command -v ss >/dev/null 2>&1; then
-        ss_out="$(ss -tuln 2>/dev/null || true)"
+        ss_out="$(ss -tulnp 2>/dev/null || true)"
+        for apid in $(pgrep -f 'mc_agent\.py' 2>/dev/null || true); do
+            ss_out="$(grep -vF "pid=${apid}," <<<"$ss_out" || true)"
+        done
         for pt in $ports; do
             if grep -qE "[:.]${pt}([[:space:]]|$)" <<<"$ss_out"; then
                 return 1
             fi
         done
     elif command -v python3 >/dev/null 2>&1; then
-        if ! python3 - "$ports" <<'PY' 2>/dev/null; then
-import socket, sys
+        if ! python3 - "$ports" "${STATE_BASE:-${XDG_STATE_HOME:-$HOME/.local/state}/mc-host-manager}" <<'PY' 2>/dev/null; then
+import json, os, pathlib, socket, sys
+wake_ports = set()
+base = pathlib.Path(sys.argv[2])
+for stamp in [base / ".mc-wake-proxy.json", *base.glob("profiles/*/.mc-wake-proxy.json")]:
+    try:
+        if not stamp.is_file():
+            continue
+        d = json.loads(stamp.read_text(encoding="utf-8", errors="replace"))
+        pid = int(d.get("pid") or 0)
+        port = int(d.get("port") or 0)
+        if pid > 0 and port > 0:
+            os.kill(pid, 0)
+            wake_ports.add(port)
+    except Exception:
+        pass
 for p in sys.argv[1].split():
+    if int(p) in wake_ports:
+        continue
     try:
         with socket.create_connection(("127.0.0.1", int(p)), timeout=0.25):
             sys.exit(1)

@@ -762,6 +762,18 @@ class SmartWakeUxTests(unittest.TestCase):
         self.assertIn("crossplay", cmd)
         self.assertNotIn("--no-backup", cmd)
 
+    def test_updaters_and_uninstallers_ignore_mc_agent_wake_listener(self):
+        repo = Path(__file__).resolve().parent.parent
+        for rel in ("update.sh", "linux/uninstall-mch-manager.sh"):
+            text = (repo / rel).read_text(encoding="utf-8")
+            self.assertIn("ss -tulnp", text, rel)
+            self.assertIn("pid=${apid},", text, rel)
+            self.assertIn(".mc-wake-proxy.json", text, rel)
+        for rel in ("update.bat", "windows/uninstall-mch-manager.bat"):
+            text = (repo / rel).read_text(encoding="utf-8")
+            self.assertIn("OwningProcess", text, rel)
+            self.assertIn("mc_agent\\.py", text, rel)
+
 
 if __name__ == "__main__":
     unittest.main()

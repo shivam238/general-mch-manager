@@ -190,10 +190,14 @@ if ((Read-Host 'Type YES to uninstall passmyworld-cli') -ne 'YES') {
 $mcPortOpen = $false
 try {
     foreach ($pt in $mcPorts) {
-        if (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue) {
+        $conns = Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue
+        foreach ($conn in $conns) {
+            $ownerProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($conn.OwningProcess)" -ErrorAction SilentlyContinue
+            if ($ownerProc -and ([string]$ownerProc.CommandLine) -match 'mc_agent\.py') { continue }
             $mcPortOpen = $true
             break
         }
+        if ($mcPortOpen) { break }
     }
 } catch {}
 

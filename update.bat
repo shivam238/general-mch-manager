@@ -139,10 +139,14 @@ $jarRegex = "-jar\s+.*($jarRegex)|(?:win_args|unix_args)\.txt"
 $portOpen = $false
 foreach ($pt in $mcPorts) {
     try {
-        if (Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue) {
+        $conns = Get-NetTCPConnection -LocalPort $pt -State Listen -ErrorAction SilentlyContinue
+        foreach ($conn in $conns) {
+            $ownerProc = Get-CimInstance Win32_Process -Filter "ProcessId=$($conn.OwningProcess)" -ErrorAction SilentlyContinue
+            if ($ownerProc -and ([string]$ownerProc.CommandLine) -match 'mc_agent\.py') { continue }
             $portOpen = $true
             break
         }
+        if ($portOpen) { break }
     } catch {}
 }
 $javaRunning = $false
