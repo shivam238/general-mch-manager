@@ -272,7 +272,10 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 name = str(proc.info.get("name") or "").lower()
                 if "java" not in name:
                     continue
-                cwd = str(proc.cwd() or "").lower()
+                raw_cwd = str(proc.cwd() or "")
+                if os.name == "nt" and raw_cwd:
+                    raw_cwd = _win_long_path(raw_cwd)
+                cwd = raw_cwd.lower().replace("\\", "/").rstrip("/")
                 cmd = " ".join(proc.cmdline() or []).lower()
                 if server_str and (cwd == server_str or _cmdline_matches_server_dir(cmd, server_str)):
                     pids.append(int(proc.info["pid"]))
@@ -382,15 +385,20 @@ def _runner_pid_matches_server(pid: int | None, server_dir: str | Path, server_j
     """Verify a runner PID actually belongs to a Java/Minecraft process for this server (guards PID recycling)."""
     if not pid or not pid_alive(pid):
         return False
-    srv_str = str(Path(server_dir).expanduser().resolve()).lower() if str(server_dir or "").strip() else ""
+    srv_str = ""
+    if str(server_dir or "").strip():
+        raw_srv = str(Path(server_dir).expanduser().resolve())
+        if os.name == "nt":
+            raw_srv = _win_long_path(raw_srv)
+        srv_str = raw_srv.lower().replace("\\", "/").rstrip("/")
     jar_low = str(server_jar or "").strip().lower()
     if platform.system() == "Linux":
         try:
             cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
             try:
-                cwd = os.readlink(f"/proc/{pid}/cwd").lower()
+                cwd = os.readlink(f"/proc/{pid}/cwd").lower().rstrip("/")
                 if cwd.endswith(" (deleted)"):
-                    cwd = cwd[:-10]
+                    cwd = cwd[:-10].rstrip("/")
             except OSError:
                 cwd = ""
             runner_markers = ("java", "mc_agent", "mc_cli", "mcserver", "minecraft", "start.sh", "run.sh")
@@ -407,7 +415,10 @@ def _runner_pid_matches_server(pid: int | None, server_dir: str | Path, server_j
         proc = psutil.Process(pid)
         name = str(proc.name() or "").lower()
         cmd = " ".join(proc.cmdline() or []).lower()
-        cwd = str(proc.cwd() or "").lower()
+        raw_cwd = str(proc.cwd() or "")
+        if os.name == "nt" and raw_cwd:
+            raw_cwd = _win_long_path(raw_cwd)
+        cwd = raw_cwd.lower().replace("\\", "/").rstrip("/")
         if "java" in name or "java" in cmd or (jar_low and jar_low in cmd):
             return bool(
                 (srv_str and (cwd == srv_str or _cmdline_matches_server_dir(cmd, srv_str)))
