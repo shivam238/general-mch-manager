@@ -2,6 +2,27 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.3.0 — Extreme QA & Adversarial Audit Remediation Wave (2027-01-02)
+
+### Security
+- **Bind `transfer_grant` to `manifest_sha256` (`ZBH-085`):** `handover.py` now falls back to `own["last_manifest_sha256"]` when signing a `transfer_grant`, and `worker.js` `commit-transfer` rejects empty `manifest_sha256` grants whenever `body.manifest_sha256` is supplied (`403`). **Live Worker redeployed.**
+- **P2P `peer-leave` privilege-reset & Ed25519 enforcement (`ZBH-084`):** Departing members can no longer wipe their own `member_permissions` restrictions by leaving and rejoining, and `peer-leave` now requires pinned Ed25519 signatures whenever cluster roles are active.
+- **S3 / presigned credential redirect guard (`ZBH-094`):** Disabled automatic HTTP redirects (`allow_redirects=False`) across all `utils/s3_client.py` requests to prevent leaking Authorization headers or presigned URLs.
+- **Revoked `transfer-owner` & empty-owner guards (`ZBH-094`):** `worker.js` blocks `transfer-owner` to `revoked_peers`, refuses overwriting `admins` when `cluster_owner` is already set, and `cmd_owner` verifies the target has a pinned Ed25519 key locally.
+- **Updater `--branch` validation (`ZBH-089`):** `update.sh` and `update.bat` now strictly validate `--branch` (`^[A-Za-z0-9._/-]+$`, no `..`, no leading `-`) before GitHub zip downloads or `git pull --ff-only --`.
+
+### Fixed
+- **`abort_stuck_handover()` Cloud `TypeError` (`ZBH-082`):** Removed invalid `timeout=5.0` kwarg passed to `fetch_cloud_state(cfg)`.
+- **Wake-on-Join & Idle Auto-Off profile isolation (`ZBH-083`):** Detached `mc_cli.py on/off` subprocesses now pin `MC_CLUSTER_STATE_DIR` and strip inherited `MC_SERVER_PROFILE` / `MC_BASE_STATE_DIR` / `MC_AGENT_PINNED_PROFILE`.
+- **Windows installer `Write-Err` undefined (`ZBH-086`):** Added missing `Write-Err` helper and switched Playit.gg download to atomic `.tmp` rename (`ZBH-095`).
+- **Windows launcher window title (`ZBH-087`):** Fixed broken quote escaping in `windows/passmyworld-launch.cmd` `:set_title` `for /f` loop so `PassMyWorld v<version>` displays properly.
+- **Setup wizard validation & rollback (`ZBH-088`):** Rejected `0G`/`0M`/`0K` RAM specs and invalid `--role` values, and preserved migrated `active_profile.txt` if setup fails after legacy root migration.
+- **Cloud lock rollback hygiene (`ZBH-090`):** Removed redundant unconditional `release_cloud_reservation` in `cmd_win_on` and triggered `_rollback_failed_cloud_start` if local ownership persistence fails after `acquire_cloud_lock`.
+- **Cloud `revoked_peers` sync (`ZBH-091`):** `_sync_peers_from_cloud_state` now merges `state["revoked_peers"]` and prunes revoked peers/admins locally.
+- **Disabled `voicechat_port: 0` handling (`ZBH-092`):** `providers_win.py` and `tui.py` now treat explicit `0` as disabled instead of defaulting to `24454` or printing `:0 (UDP)`.
+- **Cloud sync & peer port robustness (`ZBH-093`):** Guarded `pending_cloud_sync` writes to the owning host and used `_safe_int` for peer ports in `merge_remote_peers`.
+- **Updater & systemd hardening (`ZBH-095`):** `update.sh` traps `INT`/`TERM`, restores `passmyworld-launch` on rollback, and preserves `$REPO_INSTALL` when `git pull --ff-only` fails; `update.bat` guards `git rev-parse`, uses `IndexOf` instead of `-like`, and copies to `Join-Path $repoNew $_.Name`; `linux/install-linux.sh` escapes `$` and `\` in systemd units.
+
 ## v1.2.6 — Uninitialized Cloud Lock, Server JAR Priority, Cloud Pin Retention & Admin Rejoin Fixes (2027-01-02)
 
 ### Fixed

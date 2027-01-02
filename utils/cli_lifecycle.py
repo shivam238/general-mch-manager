@@ -354,8 +354,6 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
         return 0
     finally:
         c._set_local_operation(cfg, "idle")
-        if not started_ok:
-            c.release_cloud_reservation(cfg)
 
 
 def _format_duration_short(seconds: int | None) -> str:
@@ -668,8 +666,11 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                             try:
                                 with c.cluster_mutex(timeout_seconds=5.0):
                                     own_pend = c.load_ownership(cfg)
-                                    own_pend["pending_cloud_sync"] = True
-                                    c.save_ownership(own_pend)
+                                    own_owner = str(own_pend.get("owner_id") or "")
+                                    my_id_cur = str(cfg.get("node_id") or "")
+                                    if not own_owner or own_owner == my_id_cur:
+                                        own_pend["pending_cloud_sync"] = True
+                                        c.save_ownership(own_pend)
                             except Exception:
                                 pass
                             print(

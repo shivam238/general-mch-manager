@@ -62,6 +62,10 @@ function Write-Warn([string]$msg) {
     Write-Host "[WARN ] $msg" -ForegroundColor Yellow
 }
 
+function Write-Err([string]$msg) {
+    Write-Host "[FAIL ] $msg" -ForegroundColor Red
+}
+
 function Test-RealPython([string]$ExePath, [string[]]$ExtraArgs = @()) {
     if (-not $ExePath -or -not (Test-Path $ExePath)) { return $false }
     if ($ExePath -like "*\WindowsApps\*") { return $false }
@@ -443,8 +447,13 @@ if (-not $playitFound -and -not $SkipPlayit) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $ProgressPreference = "SilentlyContinue"
         $playitUrl = "https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64-signed.exe"
-        Invoke-WebRequest -Uri $playitUrl -OutFile $localPlayit -UseBasicParsing -TimeoutSec 60
-        if (Test-Path $localPlayit) {
+        $localPlayitTmp = "$localPlayit.tmp"
+        Remove-Item -LiteralPath $localPlayitTmp -Force -ErrorAction SilentlyContinue
+        Invoke-WebRequest -Uri $playitUrl -OutFile $localPlayitTmp -UseBasicParsing -TimeoutSec 60
+        if ((Test-Path -LiteralPath $localPlayitTmp) -and ((Get-Item -LiteralPath $localPlayitTmp).Length -gt 0)) {
+            Move-Item -LiteralPath $localPlayitTmp -Destination $localPlayit -Force
+        }
+        if (Test-Path -LiteralPath $localPlayit) {
             $playitFound = $true
             Write-Ok "Installed Playit.gg CLI to '$localPlayit'."
         }

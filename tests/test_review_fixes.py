@@ -2134,18 +2134,21 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                 self.headers = headers or {}
 
         class _FakeSess:
-            def post(self, url, data=None, headers=None, timeout=None):
+            def post(self, url, data=None, headers=None, timeout=None, **kwargs):
+                assert kwargs.get("allow_redirects") is False
                 if "uploads=" in url or url.endswith("?uploads=") or "?uploads" in url:
                     calls.append(("INIT", url))
                     return _FakeResp(200, b"<InitiateMultipartUploadResult><UploadId>up-err-1</UploadId></InitiateMultipartUploadResult>")
                 calls.append(("COMPLETE", url))
                 return _FakeResp(200, b"<Error><Code>InternalError</Code><Message>assembly failed</Message></Error>")
 
-            def put(self, url, data=None, headers=None, timeout=None):
+            def put(self, url, data=None, headers=None, timeout=None, **kwargs):
+                assert kwargs.get("allow_redirects") is False
                 calls.append(("PART", url))
                 return _FakeResp(200, b"", headers={"ETag": '"etag1"'})
 
-            def delete(self, url, headers=None, timeout=None):
+            def delete(self, url, headers=None, timeout=None, **kwargs):
+                assert kwargs.get("allow_redirects") is False
                 calls.append(("ABORT", url))
                 return _FakeResp(204, b"")
 

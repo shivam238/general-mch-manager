@@ -1053,15 +1053,21 @@ def test_upload_verifies_sha256_before_commit_for_s3_and_azure(tmp_path: Path, m
     class RecordingSess:
         def __init__(self):
             self.calls = []
-        def post(self, url, data=None, headers=None, timeout=None):
+        def post(self, url, data=None, headers=None, timeout=None, **kwargs):
+            if "s3.invalid" in url:
+                assert kwargs.get("allow_redirects") is False
             self.calls.append(("POST", url))
             if "uploads=" in url:
                 return FakeResp(200, b"<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>")
             return FakeResp(200, b"<CompleteMultipartUploadResult/>")
-        def put(self, url, data=None, headers=None, timeout=None):
+        def put(self, url, data=None, headers=None, timeout=None, **kwargs):
+            if "s3.invalid" in url:
+                assert kwargs.get("allow_redirects") is False
             self.calls.append(("PUT", url))
             return FakeResp(200, b"", headers={"ETag": '"etag-1"'})
-        def delete(self, url, headers=None, timeout=None):
+        def delete(self, url, headers=None, timeout=None, **kwargs):
+            if "s3.invalid" in url:
+                assert kwargs.get("allow_redirects") is False
             self.calls.append(("DELETE", url))
             return FakeResp(204)
 

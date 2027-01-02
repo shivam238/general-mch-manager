@@ -1224,7 +1224,7 @@ export class ClusterLockDO extends DurableObject {
         if (tgMan && !VALID_HEX64_RE.test(tgMan)) {
           return jsonResp({ ok: false, msg: "Invalid manifest_sha256 in transfer_grant" }, 403);
         }
-        if (body.manifest_sha256 && tgMan && tgMan !== String(body.manifest_sha256).toLowerCase()) {
+        if (body.manifest_sha256 && (!tgMan || tgMan !== String(body.manifest_sha256).toLowerCase())) {
           return jsonResp({ ok: false, msg: "transfer_grant manifest_sha256 mismatch" }, 403);
         }
         if (typeof tgExp !== "number" || !Number.isInteger(tgExp) || tgExp < nowSec || tgExp > nowSec + 3600) {
@@ -1387,7 +1387,7 @@ export class ClusterLockDO extends DurableObject {
         this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", consumeInviteKey, consumeInviteExp);
       }
       this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "", allowedPk);
-      if (Array.isArray(body.admins) && (!Array.isArray(state.admins) || state.admins.length === 0)) {
+      if (Array.isArray(body.admins) && !state.cluster_owner && (!Array.isArray(state.admins) || state.admins.length === 0)) {
         const cleanAdmins = [...new Set(body.admins.map((x) => String(x || "").trim()).filter((x) => x && isSafeMemberId(x)))];
         if (cleanAdmins.length > 0) state.admins = cleanAdmins;
       }
@@ -1510,6 +1510,10 @@ export class ClusterLockDO extends DurableObject {
         adminsCur.includes(newOwner) ||
         (ownerId && newOwner === ownerId)
       );
+      const revokedList = Array.isArray(state.revoked_peers) ? state.revoked_peers : [];
+      if (revokedList.includes(newOwner)) {
+        return jsonResp({ ok: false, msg: `Cannot transfer ownership to revoked member '${newOwner}'` }, 403);
+      }
       if (hasAnyMember && !isKnownMember) {
         return jsonResp({ ok: false, msg: `Cannot transfer ownership to unknown member '${newOwner}'` }, 400);
       }

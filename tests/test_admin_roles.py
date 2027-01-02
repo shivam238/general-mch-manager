@@ -323,7 +323,7 @@ class AdminRolesTests(unittest.TestCase):
         o_cfg["admins"] = ["owner-pc", "admin-pc"]
         o_cfg["member_permissions"] = {"admin-pc": {"can_cleanup": False}}
         o_cfg["peers"] = {
-            "admin-pc": {"name": "AdminFriend", "endpoints": ["100.64.0.2:7842"]},
+            "admin-pc": {"name": "AdminFriend", "endpoints": ["100.64.0.2:7842"], "public_key": "A" * 43},
             "member-pc": {"name": "MemberFriend", "endpoints": ["100.64.0.3:7842"]},
         }
         save_cluster_config(o_cfg)

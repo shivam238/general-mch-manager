@@ -62,8 +62,8 @@ exit /b %PMW_MENU_RC%
 :set_title
 set "PMW_VER="
 if exist "%PMW_REPO%\pyproject.toml" (
-    for /f "usebackq tokens=2 delims=\"" %%V in (`findstr /b /c:"version = " "%PMW_REPO%\pyproject.toml" 2^>nul`) do (
-        if not defined PMW_VER set "PMW_VER=%%V"
+    for /f "usebackq tokens=3" %%V in (`findstr /b /c:"version = " "%PMW_REPO%\pyproject.toml" 2^>nul`) do (
+        if not defined PMW_VER set "PMW_VER=%%~V"
     )
 )
 if defined PMW_VER (
