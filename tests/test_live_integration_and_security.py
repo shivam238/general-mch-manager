@@ -841,7 +841,7 @@ def test_real_openjdk_server_lifecycle_backup_restore_and_crash_recovery(tmp_pat
     bak_dir = smp_root / "backups"
     srv_dir.mkdir(parents=True)
     bak_dir.mkdir(parents=True)
-    shutil.copy2(built_jar, srv_dir / "server.jar")
+    shutil.copy2(built_jar, srv_dir / "pmw-e2e-mock-mc.jar")
 
     mc_port = _free_port()
     vc_port = _free_port()
@@ -863,7 +863,7 @@ def test_real_openjdk_server_lifecycle_backup_restore_and_crash_recovery(tmp_pat
         "smp_root": str(smp_root),
         "server_dir": str(srv_dir),
         "backups_dir": str(bak_dir),
-        "server_jar": "server.jar",
+        "server_jar": "pmw-e2e-mock-mc.jar",
         "mc_port": mc_port,
         "voicechat_port": vc_port,
         "agent_port": ag_port,
