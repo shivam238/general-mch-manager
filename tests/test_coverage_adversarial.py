@@ -138,6 +138,8 @@ class ClusterApiAndSecurityAdversarialTests(unittest.TestCase):
         except OSError:
             pass
 
+        from utils.cluster_state import save_ownership
+        save_ownership({"cluster_id": cfg["cluster_id"], "epoch": 1, "owner_id": cfg["node_id"], "mc_state": "stopped", "transfer_state": "preparing", "pending_new_owner": "host-b"})
         for bad_rel, exp_code in [("../secret", 400), ("plugins/leak.txt", 404)]:
             b = json.dumps({"path": bad_rel}).encode("utf-8")
             hdrs = sign_cluster_headers(cfg["cluster_secret"], "POST", "/v1/cluster/sync/file", b, sender_id="host-b")

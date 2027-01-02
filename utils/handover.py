@@ -440,7 +440,7 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
         expected_epoch = int(req_body.get("expected_epoch") or 0)
     except (TypeError, ValueError):
         return 400, {"ok": False, "msg": "Invalid expected_epoch"}
-    manifest_sha = str(req_body.get("manifest_sha256") or "").strip()
+    manifest_sha = str(req_body.get("manifest_sha256") or "").strip().lower()
 
     with cluster_mutex(timeout_seconds=15.0):
         own = load_ownership(cfg)
@@ -480,8 +480,10 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
         # Ensure Cloud DO is not still marked mc_state="running" on this host before releasing ownership
         from utils.cloud_sync import cloud_configured as _cloud_cfg_c, fetch_cloud_state as _fetch_cs_c, mark_cloud_stopped as _mark_stopped_c
         if cfg.get("enabled") and _cloud_cfg_c(cfg):
-            ok_cs_c, _, cs_c = _fetch_cs_c(cfg)
-            if ok_cs_c and str(cs_c.get("owner_id") or "") == str(cfg["node_id"]) and str(cs_c.get("mc_state") or "") == "running":
+            ok_cs_c, msg_cs_c, cs_c = _fetch_cs_c(cfg)
+            if not ok_cs_c:
+                return 503, {"ok": False, "msg": f"Cannot verify Cloud lock state before commit: {msg_cs_c}"}
+            if str(cs_c.get("owner_id") or "") == str(cfg["node_id"]) and str(cs_c.get("mc_state") or "") == "running":
                 ok_ms_c, msg_ms_c, _ = _mark_stopped_c(cfg)
                 if not ok_ms_c:
                     return 503, {"ok": False, "msg": f"Failed to mark host stopped in Cloud before commit: {msg_ms_c}"}
@@ -549,8 +551,8 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
                 transfer_id=transfer_id,
             )
             next_own["last_transfer_grant"] = transfer_grant
-        except Exception:
-            pass
+        except Exception as exc:
+            return 500, {"ok": False, "msg": f"Failed to sign transfer_grant: {exc}"}
         saved = save_ownership(next_own)
         resp_ok: dict[str, Any] = {"ok": True, "ownership": saved}
         if transfer_grant is not None:
@@ -561,7 +563,7 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
 def handle_handover_transfer_grant(cfg: dict[str, Any], req_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Server-side handler on PREVIOUS OWNER: re-sign a fresh transfer_grant for the already-committed new owner."""
     req_id = str(req_body.get("requester_id") or "").strip()
-    manifest_sha = str(req_body.get("manifest_sha256") or "").strip().lower()
+    manifest_sha = str(req_body.get("manifest_sha256") or "").strip().lower().lower()
     if not req_id:
         return 400, {"ok": False, "msg": "Missing requester_id"}
     my_id = str(cfg.get("node_id") or "").strip()
@@ -869,7 +871,10 @@ def _finalize_pending_cloud_commit_unlocked(cfg: dict[str, Any]) -> tuple[bool, 
             return False, msg, own
 
     own["epoch"] = int(cstate.get("epoch") or own["epoch"])
-    own["last_manifest_sha256"] = pending["manifest_sha256"]
+    if cstate.get("manifest_sha256"):
+        own["last_manifest_sha256"] = str(cstate["manifest_sha256"])
+    elif pending.get("manifest_sha256"):
+        own["last_manifest_sha256"] = str(pending["manifest_sha256"])
     own.pop("pending_cloud_commit", None)
     return True, "OK", save_ownership(own)
 
@@ -1609,7 +1614,8 @@ def recover_ownership(
         append_history(own, "break_glass_recovery", f"claimed from unreachable {owner_id} at epoch {new_epoch}")
         save_ownership(own)
         if use_cloud:
-            ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=recovery_sha)
+            cloud_rec_sha = recovery_sha if pulled_from_cloud else ""
+            ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=cloud_rec_sha)
             if not ok_rc:
                 return (
                     False,
@@ -1680,10 +1686,11 @@ def abort_stuck_handover(
                     p_own = pdata.get("ownership") or {}
                     p_owner = str(p_own.get("owner_id") or "")
                     p_ep = int(p_own.get("epoch") or 0)
-                    if p_owner == pending_target and p_ep >= cur_epoch:
+                    p_pending_commit = bool(p_own.get("pending_handover_commit"))
+                    if (p_owner == pending_target and p_ep >= cur_epoch) or p_pending_commit:
                         return (
                             False,
-                            f"Refusing abort: '{pending_target}' already holds ownership (epoch {p_ep}).",
+                            f"Refusing abort: '{pending_target}' already holds ownership or has a pending handover commit (epoch {p_ep}).",
                             own,
                         )
             own["transfer_state"] = "idle"

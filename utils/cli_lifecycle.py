@@ -111,7 +111,7 @@ def _prompt_mode_and_providers() -> tuple[str, list[str]] | None:
 def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[str, Any]) -> None:
     c = _cli()
     mc_port = int(cfg.get("mc_port") or 25565)
-    vc_port = int(cfg.get("voicechat_port") or 24454)
+    vc_port = 0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)
     lan = c.get_lan_ipv4()
     addrs = (prov_res or {}).get("addresses") or {}
     print("\n========== JOINING ADDRESSES ==========")
@@ -128,7 +128,8 @@ def _print_addresses(cfg: dict[str, Any], providers: list[str], prov_res: dict[s
         ts = c.collect_tailscale_info()
         if ts.get("ipv4"):
             print(f"  Tailscale:         {ts['ipv4']}:{mc_port}")
-            print(f"  Voice Chat (TS):   {ts['ipv4']}:{vc_port} (UDP)")
+            if vc_port > 0:
+                print(f"  Voice Chat (TS):   {ts['ipv4']}:{vc_port} (UDP)")
     if addrs.get("duckdns"):
         print(f"  Domain (DDNS):     {addrs['duckdns']}")
     if "azure" in providers and addrs.get("azure"):
@@ -1694,8 +1695,8 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
                 picked_p = c.prompt_menu_tui(
                     f"PASSMYWORLD • PERMS ({target_pid})",
                     perm_opts,
-                    header_fn=lambda r=target_role, s=status_note: [
-                        f"  Member: {target_pid} ({r})",
+                    header_fn=lambda p=target_pid, r=target_role, s=status_note: [
+                        f"  Member: {p} ({r})",
                         f"  Status: {s}",
                     ],
                     allow_back=True,

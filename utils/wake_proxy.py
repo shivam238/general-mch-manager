@@ -242,9 +242,14 @@ def _default_spawn_wake_start(cfg: dict[str, Any], mode: str) -> tuple[bool, str
     env["MCSERVER_WAKE_STARTED"] = "1"
     env.setdefault("PYTHONPATH", str(repo_root))
     from utils.cluster_state import get_cluster_state_dir
-    env["MC_CLUSTER_STATE_DIR"] = str(get_cluster_state_dir().resolve())
-    for _k in ("MC_SERVER_PROFILE", "MC_BASE_STATE_DIR", "MC_AGENT_PINNED_PROFILE"):
+    _st_dir = get_cluster_state_dir().resolve()
+    for _k in ("MC_SERVER_PROFILE", "MC_BASE_STATE_DIR", "MC_AGENT_PINNED_PROFILE", "MC_CLUSTER_STATE_DIR"):
         env.pop(_k, None)
+    if _st_dir.parent.name == "profiles":
+        env["MC_BASE_STATE_DIR"] = str(_st_dir.parent.parent)
+        env["MC_SERVER_PROFILE"] = _st_dir.name
+    else:
+        env["MC_CLUSTER_STATE_DIR"] = str(_st_dir)
     kwargs: dict[str, Any] = {
         "cwd": str(repo_root),
         "env": env,
@@ -1107,9 +1112,14 @@ def _default_spawn_idle_stop(cfg: dict[str, Any]) -> tuple[bool, str]:
     env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
     env.setdefault("PYTHONPATH", str(repo_root))
     from utils.cluster_state import get_cluster_state_dir
-    env["MC_CLUSTER_STATE_DIR"] = str(get_cluster_state_dir().resolve())
-    for _k in ("MC_SERVER_PROFILE", "MC_BASE_STATE_DIR", "MC_AGENT_PINNED_PROFILE"):
+    _st_dir = get_cluster_state_dir().resolve()
+    for _k in ("MC_SERVER_PROFILE", "MC_BASE_STATE_DIR", "MC_AGENT_PINNED_PROFILE", "MC_CLUSTER_STATE_DIR"):
         env.pop(_k, None)
+    if _st_dir.parent.name == "profiles":
+        env["MC_BASE_STATE_DIR"] = str(_st_dir.parent.parent)
+        env["MC_SERVER_PROFILE"] = _st_dir.name
+    else:
+        env["MC_CLUSTER_STATE_DIR"] = str(_st_dir)
     kwargs: dict[str, Any] = {
         "cwd": str(repo_root),
         "env": env,

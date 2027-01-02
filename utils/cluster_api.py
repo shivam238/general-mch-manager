@@ -868,6 +868,9 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 if revoked_id and revoked_id in cur_admins and cur_owner and sender != cur_owner:
                     _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can revoke another admin"}, code=403)
                     return True
+                if len(new_secret) > 256:
+                    _send_json(handler, {"ok": False, "msg": "new_secret exceeds maximum length"}, code=400)
+                    return True
                 cur_cfg["cluster_secret"] = new_secret
                 if revoked_id:
                     peers = dict(cur_cfg.get("peers") or {})
@@ -884,7 +887,7 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                     rev = list(cur_cfg.get("revoked_peers") or [])
                     if revoked_id not in rev:
                         rev.append(revoked_id)
-                    cur_cfg["revoked_peers"] = rev
+                    cur_cfg["revoked_peers"] = rev[-256:]
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "node_id": cfg["node_id"]})
             return True
@@ -918,6 +921,11 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 if not cur_owner and cur_admins and sender not in cur_admins:
                     _send_json(handler, {"ok": False, "msg": "Only a cluster admin can update admin roles"}, code=403)
                     return True
+                revoked_as = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
+                clean_admins = [a for a in clean_admins if a not in revoked_as]
+                if not clean_admins:
+                    _send_json(handler, {"ok": False, "msg": "admins cannot consist only of revoked members"}, code=400)
+                    return True
                 if cur_owner and cur_owner not in clean_admins:
                     clean_admins.insert(0, cur_owner)
                 if not cur_owner and req_owner:
@@ -930,7 +938,10 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                         if owner_check == str(cur_cfg.get("node_id") or "").strip()
                         else str(((cur_cfg.get("peers") or {}).get(owner_check) or {}).get("public_key") or "").strip()
                     )
-                    min_rev = int(((cur_cfg.get("signed_policy") or {}) if isinstance(cur_cfg.get("signed_policy"), dict) else {}).get("policy_revision") or 0)
+                    min_rev = max(
+                        int(cur_cfg.get("last_policy_revision") or 0),
+                        int(((cur_cfg.get("signed_policy") or {}) if isinstance(cur_cfg.get("signed_policy"), dict) else {}).get("policy_revision") or 0),
+                    )
                     ok_pol, msg_pol = verify_permission_policy(
                         signed_pol,
                         expected_cluster_id=str(cur_cfg.get("cluster_id") or "").strip(),
@@ -947,7 +958,8 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                     cur_cfg["signed_policy"] = dict(signed_pol)
                     cur_cfg["admins"] = pol_admins or clean_admins
                     if isinstance(signed_pol.get("member_permissions"), dict):
-                        cur_cfg["member_permissions"] = signed_pol["member_permissions"]
+                        from utils.cluster_state import normalize_member_permissions
+                        cur_cfg["member_permissions"] = normalize_member_permissions(signed_pol["member_permissions"])
                     if "console_mode" in signed_pol:
                         cur_cfg["console_mode"] = str(signed_pol.get("console_mode") or "").strip().lower()
                     if isinstance(signed_pol.get("console_allowlist"), list):
@@ -1021,15 +1033,15 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
-                revoked_ps = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
-                if target_id in revoked_ps:
-                    _send_json(handler, {"ok": False, "msg": "Cannot modify permissions of a revoked peer"}, code=403)
-                    return True
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
                 cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender, require_pinned=bool(cur_owner or cur_admins))
                 if not ok_ed:
                     _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
+                    return True
+                revoked_ps = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
+                if target_id in revoked_ps:
+                    _send_json(handler, {"ok": False, "msg": "Cannot modify permissions of a revoked peer"}, code=403)
                     return True
                 if (cur_owner or cur_admins) and sender != cur_owner and sender not in cur_admins:
                     _send_json(handler, {"ok": False, "msg": "Only a cluster admin can update member permissions"}, code=403)
@@ -1040,9 +1052,17 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 if target_id in cur_admins and cur_owner and sender != cur_owner:
                     _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can manage admin permissions"}, code=403)
                     return True
-                cur_all = cur_cfg.get("member_permissions") if isinstance(cur_cfg.get("member_permissions"), dict) else {}
-                cur_all[target_id] = {str(k): bool(v) for k, v in raw_perms.items()}
+                from utils.cluster_state import normalize_member_permissions
+                _allowed_pkeys = {"can_host", "can_kick", "can_invite", "can_recover", "can_cleanup"}
+                cur_all = normalize_member_permissions(cur_cfg.get("member_permissions"))
+                if target_id not in cur_all and len(cur_all) >= 128:
+                    _send_json(handler, {"ok": False, "msg": "member_permissions limit reached"}, code=400)
+                    return True
+                cur_all[target_id] = {str(k): bool(v) for k, v in raw_perms.items() if str(k) in _allowed_pkeys}
                 cur_cfg["member_permissions"] = cur_all
+                old_sp = cur_cfg.get("signed_policy")
+                if isinstance(old_sp, dict) and old_sp.get("policy_revision"):
+                    cur_cfg["last_policy_revision"] = max(int(cur_cfg.get("last_policy_revision") or 0), int(old_sp.get("policy_revision") or 0))
                 cur_cfg["signed_policy"] = {}
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "target_id": target_id})
@@ -1097,8 +1117,8 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                         return True
                 cur_admins_pj = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
                 cur_owner_pj = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins_pj[0] if cur_admins_pj else "")
-                if not reg_pk and in_pk and ((cur_owner_pj and joining_id == cur_owner_pj) or joining_id in cur_admins_pj):
-                    _send_json(handler, {"ok": False, "msg": "Cannot register an unpinned key for existing owner/admin via peer-join"}, code=403)
+                if not reg_pk and ((cur_owner_pj and joining_id == cur_owner_pj) or joining_id in cur_admins_pj):
+                    _send_json(handler, {"ok": False, "msg": "Cannot register or update unpinned owner/admin via peer-join"}, code=403)
                     return True
                 revoked = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
                 if joining_id in revoked:
@@ -1136,13 +1156,16 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 if not ok_ed:
                     _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
                     return True
+                owner_now_pl = effective_cluster_owner(cur_cfg)
+                if owner_now_pl and leaving_id == owner_now_pl:
+                    _send_json(handler, {"ok": False, "msg": f"Cannot leave as Cluster Owner ('{owner_now_pl}'); transfer ownership first"}, code=403)
+                    return True
                 peers = dict(cur_cfg.get("peers") or {})
                 existed = leaving_id in peers
                 peers.pop(leaving_id, None)
                 cur_cfg["peers"] = peers
-                if leaving_id != effective_cluster_owner(cur_cfg):
-                    cur_admins = [a for a in normalize_admins_list(cur_cfg.get("admins")) if a != leaving_id]
-                    cur_cfg["admins"] = cur_admins
+                cur_admins = [a for a in normalize_admins_list(cur_cfg.get("admins")) if a != leaving_id]
+                cur_cfg["admins"] = cur_admins
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "removed": leaving_id, "existed": existed})
             return True
@@ -1157,6 +1180,14 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
             except ValueError as e:
                 _send_json(handler, {"ok": False, "msg": str(e)}, code=400)
                 return True
+            sender_sf = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
+            with cluster_mutex(timeout_seconds=10.0):
+                own_sf = load_ownership(cfg)
+                tstate_sf = str(own_sf.get("transfer_state") or "idle")
+                pend_sf = str(own_sf.get("pending_new_owner") or "").strip()
+                if tstate_sf not in ("preparing", "transferring") or (pend_sf and sender_sf and pend_sf != sender_sf):
+                    _send_json(handler, {"ok": False, "msg": "No active handover authorization for sync/file"}, code=403)
+                    return True
 
             rt = inspect_minecraft_runtime(
                 cfg["server_dir"],

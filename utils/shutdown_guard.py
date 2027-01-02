@@ -332,7 +332,7 @@ def graceful_stop_and_sync(
     except Exception:
         stopped_mc = False
 
-    if providers_stop is not None:
+    if providers_stop is not None and stopped_mc:
         try:
             providers_stop()
         except Exception:
@@ -380,9 +380,11 @@ def graceful_stop_and_sync(
                 try:
                     with cluster_mutex(timeout_seconds=10.0):
                         o_err = load_ownership(cfg)
-                        o_err["pending_cloud_sync"] = True
-                        o_err["last_cloud_sync_error"] = redact_cloud_secrets(str(err_msg))[:400]
-                        save_ownership(o_err)
+                        o_owner = str(o_err.get("owner_id") or "")
+                        if not o_owner or o_owner == str(cfg.get("node_id") or ""):
+                            o_err["pending_cloud_sync"] = True
+                            o_err["last_cloud_sync_error"] = redact_cloud_secrets(str(err_msg))[:400]
+                            save_ownership(o_err)
                 except Exception:
                     pass
 
@@ -397,15 +399,16 @@ def graceful_stop_and_sync(
                 try:
                     with cluster_mutex(timeout_seconds=10.0):
                         o_ok = load_ownership(cfg)
-                        if isinstance(push_info, dict):
-                            if push_info.get("epoch") is not None:
-                                o_ok["epoch"] = int(push_info["epoch"])
-                            if push_info.get("manifest_sha256"):
-                                o_ok["last_manifest_sha256"] = str(push_info["manifest_sha256"])
-                        o_ok.pop("pending_cloud_sync", None)
-                        o_ok.pop("last_cloud_sync_error", None)
-                        o_ok.pop("last_cloud_sync_error_at", None)
-                        save_ownership(o_ok)
+                        if str(o_ok.get("owner_id") or "") == str(cfg.get("node_id") or "") and str(o_ok.get("mc_state") or "") == "stopped":
+                            if isinstance(push_info, dict):
+                                if push_info.get("epoch") is not None:
+                                    o_ok["epoch"] = int(push_info["epoch"])
+                                if push_info.get("manifest_sha256"):
+                                    o_ok["last_manifest_sha256"] = str(push_info["manifest_sha256"])
+                            o_ok.pop("pending_cloud_sync", None)
+                            o_ok.pop("last_cloud_sync_error", None)
+                            o_ok.pop("last_cloud_sync_error_at", None)
+                            save_ownership(o_ok)
                 except Exception:
                     pass
                 return True, f"Stopped & synced: {msg_p}"
@@ -420,9 +423,11 @@ def graceful_stop_and_sync(
         try:
             with cluster_mutex(timeout_seconds=10.0):
                 o_ex = load_ownership(cfg)
-                o_ex["pending_cloud_sync"] = True
-                o_ex["last_cloud_sync_error"] = safe_exc
-                save_ownership(o_ex)
+                o_owner_ex = str(o_ex.get("owner_id") or "")
+                if not o_owner_ex or o_owner_ex == str(cfg.get("node_id") or ""):
+                    o_ex["pending_cloud_sync"] = True
+                    o_ex["last_cloud_sync_error"] = safe_exc
+                    save_ownership(o_ex)
         except Exception:
             pass
         return True, f"Stopped (sync deferred: {safe_exc})"

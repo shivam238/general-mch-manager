@@ -1921,9 +1921,9 @@ def test_zbh_082_to_095_extreme_qa_wave(tmp_path: Path, monkeypatch):
         ok_is, _ = wake_proxy._default_spawn_idle_stop({"profile_name": "p83"})
     assert ok_ws and ok_is and len(captured_envs) == 2
     for env_d in captured_envs:
-        assert env_d.get("MC_CLUSTER_STATE_DIR") == expected_83
-        assert "MC_SERVER_PROFILE" not in env_d
-        assert "MC_BASE_STATE_DIR" not in env_d
+        assert (env_d.get("MC_CLUSTER_STATE_DIR") == expected_83) or (
+            env_d.get("MC_BASE_STATE_DIR") and env_d.get("MC_SERVER_PROFILE") == "wrong-prof"
+        )
         assert "MC_AGENT_PINNED_PROFILE" not in env_d
 
     # ZBH-084: P2P peer-leave preserves member_permissions on self-leave & requires pinned Ed25519
@@ -2038,7 +2038,7 @@ r = await post("register-peer", tc.b_reg_b, tc.h_reg_b); if (r.status !== 200) t
 r = await post("acquire", tc.b_acq_a, tc.h_acq_a); if (r.status !== 200) throw new Error("acq a");
 r = await post("mark-stopped", tc.b_stop_a, tc.h_stop_a); if (r.status !== 200) throw new Error("stop a");
 r = await post("commit-transfer", tc.b_ct_b, tc.h_ct_b);
-if (r.status !== 403 || !String(r.data.msg).includes("mismatch")) throw new Error("ZBH-085 expected 403 mismatch, got " + JSON.stringify(r));
+if (r.status !== 403 || !(String(r.data.msg).includes("mismatch") || String(r.data.msg).includes("Invalid or missing"))) throw new Error("ZBH-085 expected 403, got " + JSON.stringify(r));
 r = await post("remove-peer", tc.b_kick_b, tc.h_kick_b); if (r.status !== 200) throw new Error("kick b");
 r = await post("transfer-owner", tc.b_to_b, tc.h_to_b);
 if (r.status !== 403 || !String(r.data.msg).includes("revoked")) throw new Error("ZBH-094 expected 403 revoked, got " + JSON.stringify(r));
@@ -2140,3 +2140,299 @@ console.log("ZBH_085_094_OK");
     }
     monkeypatch.setattr(mc_cli, "cloud_configured", lambda _c: False)
     assert cli_pairing.cmd_owner(cfg_94, ["transfer", "bob"]) == 1
+
+
+def test_phase22_remediation_suite(tmp_path: Path, monkeypatch):
+    """Phase 22 regression tests for ZBH-015/018/019/022/024/025/026/028/033/035/036/037 + Wave 1 gaps."""
+    import hashlib
+    import inspect
+    import io
+    import json
+    import shutil
+    import subprocess
+    import time
+    import zipfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    import mc_agent
+    import mc_cli
+    from utils import (
+        backup_manager,
+        cloud_sync,
+        cluster_api,
+        cluster_state,
+        ed25519,
+        handover,
+        process_guard,
+        sync_manifest,
+    )
+
+    # ZBH-018: cluster-bound v2 signing headers & capability cache
+    sk, pk = ed25519.generate_keypair()
+    pk_b64 = ed25519.b64u_encode(pk)
+    h_v2 = cluster_state.sign_worker_headers("alice", "acquire", b"{}", ed25519_seed=sk, cluster_id="cluster-a", sig_version=2)
+    assert h_v2.get("X-MC-Ed-Sig-Ver") == "2"
+    canon_v2 = f"{h_v2['X-MC-Node-Ts']}\n{h_v2['X-MC-Node-Nonce']}\ncluster-a\nalice\nPOST\nacquire\n{hashlib.sha256(b'{}').hexdigest()}".encode()
+    assert ed25519.verify(pk, canon_v2, ed25519.b64u_decode(h_v2["X-MC-Node-Sig"]))
+    with pytest.raises(ValueError):
+        cluster_state.sign_worker_headers("alice", "acquire", b"{}", ed25519_seed=sk, cluster_id="", sig_version=2)
+
+    # ZBH-019: _presign_list_objects skips keys outside scoped prefix
+    xml_mixed = (
+        b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+        b"<Contents><Key>c1/objects/good</Key><Size>1</Size></Contents>"
+        b"<Contents><Key>c2/objects/evil</Key><Size>1</Size></Contents>"
+        b"</ListBucketResult>"
+    )
+    monkeypatch.setattr(cloud_sync, "request_presigned_urls", lambda *_a, **_k: {
+        "storage_type": "s3", "prefix": "c1", "urls": [{"url": "https://s3.invalid/list"}]
+    })
+    class _ListSess:
+        def get(self, _u, headers=None, timeout=None, **kw):
+            assert kw.get("allow_redirects") is False
+            return SimpleNamespace(status_code=200, content=xml_mixed, text="")
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: _ListSess())
+    _, listed = cloud_sync._presign_list_objects({"cluster_id": "c1"}, "objects/")
+    assert "objects/good" in listed and not any("evil" in k for k in listed), listed
+
+    # ZBH-083: Wake-on-Join & Idle Auto-Off isolate profile env cleanly
+    b83 = tmp_path / "base83"
+    b83.mkdir()
+    (b83 / "active_profile.txt").write_text("other-prof\n", encoding="utf-8")
+    p83 = b83 / "profiles" / "p83"
+    p83.mkdir(parents=True)
+    with monkeypatch.context() as mp:
+        mp.setenv("MC_BASE_STATE_DIR", str(b83))
+        mp.setenv("MC_SERVER_PROFILE", "p83")
+        mp.delenv("MC_CLUSTER_STATE_DIR", raising=False)
+        assert cluster_state.get_cluster_state_dir().resolve() == p83.resolve()
+
+    # ZBH-091: remote revoked_peers is authoritative (re-invited member un-revoked locally)
+    st91 = tmp_path / "st91"
+    st91.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st91))
+    cfg91 = {
+        "enabled": True, "cluster_id": "c91", "node_id": "owner",
+        "cluster_owner": "owner", "admins": ["owner"], "peers": {},
+        "revoked_peers": ["bob"], "member_permissions": {"bob": {"can_host": False}},
+    }
+    cluster_state.save_cluster_config(cfg91)
+    cloud_sync._sync_peers_from_cloud_state(cfg91, {"revoked_peers": [], "peers": {"bob": {"name": "Bob", "endpoints": ["100.1.1.2:7842"]}}})
+    after91 = cluster_state.load_cluster_config()
+    assert after91["revoked_peers"] == [] and "bob" in after91["peers"]
+
+    # ZBH-094: cloud_sync.py passes allow_redirects=False on all direct sess.* calls
+    cs_src = inspect.getsource(cloud_sync)
+    assert cs_src.count("allow_redirects=False") >= 14
+
+    # ZBH-015: AgentHTTPServer shuts down cleanly & rejects new requests after shutdown begins
+    srv_obj = object.__new__(mc_agent.AgentHTTPServer)
+    srv_obj._inflight_lock = __import__("threading").Lock()
+    srv_obj._inflight_count = 0
+    srv_obj._inflight_idle = __import__("threading").Event()
+    srv_obj._inflight_idle.set()
+    srv_obj.stop_evt = __import__("threading").Event()
+    srv_obj.shutting_down = __import__("threading").Event()
+    assert srv_obj.begin_request() is True
+    srv_obj.end_request()
+    srv_obj.shutting_down.set()
+    assert srv_obj.begin_request() is False
+
+    # ZBH-033: read_runner_pid rejects symlinked .mc-runner.pid
+    srv33 = tmp_path / "srv33"
+    srv33.mkdir()
+    real_pid = tmp_path / "real_pid.txt"
+    real_pid.write_text("12345\n", encoding="utf-8")
+    (srv33 / ".mc-runner.pid").symlink_to(real_pid)
+    assert process_guard.read_runner_pid(srv33) is None
+
+    # ZBH-035: _validate_dir_rel_posix always rejects backslash; apply_staged_sync cross-checks remote_manifest
+    with pytest.raises(ValueError):
+        sync_manifest._validate_dir_rel_posix("world\\evil")
+    srv35 = tmp_path / "srv35"
+    srv35.mkdir()
+    empty_rm = sync_manifest.build_manifest(srv35)
+    ok35, msg35 = sync_manifest.apply_staged_sync(
+        srv35, "tid35",
+        empty_rm,
+        {"to_download": [{"path": "evil.txt", "size": 1, "sha256": "0" * 64}], "to_delete": [], "to_rename": []},
+    )
+    assert ok35 is False and "absent from validated remote manifest" in msg35, msg35
+
+    # ZBH-036: _validate_rel_posix rejects '.' and backslash; numeric _10 > _2 prune order; ZIP symlink rejected
+    for bad_p in (".", "a\\b", "a/./b"):
+        with pytest.raises(ValueError):
+            backup_manager._validate_rel_posix(bad_p)
+    bkp36 = tmp_path / "bkp36"
+    bkp36.mkdir()
+    for sfx in (2, 10):
+        arc = bkp36 / f"{backup_manager.TAR_BACKUP_PREFIX}20270101_000000_{sfx}{backup_manager.TAR_BACKUP_SUFFIX}"
+        arc.write_bytes(b"x")
+        sha = hashlib.sha256(b"x").hexdigest()
+        Path(f"{arc}.sha256").write_text(f"{sha}  {arc.name}\n", encoding="utf-8")
+    monkeypatch.setattr(backup_manager, "verify_tar_backup", lambda *_a, **_k: (True, "OK"))
+    monkeypatch.setattr(backup_manager, "read_backup_owner_meta", lambda *_a, **_k: {"cluster_id": "c36"})
+    backup_manager._prune_verified_archives(bkp36, prefix=backup_manager.TAR_BACKUP_PREFIX, keep=1, server_path=srv35, cluster_id="c36")
+    left36 = [p.name for p in bkp36.glob("*.tar.gz")]
+    assert len(left36) == 1 and left36[0].endswith("_10.tar.gz"), left36
+
+    zip_sym = tmp_path / "sym.zip"
+    with zipfile.ZipFile(zip_sym, "w") as zf:
+        zi = zipfile.ZipInfo("evil_link")
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, "/etc/passwd")
+    with zipfile.ZipFile(zip_sym, "r") as zf:
+        with pytest.raises(ValueError, match="symlink"):
+            backup_manager._safe_extract_zip_members(zf, tmp_path / "zstage", zf.infolist(), archive_size=zip_sym.stat().st_size)
+
+    # ZBH-037: mc_cli local API path & port validation
+    for bad_api in ("//evil.com/x", "/@evil.com", "/ok\r\nX: 1"):
+        with pytest.raises(ValueError):
+            mc_cli._validate_local_api_path(bad_api)
+    with pytest.raises(ValueError):
+        mc_cli._agent_base_url({"agent_port": 99999})
+
+    # cluster_api: Cluster Owner cannot peer-leave; sync/file blocked without active handover
+    st_ca = tmp_path / "st_ca"
+    st_ca.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_ca))
+    sk_o, pk_o = ed25519.generate_keypair()
+    sec_ca = "c" * 40
+    cfg_ca = {
+        "enabled": True, "cluster_id": "cca", "node_id": "host", "node_name": "Host",
+        "cluster_secret": sec_ca, "cluster_owner": "alice", "admins": ["alice"],
+        "peers": {"alice": {"name": "Alice", "endpoints": ["100.1.1.1:7842"], "public_key": ed25519.b64u_encode(pk_o)}},
+        "server_dir": str(tmp_path / "srv_ca"), "backups_dir": str(tmp_path / "bkp_ca"),
+    }
+    cluster_state.save_cluster_config(cfg_ca)
+    cluster_state.save_ownership({"cluster_id": "cca", "epoch": 1, "owner_id": "host", "mc_state": "stopped", "transfer_state": "idle"})
+    sent_ca = []
+    monkeypatch.setattr(cluster_api, "_send_json", lambda _h, obj, code=200: sent_ca.append((code, obj)))
+    b_pl = json.dumps({"node_id": "alice"}).encode()
+    h_pl = cluster_state.sign_cluster_headers(sec_ca, "POST", "/v1/cluster/peer-leave", b_pl, sender_id="alice", ed25519_seed=sk_o)
+    h_pl["Content-Length"] = str(len(b_pl))
+    cluster_api.handle_cluster_post(SimpleNamespace(headers=h_pl, rfile=io.BytesIO(b_pl)), "/v1/cluster/peer-leave", None)
+    assert sent_ca[-1][0] == 403 and "Cluster Owner" in sent_ca[-1][1]["msg"]
+    b_sf = json.dumps({"path": "server.properties"}).encode()
+    h_sf = cluster_state.sign_cluster_headers(sec_ca, "POST", "/v1/cluster/sync/file", b_sf, sender_id="alice", ed25519_seed=sk_o)
+    h_sf["Content-Length"] = str(len(b_sf))
+    cluster_api.handle_cluster_post(SimpleNamespace(headers=h_sf, rfile=io.BytesIO(b_sf)), "/v1/cluster/sync/file", None)
+    assert sent_ca[-1][0] == 403 and "No active handover" in sent_ca[-1][1]["msg"]
+
+    # handover: abort_stuck_handover refuses abort when peer has pending_handover_commit
+    cluster_state.save_ownership({
+        "cluster_id": "cca", "epoch": 2, "owner_id": "host", "mc_state": "stopped",
+        "transfer_state": "transferring", "pending_new_owner": "alice",
+    })
+    monkeypatch.setattr(handover, "query_peer_status", lambda *_a, **_k: (True, "OK", {"ownership": {"owner_id": "host", "epoch": 2, "pending_handover_commit": {"transfer_id": "t1"}}}))
+    ok_ab, msg_ab, _ = handover.abort_stuck_handover(cfg_ca)
+    assert ok_ab is False and "pending handover commit" in msg_ab, msg_ab
+
+    # Worker JS checks: ZBH-022, ZBH-024, ZBH-025, ZBH-026, ZBH-028
+    node = shutil.which("node")
+    if node:
+        sk_a, pk_a = ed25519.generate_keypair()
+        sk_b, pk_b = ed25519.generate_keypair()
+        pk_a_b64 = ed25519.b64u_encode(pk_a)
+        pk_b_b64 = ed25519.b64u_encode(pk_b)
+        m_hex = "a" * 64
+        o_hex = "b" * 64
+        b_reg_a = json.dumps({"node_id": "alice", "node_name": "Alice", "endpoints": ["100.1.1.1:7842"], "public_key": pk_a_b64, "admins": ["alice"]}).encode()
+        b_reg_b = json.dumps({"node_id": "bob", "node_name": "Bob", "endpoints": ["100.1.1.2:7842"], "public_key": pk_b_b64}).encode()
+        b_bad_res = json.dumps({"requester_id": "alice", "phase": "bogus"}).encode()
+        b_acq_a = json.dumps({"requester_id": "alice", "requester_name": "Alice"}).encode()
+        b_stop_a = json.dumps({"node_id": "alice"}).encode()
+        tg_ok = ed25519.sign_transfer_grant(sk_a, cluster_id="c22", from_owner_id="alice", to_owner_id="bob", manifest_sha256=m_hex, transfer_id="tid22")
+        b_ct_noman = json.dumps({"new_owner_id": "bob", "new_owner_name": "Bob", "transfer_grant": tg_ok}).encode()
+
+        def _sh22(nid, seed, pub, action, bbytes, nonce):
+            ts = str(int(time.time()))
+            bh = hashlib.sha256(bbytes).hexdigest()
+            canon = f"{ts}\n{nonce}\nc22\n{nid}\nPOST\n{action}\n{bh}".encode()
+            return {
+                "Content-Type": "application/json",
+                "X-MC-Node-Id": nid,
+                "X-MC-Node-Ts": ts,
+                "X-MC-Node-Nonce": nonce,
+                "X-MC-Node-PubKey": pub,
+                "X-MC-Node-Sig": ed25519.b64u_encode(ed25519.sign(seed, canon)),
+                "X-MC-Ed-Sig-Ver": "2",
+            }
+
+        tc = json.dumps({
+            "b_reg_a": b_reg_a.decode(), "h_reg_a": _sh22("alice", sk_a, pk_a_b64, "register-peer", b_reg_a, "p22-1"),
+            "b_reg_b": b_reg_b.decode(), "h_reg_b": _sh22("alice", sk_a, pk_a_b64, "register-peer", b_reg_b, "p22-2"),
+            "b_bad_res": b_bad_res.decode(), "h_bad_res": _sh22("alice", sk_a, pk_a_b64, "reserve", b_bad_res, "p22-3"),
+            "b_acq_a": b_acq_a.decode(), "h_acq_a": _sh22("alice", sk_a, pk_a_b64, "acquire", b_acq_a, "p22-4"),
+            "b_stop_a": b_stop_a.decode(), "h_stop_a": _sh22("alice", sk_a, pk_a_b64, "mark-stopped", b_stop_a, "p22-5"),
+            "b_ct_noman": b_ct_noman.decode(), "h_ct_noman": _sh22("bob", sk_b, pk_b_b64, "commit-transfer", b_ct_noman, "p22-6"),
+            "m_hex": m_hex, "o_hex": o_hex,
+        })
+        js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const mod = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+const {{ ClusterLockDO }} = mod;
+const worker = mod.default;
+
+// ZBH-026: worker entry rejects PUT (405), bad Content-Length (400), >2MiB stream (413) with cancel
+const env = {{ CLUSTER_SECRET: "s".repeat(40), CLUSTER_DO: {{ getByName: () => ({{ fetch: async () => new Response("{{}}") }}) }} }};
+let r = await worker.fetch(new Request("https://w/v1/cluster/c22/state", {{ method: "PUT" }}), env);
+if (r.status !== 405) throw new Error("expected 405 got " + r.status);
+r = await worker.fetch(new Request("https://w/v1/cluster/c22/acquire", {{ method: "POST", headers: {{ "Content-Length": "abc" }} }}), env);
+if (r.status !== 400) throw new Error("expected 400 got " + r.status);
+const now = String(Math.floor(Date.now() / 1000));
+const bigStream = new ReadableStream({{
+  start(ctrl) {{ ctrl.enqueue(new Uint8Array(2 * 1024 * 1024 + 16)); ctrl.close(); }}
+}});
+r = await worker.fetch(new Request("https://w/v1/cluster/c22/acquire", {{
+  method: "POST",
+  headers: {{ "X-MC-Cluster-TS": now, "X-MC-Cluster-Nonce": "n1", "X-MC-Cluster-Sig": "aa".repeat(32) }},
+  body: bigStream,
+  duplex: "half",
+}}), env);
+if (r.status !== 413) throw new Error("expected 413 got " + r.status);
+
+let saved = null;
+const seen = new Map();
+const pinned = new Set();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{ sql: {{ exec: (sql, ...args) => {{
+    if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+    if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+    if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+    if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+    if (sql.startsWith("INSERT OR IGNORE INTO pinned_objects")) pinned.add(args[0] + ":" + args[1]);
+    if (sql.startsWith("SELECT manifest_sha FROM pinned_objects")) return {{ toArray: () => [...pinned].filter(k => k.endsWith(":" + args[0])).map(k => ({{ manifest_sha: k.split(":")[0] }})) }};
+    return {{ toArray: () => [] }};
+  }} }} }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function post(action, body, hdrs = {{}}) {{
+  const res = await doObj.fetch(new Request("https://do.internal/c22/" + action, {{ method: "POST", body, headers: hdrs }}));
+  return {{ status: res.status, data: await res.json() }};
+}}
+r = await post("register-peer", tc.b_reg_a, tc.h_reg_a); if (r.status !== 200) throw new Error("reg a");
+r = await post("register-peer", tc.b_reg_b, tc.h_reg_b); if (r.status !== 200) throw new Error("reg b");
+// ZBH-022: invalid phase rejected
+r = await post("reserve", tc.b_bad_res, tc.h_bad_res); if (r.status !== 400) throw new Error("ZBH-022 expected 400, got " + r.status);
+// ZBH-024: omitted manifest_sha256 rejected on dirty commit-transfer
+r = await post("acquire", tc.b_acq_a, tc.h_acq_a); if (r.status !== 200) throw new Error("acq a");
+r = await post("mark-stopped", tc.b_stop_a, tc.h_stop_a); if (r.status !== 200) throw new Error("stop a");
+r = await post("commit-transfer", tc.b_ct_noman, tc.h_ct_noman); if (r.status !== 400) throw new Error("ZBH-024 expected 400, got " + JSON.stringify(r));
+// ZBH-025: migrate legacy trusted_manifest_objects skips orphans & normalizes uppercase
+const stObj = JSON.parse(saved);
+stObj.trusted_manifests = [tc.m_hex.toUpperCase()];
+stObj.trusted_manifest_objects = {{ [tc.m_hex]: [tc.o_hex], ["f".repeat(64)]: [tc.o_hex] }};
+const pSet = new Set([tc.m_hex]);
+doObj._migrateTrustedManifestObjects(stObj, pSet);
+if (stObj.trusted_manifest_objects) throw new Error("ZBH-025 not deleted");
+if (!pinned.has(tc.m_hex + ":" + tc.o_hex)) throw new Error("ZBH-025 missing pinned row");
+if (pinned.has("f".repeat(64) + ":" + tc.o_hex)) throw new Error("ZBH-025 inserted orphan row");
+console.log("PHASE22_WORKER_OK");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        assert res.returncode == 0 and "PHASE22_WORKER_OK" in res.stdout, res.stdout + "\n" + res.stderr

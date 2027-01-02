@@ -34,7 +34,7 @@ while (( $# > 0 )); do
     esac
 done
 
-if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ || "$BRANCH" == *".."* || "$BRANCH" == -* ]]; then
+if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ || "$BRANCH" == *".."* || "$BRANCH" == *"//"* || "$BRANCH" == -* || "$BRANCH" == /* || "$BRANCH" == */ || "$BRANCH" == *.lock ]]; then
     echo "[FAIL] Invalid branch name: $BRANCH" >&2
     exit 2
 fi

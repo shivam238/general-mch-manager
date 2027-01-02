@@ -196,7 +196,10 @@ from utils.tui import (
 
 
 def _agent_base_url(cfg: dict[str, Any]) -> str:
-    return f"http://127.0.0.1:{int(cfg.get('agent_port') or 7842)}"
+    port = int(cfg.get("agent_port") or 7842)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid agent_port: {port}")
+    return f"http://127.0.0.1:{port}"
 
 
 def _ping_agent(port: int) -> tuple[bool, dict[str, Any]]:
@@ -298,10 +301,29 @@ def _local_headers(token: str | None = None) -> dict[str, str]:
     return {LOCAL_TOKEN_HEADER: token or get_or_create_local_token()}
 
 
+def _validate_local_api_path(path: str) -> str:
+    p = str(path or "")
+    if not p.startswith("/") or p.startswith("//") or "@" in p or "\r" in p or "\n" in p:
+        raise ValueError(f"Invalid local agent API path: {p!r}")
+    return p
+
+
+def _wait_for_agent_stop(cfg: dict[str, Any], timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    while time.monotonic() < deadline:
+        if not _agent_alive(cfg):
+            return True
+        time.sleep(0.1)
+    return not _agent_alive(cfg)
+
+
 def _local_get(cfg: dict[str, Any], path: str, timeout: float = 5.0, token: str | None = None) -> tuple[int, dict[str, Any]]:
     if requests is None:
         raise RuntimeError("Python 'requests' library is required")
-    r = requests.get(f"{_agent_base_url(cfg)}{path}", headers=_local_headers(token), timeout=timeout)
+    safe_path = _validate_local_api_path(path)
+    with requests.Session() as sess:
+        sess.trust_env = False
+        r = sess.get(f"{_agent_base_url(cfg)}{safe_path}", headers=_local_headers(token), timeout=timeout, allow_redirects=False)
     try:
         data = r.json()
     except Exception:
@@ -318,7 +340,10 @@ def _local_post(
 ) -> tuple[int, dict[str, Any]]:
     if requests is None:
         raise RuntimeError("Python 'requests' library is required")
-    r = requests.post(f"{_agent_base_url(cfg)}{path}", json=(body or {}), headers=_local_headers(token), timeout=timeout)
+    safe_path = _validate_local_api_path(path)
+    with requests.Session() as sess:
+        sess.trust_env = False
+        r = sess.post(f"{_agent_base_url(cfg)}{safe_path}", json=(body or {}), headers=_local_headers(token), timeout=timeout, allow_redirects=False)
     try:
         data = r.json()
     except Exception:
@@ -509,8 +534,10 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         if _agent_alive(cfg):
             try:
                 _local_post(cfg, "/v1/local/agent-shutdown", timeout=5.0)
-                time.sleep(0.3)
-                ensure_local_agent(cfg)
+                if not _wait_for_agent_stop(cfg, timeout=5.0):
+                    print("[WARN] Previous agent did not stop cleanly; restart it manually with 'mcserver agent restart'.", file=sys.stderr)
+                else:
+                    ensure_local_agent(cfg)
             except Exception:
                 pass
         return 0
@@ -737,7 +764,10 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             en = bool(cfg.get("idle_shutdown_enabled", True))
             mins = clamp_idle_minutes(cfg.get("idle_shutdown_minutes"))
             if _agent_alive(cfg):
-                code_i, data_i = _local_get(cfg, "/v1/local/idle/status", timeout=4.0)
+                try:
+                    code_i, data_i = _local_get(cfg, "/v1/local/idle/status", timeout=4.0)
+                except Exception:
+                    code_i, data_i = 0, {}
                 if code_i == 200 and data_i.get("ok"):
                     print(f"Idle Auto-Off: {'ENABLED' if en else 'DISABLED'} ({mins} min threshold)")
                     if en and data_i.get("last_players") == 0 and int(data_i.get("empty_seconds") or 0) > 0:
@@ -847,9 +877,9 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
                 print(f"[FAIL] Could not stop agent: {exc}", file=sys.stderr)
                 return 1
             if code_s == 200 and data_s.get("ok"):
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline and _agent_alive(cfg):
-                    time.sleep(0.1)
+                if not _wait_for_agent_stop(cfg, timeout=5.0):
+                    print(f"[FAIL] MC Host Agent did not stop within 5s (port {cfg.get('agent_port', 7842)})", file=sys.stderr)
+                    return 1
                 print(f"[ OK ] MC Host Agent stopped (port {cfg.get('agent_port', 7842)})")
                 return 0
             print(f"[FAIL] {data_s.get('msg') or f'HTTP {code_s}'}", file=sys.stderr)

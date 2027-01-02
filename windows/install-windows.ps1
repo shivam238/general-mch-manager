@@ -452,6 +452,8 @@ if (-not $playitFound -and -not $SkipPlayit) {
         Invoke-WebRequest -Uri $playitUrl -OutFile $localPlayitTmp -UseBasicParsing -TimeoutSec 60
         if ((Test-Path -LiteralPath $localPlayitTmp) -and ((Get-Item -LiteralPath $localPlayitTmp).Length -gt 0)) {
             Move-Item -LiteralPath $localPlayitTmp -Destination $localPlayit -Force
+        } else {
+            Remove-Item -LiteralPath $localPlayitTmp -Force -ErrorAction SilentlyContinue
         }
         if (Test-Path -LiteralPath $localPlayit) {
             $playitFound = $true
@@ -504,7 +506,7 @@ if ($resolvedRepoRoot -ieq $resolvedRepoLink) {
     if (Test-Path -LiteralPath $repoBak) { Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Force -Path $repoNew | Out-Null
     Get-ChildItem -LiteralPath $repoRoot -Force | Where-Object { $_.Name -ne '.git' } | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $repoNew -Recurse -Force
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $repoNew $_.Name) -Recurse -Force
     }
     if (-not (Test-Path -LiteralPath (Join-Path $repoNew 'mc_cli.py'))) {
         Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue

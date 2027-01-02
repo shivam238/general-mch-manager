@@ -836,7 +836,8 @@ def test_presign_pull_and_push_refresh_expired_403_urls(monkeypatch, tmp_path):
             yield self._body
 
     class _FakeSess:
-        def get(self, url, stream=True, timeout=300.0):
+        def get(self, url, stream=True, timeout=300.0, **kwargs):
+            assert kwargs.get("allow_redirects") is False
             if "manifests/" in url:
                 return _FakeResp(200, json_obj=manifest_obj)
             obj_get_attempts.append(url)
@@ -947,7 +948,8 @@ def test_presign_cleanup_refreshes_expired_403_delete_urls(monkeypatch, tmp_path
             return active_manifest
 
     class _FakeSess:
-        def get(self, _url, timeout=30.0):
+        def get(self, _url, timeout=30.0, **kwargs):
+            assert kwargs.get("allow_redirects") is False
             return _FakeResp()
 
     del_url_batches = []

@@ -379,7 +379,8 @@ def _query_minecraft_srv_record(host: str, timeout: float = 0.8) -> tuple[int | 
             return None, ""
         wire_parts.append(bytes([len(enc)]) + enc)
     wire_name = b"".join(wire_parts) + b"\x00"
-    txid = random.randint(1, 0xFFFF)
+    import secrets as _secrets
+    txid = 1 + _secrets.randbelow(0xFFFF)
     pkt = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0) + wire_name + struct.pack("!HH", 33, 1)
 
     for ns in _dns_nameservers():

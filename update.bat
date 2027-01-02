@@ -65,7 +65,7 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         default          { $installArgs.Add($tok) }
     }
 }
-if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.StartsWith('-')) {
+if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.Contains('//') -or $branch.StartsWith('-') -or $branch.StartsWith('/') -or $branch.EndsWith('/') -or $branch.EndsWith('.lock')) {
     Write-Err "Invalid branch name: $branch"
     exit 1
 }
@@ -96,7 +96,7 @@ if (-not $alreadyInstalled -and -not $isAdmin -and -not $noElevate -and [Environ
     $ans = Read-Host 'Run first-time Windows setup as Administrator? [Y/n] (recommended for Firewall, Tailscale & clock sync)'
     if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Yy]') {
         try {
-            if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.StartsWith('-')) { Write-Err "Invalid branch name: $branch"; exit 1 }
+            if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.Contains('//') -or $branch.StartsWith('-') -or $branch.StartsWith('/') -or $branch.EndsWith('/') -or $branch.EndsWith('.lock')) { Write-Err "Invalid branch name: $branch"; exit 1 }
             $safeElevArgs = New-Object System.Collections.Generic.List[string]
             $safeElevArgs.Add('--no-elevate')
             if ($branch -ne 'main') { $safeElevArgs.Add('--branch'); $safeElevArgs.Add($branch) }
@@ -226,7 +226,7 @@ try {
             Write-Step "Using local source directory: $sourceOverride"
             $stagedSrc = Join-Path $tmpStage 'src'
             New-Item -ItemType Directory -Force -Path $stagedSrc | Out-Null
-            Copy-Item -Path (Join-Path $sourceOverride '*') -Destination $stagedSrc -Recurse -Force
+            Get-ChildItem -LiteralPath $sourceOverride -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagedSrc $_.Name) -Recurse -Force }
         } elseif (Test-Path -LiteralPath $sourceOverride -PathType Leaf) {
             Write-Step "Extracting local archive: $sourceOverride"
             $extDir = Join-Path $tmpStage 'ext'
@@ -272,7 +272,7 @@ try {
         $extDir = Join-Path $tmpStage 'ext'
         Write-Step "Downloading latest '$branch' from GitHub (no git required)..."
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
-        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
         Write-Step 'Extracting package...'
         Expand-Archive -LiteralPath $zipPath -DestinationPath $extDir -Force
         if (Test-Path -LiteralPath (Join-Path $extDir 'mc_cli.py')) {
@@ -400,7 +400,7 @@ for t in targets:
     if ($normStaged -ne $normRepo) {
         Write-Step "Updating installed repo atomically at '$repoLink'..."
         if ((Test-Path -LiteralPath (Join-Path $repoLink '.git')) -and $hasGit -and -not $sourceOverride) {
-            if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.StartsWith('-')) {
+            if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.Contains('//') -or $branch.StartsWith('-') -or $branch.StartsWith('/') -or $branch.EndsWith('/') -or $branch.EndsWith('.lock')) {
                 throw "Invalid branch name: $branch"
             }
             $repoBak = "$repoLink.bak"

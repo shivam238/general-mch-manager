@@ -240,7 +240,12 @@ def test_real_agent_pentest_handover_race_and_restart_persistence(tmp_path: Path
         assert _http_req("GET", f"http://127.0.0.1:{p_a}/v1/local/wake/status", headers={"X-MC-Local-Token": tok, "Host": "evil.example"})[0] == 403
         assert _http_req("GET", f"http://127.0.0.1:{p_a}/v1/local/wake/status", headers={"X-MC-Local-Token": tok, "Origin": "https://evil.example"})[0] == 403
         assert _signed("/v1/cluster/sync/file", {"path": "server.properties"}, "viewer", sk_v)[0] == 403
+        # Idle unauthorized sync/file must be rejected (403) until handover/prepare authorizes the peer
+        assert _signed("/v1/cluster/sync/file", {"path": "world/level.dat"}, "host-b", sk_b)[0] == 403
+        assert _signed("/v1/cluster/handover/prepare", {"requester_id": "host-b", "requester_name": "B", "expected_epoch": 1, "transfer_id": "tid-sf-ok"}, "host-b", sk_b)[0] == 200
         assert _signed("/v1/cluster/sync/file", {"path": "world/level.dat"}, "host-b", sk_b) == (200, "WORLD_E2E")
+        assert _signed("/v1/cluster/handover/abort", {"requester_id": "host-b", "transfer_id": "tid-sf-ok"}, "host-b", sk_b)[0] in (200, 404)
+        (st / "cluster_ownership.json").write_text(json.dumps({"cluster_id": "e2e-smp", "epoch": 1, "owner_id": "host-a", "owner_name": "A", "mc_state": "stopped", "transfer_state": "idle"}), encoding="utf-8")
         assert _signed("/v1/cluster/perms-sync", {"target_id": "constructor", "permissions": {"can_host": True}}, "host-a", sk_a)[0] == 400
 
         # Concurrent cross-peer handover prepare race: exactly 1 winner (200) and 1 conflict (409)

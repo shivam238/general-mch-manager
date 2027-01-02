@@ -24,6 +24,7 @@ except ImportError:
     requests = None
 
 from utils.cluster_state import (
+    cluster_mutex,
     effective_cluster_owner,
     ensure_node_keypair,
     load_cluster_config,
@@ -144,6 +145,28 @@ def _short_network_error(exc: Exception) -> str:
     return first_line[:140]
 
 
+_WORKER_ED_V2_CAPS: dict[tuple[str, str], bool] = {}
+_WORKER_CAPS_LOCK = threading.Lock()
+
+
+def _record_worker_caps(cfg: dict[str, Any], caps: Any) -> None:
+    if not isinstance(caps, dict):
+        return
+    coord = str(cfg.get("cloud_coordinator_url") or "").strip().rstrip("/")
+    cid = str(cfg.get("cluster_id") or "my-smp")
+    if coord:
+        with _WORKER_CAPS_LOCK:
+            _WORKER_ED_V2_CAPS[(coord, cid)] = bool(caps.get("ed25519_sig_v2"))
+
+
+def _worker_sig_version(cfg: dict[str, Any]) -> int:
+    coord = str(cfg.get("cloud_coordinator_url") or "").strip().rstrip("/")
+    cid = str(cfg.get("cluster_id") or "my-smp")
+    with _WORKER_CAPS_LOCK:
+        cached = _WORKER_ED_V2_CAPS.get((coord, cid))
+    return 2 if cached is True else 1
+
+
 def _do_request(
     cfg: dict[str, Any],
     method: str,
@@ -166,10 +189,18 @@ def _do_request(
         headers["Content-Type"] = "application/json"
         nid_self = str(cfg.get("node_id") or "").strip()
         if nid_self:
-            headers.update(sign_worker_headers(nid_self, action, body))
+            sig_ver = _worker_sig_version(cfg)
+            headers.update(sign_worker_headers(nid_self, action, body, cluster_id=cid, sig_version=sig_ver))
 
     try:
-        r = requests.request(method.upper(), f"{coord}{path}", data=(body if body else None), headers=headers, timeout=timeout)
+        r = requests.request(
+            method.upper(),
+            f"{coord}{path}",
+            data=(body if body else None),
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
         try:
             data = r.json()
         except Exception:
@@ -179,6 +210,8 @@ def _do_request(
                 f"{data.get('msg')} — check system UTC clock sync "
                 "(Windows dual-boot: run 'w32tm /resync /force' as Admin or click 'Sync now' in Settings -> Date & time)."
             )
+        if 200 <= r.status_code < 300 and isinstance(data, dict) and isinstance(data.get("capabilities"), dict):
+            _record_worker_caps(cfg, data["capabilities"])
         return (200 <= r.status_code < 300 and bool(data.get("ok"))), r.status_code, data
     except Exception as e:
         return False, 0, {"ok": False, "msg": _short_network_error(e)}
@@ -209,16 +242,6 @@ def _local_node_meta(cfg: dict[str, Any]) -> dict[str, Any]:
 def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> None:
     if not isinstance(state, dict):
         return
-    if isinstance(state.get("peers"), dict):
-        merge_remote_peers(cfg, state["peers"], persist=True)
-    if isinstance(state.get("public_keys"), dict):
-        pk_peers = {
-            str(pid).strip(): {"name": str((state.get("peers") or {}).get(pid, {}).get("name") or pid), "public_key": str(pk).strip()}
-            for pid, pk in state["public_keys"].items()
-            if str(pid).strip() and str(pk).strip() and str(pid).strip() != str(cfg.get("node_id") or "").strip()
-        }
-        if pk_peers:
-            merge_remote_peers(cfg, pk_peers, persist=True)
     remote_admins = normalize_admins_list(state.get("admins"))
     remote_owner = str(state.get("cluster_owner") or "").strip() or (remote_admins[0] if remote_admins else "")
     has_remote_perms = isinstance(state.get("member_permissions"), dict)
@@ -229,38 +252,55 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
     cur_owner = str(cfg.get("cluster_owner") or "").strip()
     cur_perms = normalize_member_permissions(cfg.get("member_permissions"))
     cur_revoked = sorted({str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()})
-    merged_revoked = sorted(set(cur_revoked) | set(remote_revoked))
+    rev_set = set(remote_revoked) if has_remote_revoked else set(cur_revoked)
+    need_prune = has_remote_revoked and (
+        remote_revoked != cur_revoked
+        or any(str(k).strip() in rev_set for k in (cfg.get("peers") or {}))
+        or any(a in rev_set for a in cur_admins)
+        or any(str(k).strip() in rev_set for k in cur_perms)
+    )
     need_save = (
         (remote_admins and remote_admins != cur_admins)
         or (remote_owner and remote_owner != cur_owner)
         or (has_remote_perms and remote_perms != cur_perms)
-        or (has_remote_revoked and merged_revoked != cur_revoked)
+        or need_prune
     )
     if need_save:
         try:
-            cur = load_cluster_config()
-            changed = False
-            if remote_admins and remote_admins != normalize_admins_list(cur.get("admins")):
-                cur["admins"] = remote_admins
-                changed = True
-            if remote_owner and remote_owner != str(cur.get("cluster_owner") or "").strip():
-                cur["cluster_owner"] = remote_owner
-                changed = True
-            if has_remote_perms and remote_perms != normalize_member_permissions(cur.get("member_permissions")):
-                cur["member_permissions"] = remote_perms
-                changed = True
-            disk_revoked = {str(x).strip() for x in (cur.get("revoked_peers") or []) if str(x).strip()}
-            new_revoked = sorted(disk_revoked | set(remote_revoked))
-            if has_remote_revoked and new_revoked != sorted(disk_revoked):
-                cur["revoked_peers"] = new_revoked
-                rev_set = set(new_revoked)
-                if isinstance(cur.get("peers"), dict):
-                    cur["peers"] = {k: v for k, v in cur["peers"].items() if str(k).strip() not in rev_set}
-                if isinstance(cur.get("admins"), list):
-                    cur["admins"] = [a for a in normalize_admins_list(cur.get("admins")) if a not in rev_set]
-                changed = True
-            if changed:
-                save_cluster_config(cur)
+            with cluster_mutex(timeout_seconds=5.0):
+                cur = load_cluster_config()
+                changed = False
+                if remote_admins and remote_admins != normalize_admins_list(cur.get("admins")):
+                    cur["admins"] = remote_admins
+                    changed = True
+                if remote_owner and remote_owner != str(cur.get("cluster_owner") or "").strip():
+                    cur["cluster_owner"] = remote_owner
+                    changed = True
+                if has_remote_perms and remote_perms != normalize_member_permissions(cur.get("member_permissions")):
+                    cur["member_permissions"] = remote_perms
+                    changed = True
+                if has_remote_revoked:
+                    disk_rev = sorted({str(x).strip() for x in (cur.get("revoked_peers") or []) if str(x).strip()})
+                    if remote_revoked != disk_rev:
+                        cur["revoked_peers"] = remote_revoked
+                        changed = True
+                    if isinstance(cur.get("peers"), dict):
+                        pruned_peers = {k: v for k, v in cur["peers"].items() if str(k).strip() not in rev_set}
+                        if len(pruned_peers) != len(cur["peers"]):
+                            cur["peers"] = pruned_peers
+                            changed = True
+                    if isinstance(cur.get("admins"), list):
+                        pruned_admins = [a for a in normalize_admins_list(cur.get("admins")) if a not in rev_set]
+                        if pruned_admins != normalize_admins_list(cur.get("admins")):
+                            cur["admins"] = pruned_admins
+                            changed = True
+                    if isinstance(cur.get("member_permissions"), dict):
+                        pruned_mp = {k: v for k, v in cur["member_permissions"].items() if str(k).strip() not in rev_set}
+                        if len(pruned_mp) != len(cur["member_permissions"]):
+                            cur["member_permissions"] = pruned_mp
+                            changed = True
+                if changed:
+                    save_cluster_config(cur)
             if remote_admins:
                 cfg["admins"] = remote_admins
             if remote_owner:
@@ -268,14 +308,25 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
             if has_remote_perms:
                 cfg["member_permissions"] = remote_perms
             if has_remote_revoked:
-                cfg["revoked_peers"] = new_revoked
-                rev_set = set(new_revoked)
+                cfg["revoked_peers"] = remote_revoked
                 if isinstance(cfg.get("peers"), dict):
                     cfg["peers"] = {k: v for k, v in cfg["peers"].items() if str(k).strip() not in rev_set}
                 if isinstance(cfg.get("admins"), list):
                     cfg["admins"] = [a for a in normalize_admins_list(cfg.get("admins")) if a not in rev_set]
+                if isinstance(cfg.get("member_permissions"), dict):
+                    cfg["member_permissions"] = {k: v for k, v in cfg["member_permissions"].items() if str(k).strip() not in rev_set}
         except Exception:
             pass
+    if isinstance(state.get("peers"), dict):
+        merge_remote_peers(cfg, state["peers"], persist=True)
+    if isinstance(state.get("public_keys"), dict):
+        pk_peers = {
+            str(pid).strip(): {"name": str((state.get("peers") or {}).get(pid, {}).get("name") or pid), "public_key": str(pk).strip()}
+            for pid, pk in state["public_keys"].items()
+            if str(pid).strip() and str(pk).strip() and str(pid).strip() != str(cfg.get("node_id") or "").strip()
+        }
+        if pk_peers:
+            merge_remote_peers(cfg, pk_peers, persist=True)
 
 
 def fetch_cloud_state(cfg: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
@@ -747,7 +798,7 @@ def _blob_exists_with_size(sas_url: str, blob_name: str, expected_size: int | No
     if sess is None:
         return False
     url = _blob_url(sas_url, blob_name)
-    r = sess.head(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=15.0)
+    r = sess.head(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=15.0, allow_redirects=False)
     if r.status_code == 200:
         if expected_size is None:
             return True
@@ -793,11 +844,11 @@ def pin_cloud_manifest(
                 if sess is not None:
                     if sk == "presign":
                         pm_u = request_presigned_urls(cfg, [{"op": "get", "key": m_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
-                        r_m = sess.get(pm_u, timeout=15.0)
+                        r_m = sess.get(pm_u, timeout=15.0, allow_redirects=False)
                     elif sk == "s3":
                         r_m = s3_client.get_object_response(sess, cfg, m_key, timeout=15.0)
                     else:
-                        r_m = sess.get(_blob_url(str(cfg.get("cloud_blob_sas_url") or ""), m_key), headers={"x-ms-version": AZURE_API_VERSION}, timeout=15.0)
+                        r_m = sess.get(_blob_url(str(cfg.get("cloud_blob_sas_url") or ""), m_key), headers={"x-ms-version": AZURE_API_VERSION}, timeout=15.0, allow_redirects=False)
                     if r_m.status_code == 200:
                         m_obj = r_m.json()
                         if verify_manifest_digest(m_obj) and str(m_obj.get("manifest_sha256") or "").lower() == sha:
@@ -862,7 +913,7 @@ def _upload_blob_bytes(
         headers.update(extra_headers)
     for attempt in range(3):
         try:
-            r = sess.put(url, data=data, headers=headers, timeout=120.0)
+            r = sess.put(url, data=data, headers=headers, timeout=120.0, allow_redirects=False)
             if r.status_code in (200, 201):
                 return
             if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
@@ -923,6 +974,7 @@ def _upload_blob_file(
                         data=chunk,
                         headers={"x-ms-version": AZURE_API_VERSION},
                         timeout=180.0,
+                        allow_redirects=False,
                     )
                     if r.status_code in (200, 201):
                         break
@@ -959,6 +1011,7 @@ def _upload_blob_file(
                 data=blocklist_bytes,
                 headers=bl_hdrs,
                 timeout=60.0,
+                allow_redirects=False,
             )
             if r_fin.status_code in (200, 201):
                 return
@@ -1015,7 +1068,7 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
         r = None
         for attempt in range(3):
             try:
-                r = sess.get(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=20.0)
+                r = sess.get(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=20.0, allow_redirects=False)
                 if r.status_code == 200:
                     break
                 if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
@@ -1065,7 +1118,7 @@ def _presign_list_objects(cfg: dict[str, Any], prefix: str = "objects/") -> tupl
         for attempt in range(3):
             try:
                 hdrs = {"x-ms-version": AZURE_API_VERSION} if storage_type == "azure" else {}
-                r = sess.get(list_url, headers=hdrs, timeout=20.0)
+                r = sess.get(list_url, headers=hdrs, timeout=20.0, allow_redirects=False)
                 if r.status_code == 200:
                     break
                 if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
@@ -1127,7 +1180,9 @@ def _presign_list_objects(cfg: dict[str, Any], prefix: str = "objects/") -> tupl
             cursor = next_tok if is_trunc else ""
 
         for raw_k, meta in raw_page.items():
-            norm_k = raw_k[len(strip_head):] if (strip_head and raw_k.startswith(strip_head)) else raw_k
+            if strip_head and not raw_k.startswith(strip_head):
+                continue
+            norm_k = raw_k[len(strip_head):] if strip_head else raw_k
             existing[norm_k] = meta
         if not cursor:
             break
@@ -1231,7 +1286,7 @@ def _delete_blob(sas_url: str, blob_name: str, *, direct_url: str = "") -> None:
     url = direct_url or _blob_url(sas_url, blob_name)
     for attempt in range(3):
         try:
-            r = sess.delete(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+            r = sess.delete(url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0, allow_redirects=False)
             if r.status_code in (200, 202, 404):
                 return
             if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
@@ -1350,12 +1405,12 @@ def cleanup_cloud_storage(
         for bname in kept_sorted:
             expected_sha = bname[len(manifest_prefix) : -len(".json")].lower()
             if storage_kind == "presign":
-                r_m = sess.get(presign_get_urls[bname], timeout=30.0)
+                r_m = sess.get(presign_get_urls[bname], timeout=30.0, allow_redirects=False)
             elif storage_kind == "s3":
                 r_m = s3_client.get_object_response(sess, cfg, bname, timeout=30.0)
             else:
                 m_url = _blob_url(read_sas, bname)
-                r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+                r_m = sess.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0, allow_redirects=False)
             if r_m.status_code != 200:
                 return False, f"Fail-closed abort: failed reading kept manifest {bname} (HTTP {r_m.status_code}).", {}
             try:
@@ -1764,11 +1819,11 @@ def push_server_to_cloud(
                     sess_chk = _http_session() or requests
                     if storage_kind == "presign":
                         g_url = request_presigned_urls(cfg, [{"op": "get", "key": manifest_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
-                        r_ex = sess_chk.get(g_url, timeout=30.0)
+                        r_ex = sess_chk.get(g_url, timeout=30.0, allow_redirects=False)
                     elif storage_kind == "s3":
                         r_ex = s3_client.get_object_response(sess_chk, cfg, manifest_key, timeout=30.0)
                     else:
-                        r_ex = sess_chk.get(_blob_url(sas_url, manifest_key), headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+                        r_ex = sess_chk.get(_blob_url(sas_url, manifest_key), headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0, allow_redirects=False)
                     ex_m = r_ex.json() if r_ex.status_code == 200 else None
                     if not (isinstance(ex_m, dict) and verify_manifest_digest(ex_m) and str(ex_m.get("manifest_sha256") or "").lower() == manifest_sha):
                         return False, f"Cloud manifest already exists with mismatched/unreadable content ({conflict_code}).", {}
@@ -1832,12 +1887,12 @@ def pull_server_from_cloud(
     for attempt in range(3):
         try:
             if storage_kind == "presign":
-                r_m = sess_m.get(presign_m_url, timeout=30.0)
+                r_m = sess_m.get(presign_m_url, timeout=30.0, allow_redirects=False)
             elif storage_kind == "s3":
                 r_m = s3_client.get_object_response(sess_m, cfg, manifest_key, timeout=30.0)
             else:
                 m_url = _blob_url(sas_url, manifest_key)
-                r_m = sess_m.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
+                r_m = sess_m.get(m_url, headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0, allow_redirects=False)
             if r_m.status_code == 200:
                 manifest = r_m.json()
                 break
@@ -1899,12 +1954,12 @@ def pull_server_from_cloud(
                             dl_u = presign_dl_urls.get(obj_key)
                         if not dl_u:
                             dl_u = request_presigned_urls(cfg, [{"op": "get", "key": obj_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
-                        cm = sess.get(dl_u, stream=True, timeout=300.0)
+                        cm = sess.get(dl_u, stream=True, timeout=300.0, allow_redirects=False)
                     elif storage_kind == "s3":
                         cm = s3_client.get_object_response(sess, cfg, obj_key, stream=True, timeout=300.0)
                     else:
                         b_url = _blob_url(sas_url, obj_key)
-                        cm = sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0)
+                        cm = sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0, allow_redirects=False)
                     with cm as r:
                         if r.status_code != 200:
                             if r.status_code == 403 and storage_kind == "presign" and attempt < 2:

@@ -96,8 +96,8 @@ if ($CliArgs -and $CliArgs.Count -ge 1) {
                 }
             }) -join ' '
             try {
-                $cmdLine = if ($quotedTail) { "`"$tmpBat`" --no-pause $quotedTail" } else { "`"$tmpBat`" --no-pause" }
-                & cmd.exe /c $cmdLine
+                $innerCmd = if ($quotedTail) { "`"$tmpBat`" --no-pause $quotedTail" } else { "`"$tmpBat`" --no-pause" }
+                & cmd.exe /c "`"$innerCmd`""
                 exit $LASTEXITCODE
             } finally {
                 Remove-Item -LiteralPath $tmpBat -Force -ErrorAction SilentlyContinue

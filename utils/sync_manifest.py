@@ -45,11 +45,19 @@ SYNC_EXCLUDE_FILES = {
     ".mc-runner.lock",
 }
 
-SYNC_EXCLUDE_PREFIXES = (".mc-backup-", ".mcserver-backup-", ".mcserver-restore-", ".mc-sync-")
+SYNC_EXCLUDE_PREFIXES = (
+    ".mc-backup-",
+    ".mcserver-backup-",
+    ".mcserver-restore-",
+    ".mc-sync-",
+    ".zip-restore-",
+    ".copy-stage-",
+    ".copy-bak-",
+)
 
 
 def _is_local_eula_false(path: Path) -> bool:
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return False
     try:
         for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -135,8 +143,8 @@ def _validate_dir_rel_posix(rel_posix: str) -> Path:
     raw = str(rel_posix if rel_posix is not None else "")
     if not raw or "\x00" in raw or raw.startswith("/"):
         raise ValueError(f"Unsafe relative directory path: {rel_posix!r}")
-    if os.name == "nt" and "\\" in raw:
-        raise ValueError(f"Cross-platform incompatible directory path on Windows: {rel_posix!r}")
+    if "\\" in raw:
+        raise ValueError(f"Cross-platform incompatible backslash directory path rejected: {rel_posix!r}")
     raw_parts = raw.split("/")
     if any(part in ("", ".", "..") for part in raw_parts):
         raise ValueError(f"Path traversal rejected: {rel_posix!r}")
@@ -699,8 +707,8 @@ def _rollback_sync_paths(
         dst = root / to_rel
         hop = rollback_root / ".rename_hop" / fr_rel
         try:
-            def _prune_empty_dst_parents() -> None:
-                dst_parent = dst.parent
+            def _prune_empty_dst_parents(_dst: Path = dst) -> None:
+                dst_parent = _dst.parent
                 while dst_parent != root and dst_parent.is_dir():
                     try:
                         if any(dst_parent.iterdir()):
@@ -847,10 +855,34 @@ def apply_staged_sync(
     files_stage = stage_root / "files"
     remote_files: dict[str, dict[str, Any]] = remote_manifest.get("files") or {}
 
-    to_dl = [
+    to_dl_raw = [
         item for item in (plan.get("to_download") or [])
         if not (str(item.get("path") or "").lower() == "eula.txt" and _is_local_eula_false(root / validate_rel_posix(str(item["path"]))))
     ]
+    seen_dl: set[str] = set()
+    to_dl: list[dict[str, Any]] = []
+    for item in to_dl_raw:
+        rp_str = str(item.get("path") or "")
+        if rp_str in seen_dl:
+            continue
+        seen_dl.add(rp_str)
+        rm_meta = remote_files.get(rp_str)
+        if not isinstance(rm_meta, dict):
+            return False, f"Sync plan references file absent from validated remote manifest: {rp_str}"
+        if int(rm_meta.get("size", -1)) != int(item.get("size", -2)) or str(rm_meta.get("sha256") or "").lower() != str(item.get("sha256") or "").lower():
+            return False, f"Sync plan metadata mismatch against remote manifest: {rp_str}"
+        to_dl.append(item)
+    world_names_apply = _world_dir_names(root)
+
+    def _assert_safe_target(base: Path, rel_p: Path, *, allow_world_dir_symlink: bool = False) -> None:
+        cur = base
+        for idx, part in enumerate(rel_p.parts):
+            cur = cur / part
+            is_leaf = (idx == len(rel_p.parts) - 1)
+            if cur.is_symlink():
+                if not is_leaf and allow_world_dir_symlink and idx == 0 and part in world_names_apply:
+                    continue
+                raise ValueError(f"Unsafe symlink in sync path: {rel_p.as_posix()}")
     _emit(5, f"Checking {len(to_dl)} staged file(s)...")
     # 1. Pre-flight check: verify every file in plan['to_download'] is staged and valid
     if len(to_dl) > 1:
@@ -890,7 +922,9 @@ def apply_staged_sync(
             except ValueError:
                 return False, f"{msg_rec} Retry sync so the file plan matches the recovered directory."
             fp = root / rel_p
-            if not fp.is_file() or fp.stat().st_size != int(meta["size"]) or sha256_file(fp).lower() != str(meta["sha256"]).lower():
+            if rel_posix.lower() == "eula.txt" and _is_local_eula_false(fp):
+                continue
+            if fp.is_symlink() or not fp.is_file() or fp.stat().st_size != int(meta["size"]) or sha256_file(fp).lower() != str(meta["sha256"]).lower():
                 return False, f"{msg_rec} Retry sync so the file plan matches the recovered directory."
 
     if rollback_root.exists():
@@ -905,14 +939,28 @@ def apply_staged_sync(
     rename_pairs: list[tuple[Path, Path]] = []
 
     try:
-        _emit(20, f"Applying {len(plan['to_download'])} file update(s)...")
-        affected_rels = [validate_rel_posix(item["path"]) for item in plan["to_download"]]
-        delete_rels = [validate_rel_posix(p) for p in plan["to_delete"]]
+        _emit(20, f"Applying {len(to_dl)} file update(s)...")
+        affected_rels = [validate_rel_posix(item["path"]) for item in to_dl]
+        delete_rels_raw = list(dict.fromkeys(str(p) for p in (plan.get("to_delete") or [])))
+        for dp_s in delete_rels_raw:
+            if dp_s in remote_files:
+                raise ValueError(f"Refused to delete file present in remote manifest: {dp_s}")
+        delete_rels = [validate_rel_posix(p) for p in delete_rels_raw]
         rename_pairs = [
             (validate_rel_posix(str(rn["from"])), validate_rel_posix(str(rn["to"])))
             for rn in (plan.get("to_rename") or [])
             if isinstance(rn, dict) and rn.get("from") and rn.get("to")
         ]
+        for _fr_r, _to_r in rename_pairs:
+            if _to_r.as_posix() not in remote_files:
+                raise ValueError(f"Rename target absent from remote manifest: {_to_r.as_posix()}")
+            _assert_safe_target(root, _fr_r, allow_world_dir_symlink=True)
+            _assert_safe_target(root, _to_r, allow_world_dir_symlink=True)
+        for rp_chk in affected_rels:
+            _assert_safe_target(root, rp_chk, allow_world_dir_symlink=True)
+            _assert_safe_target(files_stage, rp_chk, allow_world_dir_symlink=False)
+        for dp_chk in delete_rels:
+            _assert_safe_target(root, dp_chk, allow_world_dir_symlink=True)
 
         # Only files that did not exist before sync should be unlinked if rollback triggers.
         new_rels = [r for r in affected_rels if not (root / r).is_file()]
@@ -960,10 +1008,12 @@ def apply_staged_sync(
                     break
 
         # 3b. Move staged files & finish case-only renames into destination
-        for item in plan["to_download"]:
+        for item in to_dl:
             rel_p = validate_rel_posix(item["path"])
             src = files_stage / rel_p
             dest = root / rel_p
+            if src.is_symlink() or dest.is_symlink() or dest.is_dir():
+                raise ValueError(f"Unsafe staged or destination entry during sync apply: {rel_p.as_posix()}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
         for hop_r, dst_r in hopped_renames:
