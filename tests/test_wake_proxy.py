@@ -22,16 +22,19 @@ import mc_cli
 from utils.cluster_state import load_cluster_config, save_cluster_config
 from utils.process_guard import is_port_listening_tcp
 from utils.wake_proxy import (
+    IdleAutoStopWatcher,
     WakeProxyManager,
     _read_mc_packet,
     _remove_wake_stamp,
     _write_wake_stamp,
     build_mc_packet,
+    clamp_idle_minutes,
     clamp_wake_cooldown,
     encode_mc_string,
     encode_varint,
     normalize_wake_mode,
     parse_handshake_packet,
+    query_mc_players_online,
     read_varint_from_bytes,
     wake_proxy_is_holding_port,
 )
@@ -319,10 +322,162 @@ class WakeCliTests(unittest.TestCase):
             r2 = requests.post(base + "/v1/local/wake/suspend", headers={"X-MC-Local-Token": tok}, json={}, timeout=3)
             self.assertEqual(r2.status_code, 200)
             self.assertTrue(r2.json()["wake_proxy"]["suspended"])
+            self.assertEqual(requests.get(base + "/v1/local/idle/status", timeout=3).status_code, 401)
+            r3 = requests.get(base + "/v1/local/idle/status", headers={"X-MC-Local-Token": tok}, timeout=3)
+            self.assertEqual(r3.status_code, 200)
+            self.assertTrue(r3.json()["enabled"])
+            self.assertEqual(r3.json()["minutes"], 5)
         finally:
             mgr.stop()
             srv.shutdown()
             srv.server_close()
+
+
+class IdleAutoStopTests(unittest.TestCase):
+    def test_clamp_idle_minutes(self):
+        self.assertEqual(clamp_idle_minutes(0), 1)
+        self.assertEqual(clamp_idle_minutes(-5), 1)
+        self.assertEqual(clamp_idle_minutes(9999), 1440)
+        self.assertEqual(clamp_idle_minutes("bad"), 5)
+        self.assertEqual(clamp_idle_minutes(5), 5)
+
+    def test_query_mc_players_online_real_socket(self):
+        port = _free_port()
+        online_box = [2]
+        stop = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(4)
+        srv.settimeout(0.2)
+
+        def _serve():
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with c:
+                    try:
+                        _read_mc_packet(c)
+                        _read_mc_packet(c)
+                        doc = {"version": {"name": "1.21", "protocol": 767}, "players": {"online": online_box[0], "max": 20}, "description": {"text": "test"}}
+                        c.sendall(build_mc_packet(0x00, encode_mc_string(json.dumps(doc))))
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            self.assertEqual(query_mc_players_online(port, timeout=1.5), 2)
+            online_box[0] = 0
+            self.assertEqual(query_mc_players_online(port, timeout=1.5), 0)
+        finally:
+            stop.set()
+            srv.close()
+        self.assertIsNone(query_mc_players_online(_free_port(), timeout=0.3))
+
+    def test_idle_watcher_lifecycle_reset_and_last_second_abort(self):
+        class _Mc:
+            def __init__(self):
+                self.running = True
+                self.ready = True
+                self.uptime = 120.0
+
+            def is_running(self):
+                return self.running
+
+            def is_ready(self):
+                return self.ready
+
+            def get_uptime_seconds(self):
+                return self.uptime
+
+        mc = _Mc()
+        now = [1000.0]
+        counts: list[int | None] = []
+        stopped: list[dict] = []
+        cfg = {"idle_shutdown_enabled": True, "idle_shutdown_minutes": 5, "mc_port": 25565}
+
+        w = IdleAutoStopWatcher(
+            mc,
+            cfg_loader=lambda: dict(cfg),
+            player_counter=lambda _c: counts.pop(0),
+            stop_launcher=lambda c: (stopped.append(c), (True, "ok"))[1],
+            grace_seconds=60.0,
+            clock=lambda: now[0],
+        )
+
+        # Startup grace period skips counting.
+        mc.ready = False
+        mc.uptime = 10.0
+        self.assertEqual(w.step(), "grace")
+        mc.ready = True
+
+        # Occupied resets timer.
+        counts[:] = [1]
+        self.assertEqual(w.step(), "occupied")
+
+        # Empty starts counting at t=1000.
+        counts[:] = [0]
+        self.assertEqual(w.step(), "counting")
+        now[0] = 1200.0
+        counts[:] = [0]
+        self.assertEqual(w.step(), "counting")
+        self.assertEqual(w.status()["empty_seconds"], 200)
+
+        # Unknown ping (None) resets timer safely.
+        counts[:] = [None]
+        self.assertEqual(w.step(), "unknown")
+        self.assertEqual(w.status()["empty_seconds"], 0)
+
+        # Empty for full 300s, but confirm re-check sees 1 player -> aborts!
+        now[0] = 2000.0
+        counts[:] = [0]
+        self.assertEqual(w.step(), "counting")
+        now[0] = 2305.0
+        counts[:] = [0, 1]
+        self.assertEqual(w.step(), "aborted_active")
+        self.assertEqual(len(stopped), 0)
+
+        # Empty for full 300s and confirm sees 0 -> triggers stop once!
+        now[0] = 3000.0
+        counts[:] = [0]
+        self.assertEqual(w.step(), "counting")
+        now[0] = 3301.0
+        counts[:] = [0, 0]
+        self.assertEqual(w.step(), "triggered")
+        self.assertEqual(len(stopped), 1)
+
+        # Disabled config never stops.
+        cfg["idle_shutdown_enabled"] = False
+        self.assertEqual(w.step(), "disabled")
+
+    def test_idle_cli_defaults_set_and_off(self):
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_idle_cli_"))
+        orig = dict(os.environ)
+        try:
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(tmp)
+            os.environ["MC_BASE_STATE_DIR"] = str(tmp / "base")
+            os.environ["MCSERVER_PLAIN_UI"] = "1"
+            cfg = load_cluster_config()
+            self.assertTrue(cfg["idle_shutdown_enabled"])
+            self.assertEqual(cfg["idle_shutdown_minutes"], 5)
+            save_cluster_config(cfg)
+            with mock.patch.object(mc_cli, "_agent_alive", return_value=False):
+                self.assertEqual(mc_cli.main(["idle", "on", "--minutes", "10"]), 0)
+                self.assertEqual(load_cluster_config()["idle_shutdown_minutes"], 10)
+                self.assertEqual(mc_cli.main(["idle", "7"]), 0)
+                self.assertEqual(load_cluster_config()["idle_shutdown_minutes"], 7)
+                self.assertEqual(mc_cli.main(["idle", "status"]), 0)
+                self.assertEqual(mc_cli.main(["idle", "off"]), 0)
+                self.assertFalse(load_cluster_config()["idle_shutdown_enabled"])
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

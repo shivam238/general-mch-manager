@@ -593,7 +593,7 @@ class OfflineAutoSyncWatcher:
             _local_op_lock.release()
 
 
-def handle_cluster_get(handler, path: str, mc_server, wake_proxy=None) -> bool:
+def handle_cluster_get(handler, path: str, mc_server, wake_proxy=None, idle_watcher=None) -> bool:
     if path == "/v1/cluster/ping":
         payload: dict[str, Any] = {"ok": True, "service": "mc-host-agent", "os": platform.system().lower()}
         if (
@@ -666,7 +666,21 @@ def handle_cluster_get(handler, path: str, mc_server, wake_proxy=None) -> bool:
                 "managed_ready": mc_server.is_ready(),
                 "uptime_s": mc_server.get_uptime_seconds(),
                 "wake_proxy": wake_proxy.status() if wake_proxy is not None else None,
+                "idle_watcher": idle_watcher.status() if idle_watcher is not None else None,
             })
+            return True
+
+        if path == "/v1/local/idle/status":
+            if idle_watcher is not None:
+                _send_json(handler, {"ok": True, **idle_watcher.status()})
+            else:
+                _send_json(handler, {
+                    "ok": True,
+                    "enabled": bool(cfg.get("idle_shutdown_enabled", True)),
+                    "minutes": int(cfg.get("idle_shutdown_minutes") or 5),
+                    "empty_seconds": 0,
+                    "remaining_seconds": int(cfg.get("idle_shutdown_minutes") or 5) * 60 if cfg.get("idle_shutdown_enabled", True) else None,
+                })
             return True
 
         if path == "/v1/local/wake/status":
@@ -770,7 +784,7 @@ def _verify_handover_caller(handler, path: str, body_bytes: bytes, body: dict[st
     return True, cur_cfg
 
 
-def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None) -> bool:
+def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_watcher=None) -> bool:
     if path.startswith("/v1/cluster/"):
         try:
             body_bytes = _read_raw_body(handler)

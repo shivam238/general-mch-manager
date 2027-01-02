@@ -204,6 +204,9 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False,
         from utils.wake_proxy import wake_proxy_is_holding_port
         wk_live = wake_proxy_is_holding_port(int(cfg.get("mc_port") or 25565))
         print(f"  Wake-on-Join:        enabled (127.0.0.1:{cfg['mc_port']}, {'listening' if wk_live else 'idle'})")
+    idle_en = bool(cfg.get("idle_shutdown_enabled", True))
+    idle_m = int(cfg.get("idle_shutdown_minutes") or 5)
+    print(f"  Idle Auto-Off:       {f'{idle_m} min (0 players -> off)' if idle_en else 'disabled'}")
 
     if ts is not None:
         pl_lbl = (f"Running ({pl_addr})" if pl_addr else "Running") if pl_running else (f"Stopped ({pl_addr})" if pl_addr else "Stopped")

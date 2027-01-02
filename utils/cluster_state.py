@@ -652,6 +652,8 @@ def load_cluster_config() -> dict[str, Any]:
         "wake_on_join": bool(raw.get("wake_on_join", False)),
         "wake_mode": str(raw.get("wake_mode") or "local").strip().lower() if str(raw.get("wake_mode") or "").strip().lower() in ("local", "crossplay") else "local",
         "wake_cooldown_seconds": max(15, min(600, _safe_int(raw.get("wake_cooldown_seconds"), 90))),
+        "idle_shutdown_enabled": bool(raw.get("idle_shutdown_enabled", True)),
+        "idle_shutdown_minutes": max(1, min(1440, _safe_int(raw.get("idle_shutdown_minutes"), 5))),
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
         "invite_allow_console": bool(raw.get("invite_allow_console", False)),
         "console_mode": str(raw.get("console_mode") or "").strip().lower(),

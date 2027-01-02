@@ -650,3 +650,239 @@ class WakeProxyManager:
                     self._last_trigger_ts = 0.0
 
         threading.Thread(target=_launch, name="pmw-wake-launch", daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Idle Auto-Off watcher (stops server after N minutes with 0 players online)
+# ---------------------------------------------------------------------------
+
+DEFAULT_IDLE_SHUTDOWN_ENABLED = True
+DEFAULT_IDLE_SHUTDOWN_MINUTES = 5
+MIN_IDLE_SHUTDOWN_MINUTES = 1
+MAX_IDLE_SHUTDOWN_MINUTES = 1440
+DEFAULT_IDLE_GRACE_SECONDS = 60.0
+IDLE_TRIGGER_BACKOFF_SECONDS = 60.0
+
+
+def clamp_idle_minutes(minutes: Any) -> int:
+    try:
+        val = int(minutes)
+    except (TypeError, ValueError):
+        val = DEFAULT_IDLE_SHUTDOWN_MINUTES
+    return max(MIN_IDLE_SHUTDOWN_MINUTES, min(MAX_IDLE_SHUTDOWN_MINUTES, val))
+
+
+def query_mc_players_online(
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    server_dir: str | Path | None = None,
+    protocol_version: int = 767,
+    timeout: float = 2.0,
+) -> int | None:
+    """Query a running Minecraft Java server via Status Ping and return ``players.online``.
+
+    Returns ``None`` if the server cannot be reached or does not return a valid count.
+    """
+    from utils.process_guard import _tcp_probe_hosts
+
+    probe_hosts = _tcp_probe_hosts(server_dir, host=host) if server_dir is not None else [host]
+    hs = build_mc_packet(
+        0x00,
+        encode_varint(protocol_version)
+        + encode_mc_string(host)
+        + struct.pack(">H", int(port))
+        + encode_varint(1),
+    )
+    req = build_mc_packet(0x00, b"")
+    for probe_host in probe_hosts:
+        try:
+            with socket.create_connection((probe_host, int(port)), timeout=timeout) as s:
+                s.settimeout(timeout)
+                s.sendall(hs)
+                s.sendall(req)
+                body = _read_mc_packet(s, max_len=65536)
+                pkt_id, off = read_varint_from_bytes(body, 0)
+                if pkt_id != 0x00:
+                    continue
+                str_len, off = read_varint_from_bytes(body, off)
+                if str_len < 0 or off + str_len > len(body):
+                    continue
+                doc = json.loads(body[off : off + str_len].decode("utf-8", errors="replace"))
+                players = doc.get("players") if isinstance(doc, dict) else None
+                if isinstance(players, dict) and "online" in players:
+                    online = int(players["online"])
+                    if online >= 0:
+                        return online
+        except (EOFError, OSError, ValueError, TypeError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _default_spawn_idle_stop(cfg: dict[str, Any]) -> tuple[bool, str]:
+    """Launch ``mc_cli.py off`` in a detached non-interactive subprocess."""
+    repo_root = Path(__file__).resolve().parent.parent
+    cli_path = repo_root / "mc_cli.py"
+    if not cli_path.is_file():
+        return False, f"CLI script not found: {cli_path}"
+    cmd = [sys.executable, str(cli_path), "off"]
+    env = os.environ.copy()
+    env["MCSERVER_PLAIN_UI"] = "1"
+    env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
+    env.setdefault("PYTHONPATH", str(repo_root))
+    prof = str(cfg.get("profile_name") or "").strip()
+    if prof:
+        env["MC_SERVER_PROFILE"] = prof
+    kwargs: dict[str, Any] = {
+        "cwd": str(repo_root),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **kwargs)
+        return True, "Triggered"
+    except Exception as exc:
+        return False, str(exc)
+
+
+class IdleAutoStopWatcher:
+    """Stops a running Minecraft server after ``idle_shutdown_minutes`` with 0 players."""
+
+    def __init__(
+        self,
+        mc_server: Any,
+        *,
+        cfg_loader: Callable[[], dict[str, Any]] | None = None,
+        player_counter: Callable[[dict[str, Any]], int | None] | None = None,
+        stop_launcher: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
+        grace_seconds: float = DEFAULT_IDLE_GRACE_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._mc_server = mc_server
+        self._cfg_loader = cfg_loader
+        self._player_counter = player_counter
+        self._stop_launcher = stop_launcher or _default_spawn_idle_stop
+        self._grace_seconds = max(0.0, float(grace_seconds))
+        self._clock = clock or time.monotonic
+
+        self._lock = threading.Lock()
+        self._empty_since: float | None = None
+        self._last_players: int | None = None
+        self._last_trigger_ts: float = 0.0
+        self._last_trigger_msg: str = ""
+        self._last_error: str = ""
+
+    def _load_cfg(self) -> dict[str, Any]:
+        if self._cfg_loader is not None:
+            return dict(self._cfg_loader())
+        from utils.cluster_state import load_cluster_config
+        return load_cluster_config()
+
+    def _count_players(self, cfg: dict[str, Any]) -> int | None:
+        if self._player_counter is not None:
+            return self._player_counter(cfg)
+        return query_mc_players_online(
+            int(cfg.get("mc_port") or 25565),
+            server_dir=cfg.get("server_dir"),
+        )
+
+    def _reset_empty(self, last_players: int | None = None) -> None:
+        with self._lock:
+            self._empty_since = None
+            self._last_players = last_players
+
+    def status(self) -> dict[str, Any]:
+        try:
+            cfg = self._load_cfg()
+        except Exception:
+            cfg = {}
+        enabled = bool(cfg.get("idle_shutdown_enabled", DEFAULT_IDLE_SHUTDOWN_ENABLED))
+        minutes = clamp_idle_minutes(cfg.get("idle_shutdown_minutes"))
+        threshold = minutes * 60
+        with self._lock:
+            now = self._clock()
+            empty_s = int(max(0.0, now - self._empty_since)) if self._empty_since is not None else 0
+            rem_s = max(0, threshold - empty_s) if (enabled and self._empty_since is not None) else threshold
+            return {
+                "enabled": enabled,
+                "minutes": minutes,
+                "threshold_seconds": threshold,
+                "empty_seconds": empty_s,
+                "remaining_seconds": rem_s if enabled else None,
+                "last_players": self._last_players,
+                "last_trigger_msg": self._last_trigger_msg,
+                "last_error": self._last_error,
+            }
+
+    def step(self) -> str:
+        """Advance idle timer by one tick. Returns a short status token for tests/logging."""
+        try:
+            cfg = self._load_cfg()
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            return "cfg_error"
+
+        if not bool(cfg.get("idle_shutdown_enabled", DEFAULT_IDLE_SHUTDOWN_ENABLED)):
+            self._reset_empty(None)
+            return "disabled"
+
+        if self._mc_server is None or not self._mc_server.is_running():
+            self._reset_empty(None)
+            return "stopped"
+
+        is_ready = bool(getattr(self._mc_server, "is_ready", lambda: False)())
+        uptime_s = float(getattr(self._mc_server, "get_uptime_seconds", lambda: 0.0)())
+        if not is_ready and uptime_s < self._grace_seconds:
+            self._reset_empty(None)
+            return "grace"
+
+        players = self._count_players(cfg)
+        if players is None:
+            self._reset_empty(None)
+            return "unknown"
+        if players > 0:
+            self._reset_empty(players)
+            return "occupied"
+
+        minutes = clamp_idle_minutes(cfg.get("idle_shutdown_minutes"))
+        threshold = float(minutes * 60)
+        now = self._clock()
+        with self._lock:
+            self._last_players = 0
+            if self._empty_since is None:
+                self._empty_since = now
+                return "counting"
+            elapsed = now - self._empty_since
+            if elapsed < threshold:
+                return "counting"
+            if self._last_trigger_ts > 0 and (now - self._last_trigger_ts) < IDLE_TRIGGER_BACKOFF_SECONDS:
+                return "backoff"
+
+        # Final re-check immediately before shutdown to avoid racing a fresh join.
+        confirm_players = self._count_players(cfg)
+        if confirm_players is None or confirm_players > 0:
+            self._reset_empty(confirm_players)
+            return "aborted_active"
+
+        with self._lock:
+            self._last_trigger_ts = now
+            self._empty_since = None
+            self._last_trigger_msg = f"Auto-stopped after {minutes}m empty ({time.strftime('%H:%M:%S')})"
+
+        ok, msg = self._stop_launcher(cfg)
+        if not ok:
+            with self._lock:
+                self._last_error = f"Idle auto-stop failed: {msg}"
+                self._last_trigger_ts = 0.0
+            return "launch_failed"
+        return "triggered"

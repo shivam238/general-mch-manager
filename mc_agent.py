@@ -28,10 +28,11 @@ from utils.cluster_state import (
     load_cluster_config,
 )
 from utils.server_controller import ServerController
-from utils.wake_proxy import WakeProxyManager
+from utils.wake_proxy import IdleAutoStopWatcher, WakeProxyManager
 
 mc_agent_server = ServerController()
 mc_wake_proxy = WakeProxyManager(mc_agent_server)
+mc_idle_watcher = IdleAutoStopWatcher(mc_agent_server)
 
 
 class AgentHTTPServer(ThreadingMixIn, HTTPServer):
@@ -47,7 +48,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
-        if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy):
+        if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
             return
         self.send_response(404)
         self.end_headers()
@@ -70,7 +71,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
-        if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy):
+        if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
             return
         self.send_response(404)
         self.end_headers()
@@ -141,6 +142,21 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
 
     wake_thread = threading.Thread(target=_wake_loop, name="pmw-wake-sync", daemon=True)
     wake_thread.start()
+
+    try:
+        idle_poll_s = max(1.0, float(os.environ.get("MC_IDLE_POLL_INTERVAL") or 30.0))
+    except (TypeError, ValueError):
+        idle_poll_s = 30.0
+
+    def _idle_loop() -> None:
+        while not stop_evt.wait(idle_poll_s):
+            try:
+                mc_idle_watcher.step()
+            except Exception:
+                pass
+
+    idle_thread = threading.Thread(target=_idle_loop, name="pmw-idle-stop", daemon=True)
+    idle_thread.start()
 
     print(f"[mc-agent] Listening on {host}:{listen_port} (node_id={cfg['node_id']})", flush=True)
     try:

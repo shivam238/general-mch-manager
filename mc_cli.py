@@ -695,6 +695,48 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("--record-current", action="store_true")
         ns = p.parse_args(rest)
         return cmd_launch_check(cfg, record_sha=ns.record, record_current=ns.record_current)
+    if cmd == "idle":
+        from utils.wake_proxy import clamp_idle_minutes
+        sub = rest[0].lower() if rest else "status"
+        if sub == "off":
+            cfg["idle_shutdown_enabled"] = False
+            save_cluster_config(cfg)
+            print("[ OK ] Idle Auto-Off DISABLED (server will stay on even when empty)")
+            return 0
+        if sub == "on" or sub.isdigit():
+            cfg["idle_shutdown_enabled"] = True
+            if sub.isdigit():
+                cfg["idle_shutdown_minutes"] = clamp_idle_minutes(sub)
+            else:
+                p = argparse.ArgumentParser(prog="mcserver idle on")
+                p.add_argument("--minutes", "-m", type=int, default=None)
+                ns = p.parse_args(rest[1:])
+                if ns.minutes is not None:
+                    cfg["idle_shutdown_minutes"] = clamp_idle_minutes(ns.minutes)
+            save_cluster_config(cfg)
+            mins = clamp_idle_minutes(cfg.get("idle_shutdown_minutes"))
+            print(f"[ OK ] Idle Auto-Off ENABLED ({mins} min with 0 players -> graceful 'mcserver off')")
+            return 0
+        if sub == "status":
+            en = bool(cfg.get("idle_shutdown_enabled", True))
+            mins = clamp_idle_minutes(cfg.get("idle_shutdown_minutes"))
+            if _agent_alive(cfg):
+                code_i, data_i = _local_get(cfg, "/v1/local/idle/status", timeout=4.0)
+                if code_i == 200 and data_i.get("ok"):
+                    print(f"Idle Auto-Off: {'ENABLED' if en else 'DISABLED'} ({mins} min threshold)")
+                    if en and data_i.get("last_players") == 0 and int(data_i.get("empty_seconds") or 0) > 0:
+                        print(f"  Empty for:   {data_i['empty_seconds']}s / {mins * 60}s")
+                    elif data_i.get("last_players") is not None:
+                        print(f"  Last check:  {data_i['last_players']} player(s) online")
+                    if data_i.get("last_trigger_msg"):
+                        print(f"  Last trigger: {data_i['last_trigger_msg']}")
+                    if data_i.get("last_error"):
+                        print(f"  Last error:  {data_i['last_error']}")
+                    return 0
+            print(f"Idle Auto-Off: {'ENABLED' if en else 'DISABLED'} ({mins} min threshold)")
+            return 0
+        print("Usage: mcserver idle [status|on [--minutes N]|<minutes>|off]", file=sys.stderr)
+        return 2
     if cmd == "wake":
         from utils.wake_proxy import clamp_wake_cooldown, normalize_wake_mode
         sub = rest[0].lower() if rest else "status"
