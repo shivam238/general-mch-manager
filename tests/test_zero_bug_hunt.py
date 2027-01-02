@@ -1110,3 +1110,61 @@ def test_zbh_060_azure_manifest_409_idempotent_retry(tmp_path: Path, monkeypatch
     monkeypatch.setattr(cloud_sync, "_http_session", lambda: _FakeSess(bad_manifest))
     ok_bad, msg_bad, _ = cloud_sync.push_server_to_cloud(cfg, expected_epoch=3)
     assert ok_bad is False and "HTTP 409" in msg_bad, msg_bad
+
+
+def test_zbh_061_p2p_cluster_owner_cannot_leave_without_transfer(tmp_path: Path, monkeypatch, capsys):
+    import contextlib
+    import mc_cli
+    from utils import cli_pairing
+
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    saved_cfgs: list[dict] = []
+    saved_owns: list[dict] = []
+    base_cfg = {
+        "enabled": True,
+        "cluster_id": "p2p-owner-leave",
+        "node_id": "host-a",
+        "node_name": "HostA",
+        "cluster_secret": "s" * 32,
+        "cluster_owner": "host-a",
+        "admins": ["host-a"],
+        "peers": {"host-b": {"name": "HostB", "ips": ["100.64.0.2"]}},
+        "server_dir": str(srv),
+        "backups_dir": str(tmp_path / "bkp"),
+    }
+
+    def _fake_save_cfg(cfg_in: dict) -> dict:
+        copy = dict(cfg_in)
+        saved_cfgs.append(copy)
+        return copy
+
+    monkeypatch.setattr(mc_cli, "inspect_minecraft_runtime", lambda *_a, **_kw: {"running": False})
+    monkeypatch.setattr(mc_cli, "load_ownership", lambda _c: {"owner_id": "host-b", "mc_state": "running", "epoch": 2})
+    monkeypatch.setattr(mc_cli, "save_ownership", lambda own_in, *_a, **_kw: saved_owns.append(dict(own_in)))
+    monkeypatch.setattr(mc_cli, "cluster_mutex", lambda **_kw: contextlib.nullcontext())
+    monkeypatch.setattr(mc_cli, "cloud_configured", lambda _c: False)
+    monkeypatch.setattr(mc_cli, "load_cluster_config", lambda: dict(base_cfg))
+    monkeypatch.setattr(mc_cli, "save_cluster_config", _fake_save_cfg)
+    monkeypatch.setattr(cli_pairing, "_post_to_peers_parallel", lambda *_a, **_kw: [("host-b", True, "OK")])
+
+    # Cluster Owner A must NOT leave P2P cluster while B is hosting without transferring role first
+    rc = cli_pairing.cmd_leave(dict(base_cfg), force_abandon=False)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Cluster Owner" in err and "owner transfer" in err
+    assert saved_cfgs == []
+
+    # Admins fallback when cluster_owner is unset also blocks leaving
+    cfg_admin_fallback = dict(base_cfg, cluster_owner="", admins=["host-a"])
+    assert cli_pairing.cmd_leave(cfg_admin_fallback, force_abandon=False) == 1
+    assert saved_cfgs == []
+
+    # Legacy open cluster (no cluster_owner / admins) and --force-abandon remain allowed
+    cfg_legacy = dict(base_cfg, cluster_owner="", admins=[])
+    assert cli_pairing.cmd_leave(cfg_legacy, force_abandon=False) == 0
+    assert saved_cfgs[-1]["enabled"] is False
+
+    saved_cfgs.clear()
+    assert cli_pairing.cmd_leave(dict(base_cfg), force_abandon=True) == 0
+    assert saved_cfgs[-1]["enabled"] is False
