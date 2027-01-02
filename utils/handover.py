@@ -563,7 +563,7 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
 def handle_handover_transfer_grant(cfg: dict[str, Any], req_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Server-side handler on PREVIOUS OWNER: re-sign a fresh transfer_grant for the already-committed new owner."""
     req_id = str(req_body.get("requester_id") or "").strip()
-    manifest_sha = str(req_body.get("manifest_sha256") or "").strip().lower().lower()
+    manifest_sha = str(req_body.get("manifest_sha256") or "").strip().lower()
     if not req_id:
         return 400, {"ok": False, "msg": "Missing requester_id"}
     my_id = str(cfg.get("node_id") or "").strip()

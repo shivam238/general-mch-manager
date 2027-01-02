@@ -1598,7 +1598,7 @@ export class ClusterLockDO extends DurableObject {
       if (!Object.prototype.hasOwnProperty.call(state.member_permissions, targetId) && Object.keys(state.member_permissions).length >= 128) {
         return jsonResp({ ok: false, msg: "member_permissions limit reached" }, 400);
       }
-      const allowedPermKeys = new Set(["can_host", "can_kick", "can_invite", "can_recover", "can_cleanup"]);
+      const allowedPermKeys = new Set(["can_host", "can_backup", "can_invite", "can_recover", "can_cleanup"]);
       const cleanPerms = {};
       for (const [k, v] of Object.entries(perms)) {
         const ks = String(k).trim();
@@ -1656,7 +1656,7 @@ export class ClusterLockDO extends DurableObject {
       const reqId = String(body.requester_id || "").trim();
       const reqName = String(body.requester_name || reqId).trim();
       const phase = String(body.phase || "starting").trim();
-      const allowedPhases = new Set(["starting", "pushing", "pulling", "handover", "cloud_cleanup", "cleanup"]);
+      const allowedPhases = new Set(["starting", "pushing", "pulling", "pulling_cloud", "handover", "cloud_cleanup", "cleanup"]);
       if (!allowedPhases.has(phase)) {
         return jsonResp({ ok: false, msg: `Unsupported reserve phase '${phase}'` }, 400);
       }

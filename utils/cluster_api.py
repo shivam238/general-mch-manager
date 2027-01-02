@@ -1052,13 +1052,12 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 if target_id in cur_admins and cur_owner and sender != cur_owner:
                     _send_json(handler, {"ok": False, "msg": "Only the Cluster Owner can manage admin permissions"}, code=403)
                     return True
-                from utils.cluster_state import normalize_member_permissions
-                _allowed_pkeys = {"can_host", "can_kick", "can_invite", "can_recover", "can_cleanup"}
+                from utils.cluster_state import DEFAULT_MEMBER_PERMS, normalize_member_permissions
                 cur_all = normalize_member_permissions(cur_cfg.get("member_permissions"))
                 if target_id not in cur_all and len(cur_all) >= 128:
                     _send_json(handler, {"ok": False, "msg": "member_permissions limit reached"}, code=400)
                     return True
-                cur_all[target_id] = {str(k): bool(v) for k, v in raw_perms.items() if str(k) in _allowed_pkeys}
+                cur_all[target_id] = {str(k): bool(v) for k, v in raw_perms.items() if str(k) in DEFAULT_MEMBER_PERMS}
                 cur_cfg["member_permissions"] = cur_all
                 old_sp = cur_cfg.get("signed_policy")
                 if isinstance(old_sp, dict) and old_sp.get("policy_revision"):

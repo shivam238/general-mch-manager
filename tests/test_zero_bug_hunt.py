@@ -2436,3 +2436,106 @@ console.log("PHASE22_WORKER_OK");
 """
         res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
         assert res.returncode == 0 and "PHASE22_WORKER_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_client_worker_contract_parity_phases_and_perms():
+    """Verify every client reserve phase and DEFAULT_MEMBER_PERMS key is accepted by worker.js and cluster_api.py."""
+    import hashlib
+    import json
+    import re
+    import shutil
+    import subprocess
+    import time
+    from pathlib import Path
+    from utils import cluster_state, ed25519
+
+    worker_src = Path("cloudflare_worker/worker.js").read_text(encoding="utf-8")
+    m_phases = re.search(r"const allowedPhases = new Set\(\[([^\]]+)\]\)", worker_src)
+    assert m_phases, "allowedPhases not found in worker.js"
+    worker_phases = set(re.findall(r'"([^"]+)"', m_phases.group(1)))
+
+    # Collect all literal phase="..." arguments passed to reserve_cloud_start / CloudLeaseHeartbeat
+    used_phases: set[str] = set()
+    for py_file in Path("utils").glob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        used_phases.update(re.findall(r'phase="([a-z_]+)"', src))
+    assert "pulling_cloud" in used_phases
+    missing_phases = used_phases - worker_phases
+    assert not missing_phases, f"Client reserve phases missing from worker.js allowedPhases: {sorted(missing_phases)}"
+
+    m_perms = re.search(r"const allowedPermKeys = new Set\(\[([^\]]+)\]\)", worker_src)
+    assert m_perms, "allowedPermKeys not found in worker.js"
+    worker_perms = set(re.findall(r'"([^"]+)"', m_perms.group(1)))
+    client_perms = set(cluster_state.DEFAULT_MEMBER_PERMS.keys())
+    assert client_perms == worker_perms, f"Permission key drift: client={sorted(client_perms)} worker={sorted(worker_perms)}"
+
+    ca_src = Path("utils/cluster_api.py").read_text(encoding="utf-8")
+    assert "DEFAULT_MEMBER_PERMS" in ca_src and "can_kick" not in ca_src
+
+    node = shutil.which("node")
+    if node:
+        sk_a, pk_a = ed25519.generate_keypair()
+        sk_b, pk_b = ed25519.generate_keypair()
+        pk_a_b64 = ed25519.b64u_encode(pk_a)
+        pk_b_b64 = ed25519.b64u_encode(pk_b)
+
+        def _sh(nid, seed, pub, action, bbytes, nonce):
+            ts = str(int(time.time()))
+            bh = hashlib.sha256(bbytes).hexdigest()
+            canon = f"{ts}\n{nonce}\ncp1\n{nid}\nPOST\n{action}\n{bh}".encode()
+            return {
+                "Content-Type": "application/json",
+                "X-MC-Node-Id": nid,
+                "X-MC-Node-Ts": ts,
+                "X-MC-Node-Nonce": nonce,
+                "X-MC-Node-PubKey": pub,
+                "X-MC-Node-Sig": ed25519.b64u_encode(ed25519.sign(seed, canon)),
+                "X-MC-Ed-Sig-Ver": "2",
+            }
+
+        b_ra = json.dumps({"node_id": "alice", "node_name": "Alice", "endpoints": ["100.1.1.1:7842"], "public_key": pk_a_b64, "admins": ["alice"]}).encode()
+        b_rb = json.dumps({"node_id": "bob", "node_name": "Bob", "endpoints": ["100.1.1.2:7842"], "public_key": pk_b_b64}).encode()
+        b_pc = json.dumps({"requester_id": "alice", "phase": "pulling_cloud"}).encode()
+        b_sp = json.dumps({"requester_id": "alice", "target_id": "bob", "permissions": {"can_backup": False}}).encode()
+        tc = json.dumps({
+            "b_ra": b_ra.decode(), "h_ra": _sh("alice", sk_a, pk_a_b64, "register-peer", b_ra, "cp-1"),
+            "b_rb": b_rb.decode(), "h_rb": _sh("alice", sk_a, pk_a_b64, "register-peer", b_rb, "cp-2"),
+            "b_pc": b_pc.decode(), "h_pc": _sh("alice", sk_a, pk_a_b64, "reserve", b_pc, "cp-3"),
+            "b_sp": b_sp.decode(), "h_sp": _sh("alice", sk_a, pk_a_b64, "set-permissions", b_sp, "cp-4"),
+        })
+        js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const {{ ClusterLockDO }} = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{ sql: {{ exec: (sql, ...args) => {{
+    if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+    if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+    if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+    if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+    return {{ toArray: () => [] }};
+  }} }} }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function post(action, body, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/cp1/" + action, {{ method: "POST", body, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+let r;
+r = await post("register-peer", tc.b_ra, tc.h_ra); if (r.status !== 200) throw new Error("ra");
+r = await post("register-peer", tc.b_rb, tc.h_rb); if (r.status !== 200) throw new Error("rb");
+r = await post("reserve", tc.b_pc, tc.h_pc);
+if (r.status !== 200) throw new Error("pulling_cloud rejected: " + JSON.stringify(r));
+r = await post("set-permissions", tc.b_sp, tc.h_sp);
+if (r.status !== 200 || r.data.state.member_permissions?.bob?.can_backup !== false) {{
+  throw new Error("can_backup not persisted: " + JSON.stringify(r));
+}}
+console.log("CONTRACT_PARITY_OK");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        assert res.returncode == 0 and "CONTRACT_PARITY_OK" in res.stdout, res.stdout + "\n" + res.stderr
