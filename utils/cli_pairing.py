@@ -1133,6 +1133,14 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         )
         return 1
 
+    if cfg.get("enabled") and peers and bool(c.effective_cluster_owner(cfg)) and c.is_cluster_owner(cfg) and not force_abandon:
+        print(
+            "[FAIL] You are the Cluster Owner. Run 'mcserver owner transfer <node_id>' first,\n"
+            "or pass --force-abandon if the cluster is shutting down.",
+            file=sys.stderr,
+        )
+        return 1
+
     if c.cloud_configured(cfg):
         ok_rm, msg_rm, _ = c.remove_cloud_peer(cfg, my_id)
         if not ok_rm and not force_abandon:
