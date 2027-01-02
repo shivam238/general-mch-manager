@@ -2634,3 +2634,47 @@ def test_pending_revocations_and_first_post_v2_caps(tmp_path: Path, monkeypatch)
     assert len(seen_reqs) == 2
     assert seen_reqs[0][0] == "GET" and seen_reqs[0][1].endswith("/capabilities")
     assert seen_reqs[1][0] == "POST" and seen_reqs[1][2].get("X-MC-Ed-Sig-Ver") == "2"
+
+    # 3. Peer receiving /v1/cluster/rotate-secret with revoked_node_id also records pending_revocations
+    import io
+    import json
+    from utils import cluster_api
+
+    st_p = tmp_path / "st_peer_rot"
+    st_p.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_p))
+    sk_o, pk_o = ed25519.generate_keypair()
+    sec_old = "o" * 40
+    cfg_p = {
+        "enabled": True,
+        "cluster_id": "c-rot",
+        "node_id": "member",
+        "node_name": "Member",
+        "cluster_owner": "owner",
+        "admins": ["owner"],
+        "cluster_secret": sec_old,
+        "peers": {
+            "owner": {"name": "Owner", "endpoints": ["100.1.1.1:7842"], "public_key": ed25519.b64u_encode(pk_o)},
+            "bad": {"name": "Bad", "endpoints": ["100.1.1.9:7842"]},
+        },
+        "revoked_peers": [],
+        "pending_revocations": [],
+    }
+    cluster_state.save_cluster_config(cfg_p)
+    sent_rot = []
+    monkeypatch.setattr(cluster_api, "_send_json", lambda _h, obj, code=200: sent_rot.append((code, obj)))
+    b_rot = json.dumps({"new_secret": "n" * 40, "revoked_node_id": "bad"}).encode("utf-8")
+    h_rot = cluster_state.sign_cluster_headers(sec_old, "POST", "/v1/cluster/rotate-secret", b_rot, sender_id="owner", ed25519_seed=sk_o)
+    h_rot["Content-Length"] = str(len(b_rot))
+    cluster_api.handle_cluster_post(SimpleNamespace(headers=h_rot, rfile=io.BytesIO(b_rot)), "/v1/cluster/rotate-secret", None)
+    assert sent_rot[-1][0] == 200, sent_rot[-1]
+    after_rot = cluster_state.load_cluster_config()
+    assert "bad" in after_rot["revoked_peers"]
+    assert "bad" in after_rot["pending_revocations"]
+    cloud_sync._sync_peers_from_cloud_state(
+        after_rot,
+        {"revoked_peers": [], "peers": {"bad": {"name": "Bad", "endpoints": ["100.1.1.9:7842"]}}},
+    )
+    after_rot_sync = cluster_state.load_cluster_config()
+    assert "bad" in after_rot_sync["revoked_peers"]
+    assert "bad" not in after_rot_sync["peers"]

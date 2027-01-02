@@ -888,6 +888,10 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                     if revoked_id not in rev:
                         rev.append(revoked_id)
                     cur_cfg["revoked_peers"] = rev[-256:]
+                    pend = list(cur_cfg.get("pending_revocations") or [])
+                    if revoked_id not in pend:
+                        pend.append(revoked_id)
+                    cur_cfg["pending_revocations"] = pend[-256:]
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "node_id": cfg["node_id"]})
             return True
