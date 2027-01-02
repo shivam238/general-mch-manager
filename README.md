@@ -124,6 +124,8 @@ mcserver on
 | `mcserver menu` | Open the dashboard |
 | `mcserver on` · `off` | Start or stop hosting |
 | `mcserver pause` · `resume` | Stop Minecraft briefly, keep the network up |
+| `mcserver wake on` · `off` | Auto-start on `localhost:<port>` Join (opt-in, loopback-only) |
+| `mcserver idle` · `off` | Auto-stop empty server after 5 min (default ON; change/disable anytime) |
 | `mcserver status --watch` | Live view of host, lock and peers |
 
 <details>

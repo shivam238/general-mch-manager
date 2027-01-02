@@ -144,6 +144,8 @@ flowchart LR
 | `mcserver handover-abort [--force]` | Safely clear an interrupted `transferring` handover lock after checking Cloud & peer ownership. |
 | `mcserver recover --confirm-peer-offline` | Break-glass ownership recovery when the previous owner suffered permanent hardware loss and is verified OFF (syncs newer Cloud snapshot first if available). |
 | `mcserver agent [start\|stop\|status]` | Start, stop, or check whether `mc_agent.py` is running on port `7842` (or configured `agent_port`). |
+| `mcserver wake [status\|on [--mode local\|crossplay] [--cooldown SEC]\|off]` | Opt-in **loopback-only** (`127.0.0.1:<mc_port>`) Wake-on-Join proxy: status pings show MOTD without starting, while a Login attempt on this PC triggers `mcserver on <mode> --no-backup` (respects `can_host`, active-owner checks, and cooldown). Does not wake across Tailscale/LAN/Playit. |
+| `mcserver idle [status\|on [--minutes N]\|<minutes>\|off]` | Idle Auto-Off watcher (**default ON, 5 min**): pings the running server on loopback and runs graceful `mcserver off` (save + stop + cloud sync) after continuous `players.online == 0`. Use `mcserver idle off` to disable or `mcserver idle 10` to adjust. |
 
 ---
 

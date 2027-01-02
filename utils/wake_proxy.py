@@ -342,6 +342,7 @@ class WakeProxyManager:
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._suspended = False
+        self._saw_running = False
         self._last_trigger_ts = 0.0
         self._last_trigger_msg = ""
         self._last_error = ""
@@ -466,6 +467,7 @@ class WakeProxyManager:
         """Permanently stop the wake listener (agent shutdown)."""
         with self._lock:
             self._suspended = True
+            self._saw_running = False
             self._stop_listener_locked()
 
     def sync(self) -> dict[str, Any]:
@@ -480,6 +482,13 @@ class WakeProxyManager:
         enabled = bool(cfg.get("wake_on_join", False))
         port = int(cfg.get("mc_port") or 25565)
         mc_running = bool(self._mc_server is not None and self._mc_server.is_running())
+        with self._lock:
+            if mc_running:
+                self._saw_running = True
+            elif self._saw_running:
+                # Server crashed or exited via in-game /stop without calling /v1/local/stop.
+                self._saw_running = False
+                self._suspended = False
         if not enabled or mc_running:
             with self._lock:
                 self._stop_listener_locked()

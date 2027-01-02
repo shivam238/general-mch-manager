@@ -256,6 +256,21 @@ class WakeProxyManagerTests(unittest.TestCase):
         doc, _ = _mc_status_ping(self.port)
         self.assertIn("PassMyWorld", doc["description"]["text"])
 
+    def test_crash_or_ingame_stop_rearms_wake_proxy(self):
+        self.mgr.sync()
+        self.assertTrue(self.mgr.is_listening())
+        # Simulate /v1/local/start suspending the listener before launching Minecraft.
+        self.mgr.suspend()
+        self.assertFalse(self.mgr.is_listening())
+        # Server starts running and agent observes it.
+        self.fake_mc._running = True
+        self.assertFalse(self.mgr.sync()["listening"])
+        # Server crashes or stops via in-game /stop (no /v1/local/stop resume call).
+        self.fake_mc._running = False
+        st = self.mgr.sync()
+        self.assertFalse(st["suspended"])
+        self.assertTrue(st["listening"])
+
 
 class WakeCliTests(unittest.TestCase):
     def setUp(self):
