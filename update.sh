@@ -17,8 +17,12 @@ SCRIPT_NAME="$(basename "${SCRIPT_PATH:-passmyworld-linux.sh}")"
 
 while (( $# > 0 )); do
     case "$1" in
-        --branch) BRANCH="$2"; shift 2 ;;
-        --source) SOURCE_OVERRIDE="$2"; shift 2 ;;
+        --branch)
+            (( $# >= 2 )) || { echo "[FAIL] Missing value for --branch" >&2; exit 2; }
+            BRANCH="$2"; shift 2 ;;
+        --source)
+            (( $# >= 2 )) || { echo "[FAIL] Missing value for --source" >&2; exit 2; }
+            SOURCE_OVERRIDE="$2"; shift 2 ;;
         --no-restart) NO_RESTART=1; shift ;;
         --install) FORCE_INSTALL=1; shift ;;
         -h|--help)
@@ -349,7 +353,7 @@ if [[ -n "$SOURCE_OVERRIDE" ]]; then
 elif (( ALREADY_INSTALLED == 1 )) && [[ -d "$REPO_INSTALL/.git" ]] && command -v git >/dev/null 2>&1; then
     # Installed repo is git-managed; Step 3B backs it up and fast-forwards (falling back to GitHub archive on error).
     GIT_FAST_FORWARD=1
-elif [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/.git" && "$SCRIPT_DIR" == "$REPO_INSTALL" ]] && command -v git >/dev/null 2>&1; then
+elif (( ALREADY_INSTALLED == 1 )) && [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/.git" && "$SCRIPT_DIR" == "$REPO_INSTALL" ]] && command -v git >/dev/null 2>&1; then
     GIT_FAST_FORWARD=1
 fi
 

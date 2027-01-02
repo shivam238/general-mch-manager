@@ -134,16 +134,19 @@ def _stop_local_minecraft_for_handover(
                 env["MCSERVER_SKIP_BACKUP_PROMPT"] = "1"
                 env["MCSERVER_PLAIN_UI"] = "1"
                 env["MCSERVER_NO_CLUSTER_HOOK"] = "1"
-                r = subprocess.run(
-                    [mc_bin, "off"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=240,
-                    check=False,
-                )
+                try:
+                    r = subprocess.run(
+                        [mc_bin, "off"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=240,
+                        check=False,
+                    )
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    return False, f"Fedora mcserver off failed: {exc}"
                 if r.returncode != 0:
                     return False, f"Fedora mcserver off failed (rc={r.returncode}): {r.stdout}\n{r.stderr}".strip()
             else:
@@ -345,6 +348,21 @@ def handle_handover_prepare(
         own.pop("last_pause_expired_at", None)
         save_ownership(own)
 
+        # In Cloud mode, clear mc_state="running" on the DO before transferring ownership
+        # (commit-transfer rejects with HTTP 409 while Cloud reports MC running on the old owner).
+        from utils.cloud_sync import cloud_configured as _cloud_cfg, fetch_cloud_state as _fetch_cs, mark_cloud_stopped as _mark_stopped
+        if cfg.get("enabled") and _cloud_cfg(cfg):
+            ok_cs_p, _, cs_p = _fetch_cs(cfg)
+            if ok_cs_p and str(cs_p.get("owner_id") or "") == my_id and str(cs_p.get("mc_state") or "") == "running":
+                ok_ms_p, msg_ms_p, _ = _mark_stopped(cfg)
+                if not ok_ms_p:
+                    own["transfer_state"] = "idle"
+                    own["pending_new_owner"] = ""
+                    own["transfer_id"] = ""
+                    append_history(own, "handover_prepare_failed_cloud_stop", str(msg_ms_p))
+                    save_ownership(own)
+                    return 503, {"ok": False, "msg": f"Failed to mark host stopped in Cloud before handover: {msg_ms_p}"}
+
         # Create fast incremental/differential safety backup before transferring hosting
         try:
             bkp_res = backup_manager.create_handover_safety_backup(
@@ -458,6 +476,15 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
         if rt["running"]:
             return 409, {"ok": False, "msg": "Local Minecraft unexpectedly running; refusing commit!"}
 
+        # Ensure Cloud DO is not still marked mc_state="running" on this host before releasing ownership
+        from utils.cloud_sync import cloud_configured as _cloud_cfg_c, fetch_cloud_state as _fetch_cs_c, mark_cloud_stopped as _mark_stopped_c
+        if cfg.get("enabled") and _cloud_cfg_c(cfg):
+            ok_cs_c, _, cs_c = _fetch_cs_c(cfg)
+            if ok_cs_c and str(cs_c.get("owner_id") or "") == str(cfg["node_id"]) and str(cs_c.get("mc_state") or "") == "running":
+                ok_ms_c, msg_ms_c, _ = _mark_stopped_c(cfg)
+                if not ok_ms_c:
+                    return 503, {"ok": False, "msg": f"Failed to mark host stopped in Cloud before commit: {msg_ms_c}"}
+
         # Optional external coordinator CAS update
         coord_ok, coord_msg, _, etag = fetch_coordinator_state(cfg)
         if not coord_ok:
@@ -473,6 +500,22 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
         next_own["pending_new_owner"] = ""
         next_own["active_providers"] = []
         next_own["joining_addresses"] = {}
+        for _stale_k in (
+            "pending_cloud_sync",
+            "last_cloud_sync_error",
+            "last_cloud_sync_error_at",
+            "pending_cloud_recover",
+            "pending_cloud_commit",
+            "pending_handover_commit",
+            "paused_providers",
+            "paused_mode",
+            "requested_providers",
+            "paused_force",
+            "paused_until_epoch",
+            "paused_at_utc",
+            "last_pause_expired_at",
+        ):
+            next_own.pop(_stale_k, None)
         append_history(next_own, "handover_committed", f"new_owner={new_owner_id} epoch={new_epoch} tid={transfer_id}")
 
         if cfg.get("coordinator_url"):
@@ -613,6 +656,8 @@ def _signed_post(
         data = r.json()
     except Exception:
         data = {"ok": False, "msg": r.text[:300]}
+    if not isinstance(data, dict):
+        data = {"ok": False, "msg": "Malformed non-object JSON response"}
     return r.status_code, data
 
 
@@ -1251,8 +1296,23 @@ def perform_handover_to_me(
                 own,
             )
 
-        new_own = dict(commit_resp["ownership"])
-        new_own.pop("pending_handover_commit", None)
+        new_own = dict(commit_resp["ownership"]) if isinstance(commit_resp.get("ownership"), dict) else dict(own)
+        for _stale_k in (
+            "pending_handover_commit",
+            "pending_cloud_sync",
+            "last_cloud_sync_error",
+            "last_cloud_sync_error_at",
+            "pending_cloud_recover",
+            "pending_cloud_commit",
+            "paused_providers",
+            "paused_mode",
+            "requested_providers",
+            "paused_force",
+            "paused_until_epoch",
+            "paused_at_utc",
+            "last_pause_expired_at",
+        ):
+            new_own.pop(_stale_k, None)
         from utils.cloud_sync import cloud_configured
         if cloud_configured(cfg):
             # Saved together with ownership so a crash or network error can be retried safely.
@@ -1304,6 +1364,8 @@ def _refuse_if_peer_online_for_recovery(
 def _sync_newer_cloud_snapshot_before_recover(
     cfg: dict[str, Any],
     own: dict[str, Any],
+    *,
+    confirm_peer_offline: bool = False,
 ) -> tuple[bool, str, dict[str, Any], int, str, bool]:
     """Ensure break-glass recovery pulls any newer Cloud snapshot before updating the lock."""
     from utils.cloud_sync import fetch_cloud_state, pull_server_from_cloud
@@ -1326,6 +1388,31 @@ def _sync_newer_cloud_snapshot_before_recover(
     except (TypeError, ValueError):
         c_ep = 0
 
+    c_owner = str(cstate.get("owner_id") or "").strip()
+    c_mc_state = str(cstate.get("mc_state") or "stopped").strip().lower()
+    my_id = str(cfg.get("node_id") or "").strip()
+    if c_owner and c_owner != my_id:
+        refusal_cloud_owner = _refuse_if_peer_online_for_recovery(cfg, c_owner, own)
+        if refusal_cloud_owner is not None:
+            return (
+                False,
+                refusal_cloud_owner[1],
+                own,
+                c_ep,
+                str(own.get("last_manifest_sha256") or "").strip(),
+                False,
+            )
+        if c_mc_state == "running" and not confirm_peer_offline:
+            return (
+                False,
+                f"REFUSED: Cloud reports '{c_owner}' is actively running Minecraft (epoch {c_ep}). "
+                "Stop it there or use normal handover so world data is not split.",
+                own,
+                c_ep,
+                str(own.get("last_manifest_sha256") or "").strip(),
+                False,
+            )
+
     local_sha = str(own.get("last_manifest_sha256") or "").strip()
     pending_ho = own.get("pending_handover_commit")
     pending_ho_sha = str(pending_ho.get("manifest_sha256") or "").strip() if isinstance(pending_ho, dict) else ""
@@ -1345,7 +1432,8 @@ def _sync_newer_cloud_snapshot_before_recover(
     should_pull = False
     if c_sha and c_sha != recovery_sha:
         if pending_ho_sha:
-            should_pull = c_sync_state == "synced" and c_sha != local_sha
+            # Non-stale pending_handover_commit holds a verified P2P-applied world; never overwrite it with older Cloud snapshot.
+            should_pull = False
         else:
             should_pull = c_sync_state == "synced" or c_ep >= int(own.get("epoch") or 0) or not recovery_sha
 
@@ -1416,7 +1504,9 @@ def recover_ownership(
                 elif isinstance(pending_recover, dict) and pending_recover.get("manifest_sha256"):
                     recovery_sha = str(pending_recover["manifest_sha256"]).strip()
                 if not pending_commit:
-                    ok_sync, msg_sync, own, _, recovery_sha, _ = _sync_newer_cloud_snapshot_before_recover(cfg, own)
+                    ok_sync, msg_sync, own, _, recovery_sha, _ = _sync_newer_cloud_snapshot_before_recover(
+                        cfg, own, confirm_peer_offline=confirm_peer_offline
+                    )
                     if not ok_sync:
                         return False, msg_sync, own
                 ok_rc, msg_rc, rc_state = recover_cloud_lock(cfg, manifest_sha256=recovery_sha)
@@ -1449,10 +1539,32 @@ def recover_ownership(
                 save_ownership(own)
             return True, "Local ownership state cleaned.", own
 
-        # Always check if the peer is actually reachable first!
+        # Always check if the previous owner OR any other reachable active peer is running/newer!
         refusal = _refuse_if_peer_online_for_recovery(cfg, owner_id, own)
         if refusal is not None:
             return refusal
+        revoked_rec = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
+        local_ep_rec = int(own.get("epoch") or 1)
+        for other_pid in (cfg.get("peers") or {}).keys():
+            if other_pid in (my_id, owner_id) or other_pid in revoked_rec:
+                continue
+            ok_op, _, opdata = query_peer_status(cfg, other_pid, timeout=3.0)
+            if ok_op:
+                op_rt = opdata.get("runtime") if isinstance(opdata.get("runtime"), dict) else {}
+                op_own = opdata.get("ownership") if isinstance(opdata.get("ownership"), dict) else {}
+                op_ep = int(op_own.get("epoch") or 0)
+                if op_rt.get("running"):
+                    return (
+                        False,
+                        f"REFUSED: Peer '{other_pid}' is ONLINE and running Minecraft. Use normal handover ('mcserver on').",
+                        own,
+                    )
+                if op_ep > local_ep_rec:
+                    return (
+                        False,
+                        f"REFUSED: Peer '{other_pid}' is ONLINE with newer epoch {op_ep} (> local {local_ep_rec}). Run 'mcserver on' to sync safely.",
+                        own,
+                    )
 
         if not confirm_peer_offline:
             return (
@@ -1471,7 +1583,7 @@ def recover_ownership(
         pulled_from_cloud = False
         if use_cloud:
             ok_sync, msg_sync, own, c_ep_seen, recovery_sha, pulled_from_cloud = _sync_newer_cloud_snapshot_before_recover(
-                cfg, own
+                cfg, own, confirm_peer_offline=confirm_peer_offline
             )
             if not ok_sync:
                 return False, msg_sync, own

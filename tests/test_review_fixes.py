@@ -1136,7 +1136,10 @@ console.log('WORKER_PER_CLUSTER_SECRETS_OK');
                 s_free.bind(("127.0.0.1", 0))
                 free_port = s_free.getsockname()[1]
 
-            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(15)", "none.jar"],
+                cwd=str(srv),
+            )
             try:
                 (srv / ".mc-runner.pid").write_text(str(proc.pid), encoding="utf-8")
                 rt_up = process_guard.inspect_minecraft_runtime(srv, server_jar="none.jar", tmux_session="", mc_port=free_port)

@@ -183,6 +183,13 @@ def _safe_extract_zip_members(
                 out_fh.write(chunk)
 
 
+def _safe_level_name(raw_name: str) -> str:
+    cand = str(raw_name or "").strip()
+    if not cand or cand in (".", "..") or "/" in cand or "\\" in cand or "\x00" in cand or ":" in cand:
+        return "world"
+    return cand
+
+
 def _world_dir_names_for_server(root: Path) -> set[str]:
     level_name = "world"
     prop_path = root / "server.properties"
@@ -192,7 +199,7 @@ def _world_dir_names_for_server(root: Path) -> set[str]:
                 if "=" in line and not line.strip().startswith("#"):
                     k, v = line.split("=", 1)
                     if k.strip() == "level-name" and v.strip():
-                        level_name = v.strip()
+                        level_name = _safe_level_name(v.strip())
                         break
         except OSError:
             pass
@@ -320,7 +327,7 @@ def get_world_dirs(server_dir: Path) -> List[str]:
                 if "=" in line and not line.strip().startswith("#"):
                     k, v = line.split("=", 1)
                     if k.strip() == "level-name" and v.strip():
-                        level_name = v.strip()
+                        level_name = _safe_level_name(v.strip())
                         break
         except Exception:
             pass
@@ -1441,7 +1448,7 @@ def restore_delta_backup(
         return False, msg_own
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".mcserver-delta-restore-", dir=str(server_path.parent)))
-    rollback_dir = server_path.parent / f".mcserver-delta-rollback-{int(time.time() * 1000)}"
+    rollback_dir = server_path.parent / f".mcserver-delta-rollback-{os.getpid()}-{int(time.time() * 1000)}"
     moved_for_rollback: list[Path] = []
     placed_files: list[Path] = []
     server_path.mkdir(parents=True, exist_ok=True)
@@ -1450,6 +1457,7 @@ def restore_delta_backup(
         if progress_cb is not None:
             progress_cb(15, "Reading delta backup manifest...")
         meta: dict[str, Any] | None = None
+        seen_delta_manifest = False
         safe_members: list[tarfile.TarInfo] = []
         with tarfile.open(archive, "r:gz") as tf:
             for member in tf.getmembers():
@@ -1460,6 +1468,9 @@ def restore_delta_backup(
                     raise ValueError(f"Refusing link member in delta archive: {member.name}")
                 clean_posix = _strip_dot_slash(member.name)
                 if clean_posix == DELTA_MANIFEST_NAME:
+                    if seen_delta_manifest:
+                        raise ValueError(f"Duplicate delta manifest member in archive: {archive.name}")
+                    seen_delta_manifest = True
                     fh = tf.extractfile(member)
                     if fh is not None:
                         max_meta = 32 * 1024 * 1024
@@ -1518,11 +1529,11 @@ def restore_delta_backup(
         for rel_str in removal_rels:
             rel_p = _validate_rel_posix(rel_str)
             dest = server_path / rel_p
-            if dest.exists() and not dest.is_symlink():
+            if dest.is_file() and not dest.is_symlink():
                 rb_dest = rollback_dir / rel_p
                 rb_dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dest), str(rb_dest))
                 moved_for_rollback.append(rel_p)
+                shutil.move(str(dest), str(rb_dest))
                 parent = dest.parent
                 while parent != server_path and not parent.is_symlink() and parent.is_dir():
                     try:
@@ -1536,15 +1547,15 @@ def restore_delta_backup(
         for rel_str in backed_up_files:
             rel_p = _validate_rel_posix(rel_str)
             dest = server_path / rel_p
-            if dest.exists() and not dest.is_symlink() and rel_p not in moved_for_rollback:
+            if dest.is_file() and not dest.is_symlink() and rel_p not in moved_for_rollback:
                 rb_dest = rollback_dir / rel_p
                 rb_dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dest), str(rb_dest))
                 moved_for_rollback.append(rel_p)
+                shutil.move(str(dest), str(rb_dest))
             staged_fp = stage_dir / rel_p
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(staged_fp), str(dest))
             placed_files.append(dest)
+            shutil.move(str(staged_fp), str(dest))
 
         for rel_str in backed_up_files:
             rel_p = _validate_rel_posix(rel_str)
@@ -1570,7 +1581,16 @@ def restore_delta_backup(
                     placed.unlink()
             except OSError as rm_err:
                 rollback_errors.append(f"remove staged {placed.name}: {rm_err}")
-        for rel_p in moved_for_rollback:
+        restore_rels: list[Path] = list(moved_for_rollback)
+        if rollback_dir.is_dir():
+            seen_rb = set(restore_rels)
+            for cur_r, _dirs, files in os.walk(rollback_dir, topdown=True, followlinks=False):
+                for fn in files:
+                    rp_rb = (Path(cur_r) / fn).relative_to(rollback_dir)
+                    if rp_rb not in seen_rb:
+                        restore_rels.append(rp_rb)
+                        seen_rb.add(rp_rb)
+        for rel_p in restore_rels:
             rb_src = rollback_dir / rel_p
             dest = server_path / rel_p
             if rb_src.exists():
@@ -1645,16 +1665,28 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
 
         # Preserve top-level world directory symlinks by swapping the symlink target directory directly.
         stamp = f"{os.getpid()}-{int(time.time() * 1000)}"
-        for w in get_world_dirs(server_path):
-            link_p = server_path / w
-            staged_w = stage_dir / w
-            if link_p.is_symlink() and link_p.is_dir() and staged_w.is_dir():
-                link_raw = os.readlink(link_p)
-                real_target = link_p.resolve()
-                tmp_target = real_target.parent / f".mcserver-world-stage-{w}-{stamp}"
-                bak_target = real_target.parent / f".mcserver-world-bak-{w}-{stamp}"
-                shutil.move(str(staged_w), str(tmp_target))
-                symlink_worlds.append((w, link_raw, real_target, tmp_target, bak_target))
+        try:
+            for w in get_world_dirs(server_path):
+                link_p = server_path / w
+                staged_w = stage_dir / w
+                if link_p.is_symlink() and link_p.is_dir() and staged_w.is_dir():
+                    link_raw = os.readlink(link_p)
+                    real_target = link_p.resolve()
+                    if real_target == server_path or server_path in real_target.parents:
+                        # Internal symlink pointing inside server_path — preserve symlink itself without cross-swap.
+                        continue
+                    tmp_target = real_target.parent / f".mcserver-world-stage-{w}-{stamp}"
+                    bak_target = real_target.parent / f".mcserver-world-bak-{w}-{stamp}"
+                    shutil.move(str(staged_w), str(tmp_target))
+                    symlink_worlds.append((w, link_raw, real_target, tmp_target, bak_target))
+        except BaseException:
+            for _, _, _, tmp_target, _ in symlink_worlds:
+                if tmp_target.exists():
+                    try:
+                        safe_rmtree(tmp_target)
+                    except Exception:
+                        pass
+            raise
 
         shutil.move(str(server_path), str(rollback_dir))
 
@@ -1700,7 +1732,9 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
 
     if rollback_dir.exists():
         # Reclaim excluded top-level runtime/install directories, salvaged rollback files, & local keys after swap.
-        preserve_names = set(TAR_EXCLUDE_TOP) | {".mc_project_key", ".remote_console.json", ".mc-sync-rollback", ".pmw-server.json"}
+        local_key_names = {".mc_project_key", ".remote_console.json", ".mc-sync-rollback"}
+        preserve_names = set(TAR_EXCLUDE_TOP) | local_key_names | {".pmw-server.json"}
+        reclaim_errors: list[str] = []
         for old_entry in list(rollback_dir.iterdir()):
             ename = old_entry.name
             if ename in preserve_names or (
@@ -1708,12 +1742,35 @@ def _swap_staged_server_dir(stage_dir: Path, server_path: Path, rollback_dir: Pa
                 and not ename.startswith((".mcserver-restore-", ".mcserver-backup-"))
             ):
                 dst_item = server_path / ename
-                if (old_entry.exists() or old_entry.is_symlink()) and not (dst_item.exists() or dst_item.is_symlink()):
+                if old_entry.exists() or old_entry.is_symlink():
+                    if dst_item.exists() or dst_item.is_symlink():
+                        if (
+                            ename in local_key_names
+                            and old_entry.is_file()
+                            and not old_entry.is_symlink()
+                            and dst_item.is_file()
+                            and not dst_item.is_symlink()
+                        ):
+                            try:
+                                if (
+                                    old_entry.stat().st_size == dst_item.stat().st_size
+                                    and sha256_file(old_entry) == sha256_file(dst_item)
+                                ):
+                                    continue
+                            except OSError:
+                                pass
+                        reclaim_errors.append(f"'{ename}' already exists in restored dir (original kept in {rollback_dir})")
+                        continue
                     try:
                         shutil.move(str(old_entry), str(dst_item))
-                    except Exception:
-                        pass
+                    except Exception as mv_exc:
+                        reclaim_errors.append(f"failed reclaiming '{ename}': {mv_exc}")
         _supersede_sync_journals(server_path)
+        if reclaim_errors:
+            raise RuntimeError(
+                f"Restore completed, but reclaiming local files was incomplete ({'; '.join(reclaim_errors[:3])}). "
+                f"Rollback backup preserved at: {rollback_dir}"
+            )
         safe_rmtree(rollback_dir)
 
 
@@ -1917,10 +1974,11 @@ def create_timestamped_backup(
 
 
 def _rotate_backups(backup_dir: Path, keep: int) -> None:
+    keep_n = max(1, int(keep))
     all_zips = list(backup_dir.glob("backup_*.zip"))
     zips = sorted(all_zips, key=lambda x: x.stat().st_mtime, reverse=True)
-    if len(zips) > keep:
-        for i in range(keep, len(zips)):
+    if len(zips) > keep_n:
+        for i in range(keep_n, len(zips)):
             try:
                 zips[i].unlink()
             except Exception as e:
@@ -1945,20 +2003,22 @@ def list_backups(backup_dir: str | Path) -> List[Dict[str, Any]]:
 
 def safe_rmtree(path: Path) -> None:
     def handle_remove_readonly(func, path_str, exc_info):
-        try:
-            os.chmod(path_str, stat.S_IWRITE)
-            func(path_str)
-        except Exception:
-            pass
+        mode = (stat.S_IRWXU if os.path.isdir(path_str) else (stat.S_IRUSR | stat.S_IWUSR)) if os.name != "nt" else stat.S_IWRITE
+        os.chmod(path_str, mode)
+        func(path_str)
 
     for _attempt in range(5):
         try:
-            if path.exists():
-                shutil.rmtree(str(path), onerror=handle_remove_readonly)
-            return
+            if path.exists() or path.is_symlink():
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                else:
+                    shutil.rmtree(str(path), onerror=handle_remove_readonly)
+            if not path.exists() and not path.is_symlink():
+                return
         except Exception:
             time.sleep(0.15)
-    if path.exists():
+    if path.exists() or path.is_symlink():
         shutil.rmtree(str(path))
 
 
@@ -1976,14 +2036,23 @@ def copy_world(
         s = src_path / d
         t = dst_path / d
         if s.exists():
-            stage = dst_path / f".copy-stage-{d}-{int(time.time())}"
-            if stage.exists():
-                safe_rmtree(stage)
+            stage = Path(tempfile.mkdtemp(prefix=f".copy-stage-{d}-", dir=str(dst_path)))
+            bak_dir = dst_path / f".copy-bak-{d}-{os.getpid()}-{int(time.time() * 1000)}"
             try:
+                safe_rmtree(stage)
                 shutil.copytree(s, stage)
-                if t.exists():
-                    safe_rmtree(t)
-                os.replace(stage, t)
+                moved_old = False
+                if t.exists() or t.is_symlink():
+                    shutil.move(str(t), str(bak_dir))
+                    moved_old = True
+                try:
+                    os.replace(stage, t)
+                except Exception:
+                    if moved_old and bak_dir.exists() and not t.exists():
+                        shutil.move(str(bak_dir), str(t))
+                    raise
+                if moved_old and bak_dir.exists():
+                    safe_rmtree(bak_dir)
             except Exception:
                 safe_rmtree(stage)
                 raise

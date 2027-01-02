@@ -254,6 +254,8 @@ def _matches_other_profile(cmd_lower: str, other_servers: list[str]) -> bool:
 
 def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-server-launch.jar") -> list[int]:
     """Detect any live Java processes associated with server_dir or server_jar."""
+    if not str(server_dir or "").strip():
+        return []
     server_str = str(Path(server_dir).expanduser().resolve()).lower()
     jar_low = str(server_jar or "").lower()
     other_servers = _other_profile_server_strs(server_str)
@@ -360,6 +362,8 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
 
 
 def read_runner_pid(server_dir: str | Path) -> int | None:
+    if not str(server_dir or "").strip():
+        return None
     p = Path(server_dir).expanduser() / ".mc-runner.pid"
     if not p.is_file():
         return None
@@ -368,6 +372,45 @@ def read_runner_pid(server_dir: str | Path) -> int | None:
         return val if val > 0 else None
     except Exception:
         return None
+
+
+def _runner_pid_matches_server(pid: int | None, server_dir: str | Path, server_jar: str) -> bool:
+    """Verify a runner PID actually belongs to a Java/Minecraft process for this server (guards PID recycling)."""
+    if not pid or not pid_alive(pid):
+        return False
+    srv_str = str(Path(server_dir).expanduser().resolve()).lower() if str(server_dir or "").strip() else ""
+    jar_low = str(server_jar or "").strip().lower()
+    if platform.system() == "Linux":
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd").lower()
+            except OSError:
+                cwd = ""
+            runner_markers = ("java", "mc_agent", "mc_cli", "mcserver", "minecraft", "start.sh", "run.sh")
+            if any(m in cmdline for m in runner_markers) or (jar_low and jar_low in cmdline):
+                if srv_str and (cwd == srv_str or _cmdline_matches_server_dir(cmdline, srv_str)):
+                    return True
+                if jar_low and _cmdline_matches_jar(cmdline, jar_low):
+                    return True
+            return False
+        except OSError:
+            return False
+    try:
+        import psutil
+        proc = psutil.Process(pid)
+        name = str(proc.name() or "").lower()
+        cmd = " ".join(proc.cmdline() or []).lower()
+        cwd = str(proc.cwd() or "").lower()
+        if "java" in name or "java" in cmd or (jar_low and jar_low in cmd):
+            return bool(
+                (srv_str and (cwd == srv_str or _cmdline_matches_server_dir(cmd, srv_str)))
+                or (jar_low and _cmdline_matches_jar(cmd, jar_low))
+            )
+        return False
+    except Exception:
+        # Without Linux /proc or psutil, fail closed only against obviously recycled non-java PIDs by falling back to java_pids/tcp_up.
+        return False
 
 
 def inspect_minecraft_runtime(
@@ -383,10 +426,13 @@ def inspect_minecraft_runtime(
     tcp_up = is_port_listening_tcp(mc_port, server_dir=server_dir)
     udp_up = is_port_listening_udp(vc_port)
     runner_pid = read_runner_pid(server_dir)
-    runner_alive = pid_alive(runner_pid)
-    srv_p = Path(server_dir).expanduser()
-    wdirs = get_world_dirs(srv_p)
-    session_lock = any((srv_p / wd / "session.lock").exists() for wd in (wdirs or ["world"]))
+    runner_alive = _runner_pid_matches_server(runner_pid, server_dir, server_jar)
+    if str(server_dir or "").strip():
+        srv_p = Path(server_dir).expanduser()
+        wdirs = get_world_dirs(srv_p)
+        session_lock = any((srv_p / wd / "session.lock").exists() for wd in (wdirs or ["world"]))
+    else:
+        session_lock = False
     running = bool(pids or tmux_up or tcp_up or runner_alive)
     return {
         "running": running,

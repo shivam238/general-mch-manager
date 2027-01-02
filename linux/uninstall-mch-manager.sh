@@ -40,6 +40,12 @@ system_protected = {
     Path("/opt"),
 }
 
+system_prefixes = (
+    Path("/usr"), Path("/var"), Path("/etc"), Path("/opt"),
+    Path("/boot"), Path("/lib"), Path("/bin"), Path("/sbin"),
+)
+hidden_protected = {".config", ".local", ".ssh", ".gnupg", ".cache"}
+
 def is_safe_delete_dir(raw_path: str) -> Path | None:
     s = str(raw_path or "").strip()
     if not s:
@@ -47,9 +53,13 @@ def is_safe_delete_dir(raw_path: str) -> Path | None:
     p = Path(os.path.realpath(os.path.expanduser(s)))
     if len(p.parts) <= 2:
         return None
-    if p in system_protected:
+    if p in system_protected or any(p == sp or sp in p.parents for sp in system_prefixes):
         return None
-    if p.parent == home_dir and p.name.lower() in protected_names:
+    if p == home_dir or p in home_dir.parents or p in state_base.parents or p in share_base.parents:
+        return None
+    if p.parent == home_dir and (p.name.lower() in protected_names or p.name.lower() in hidden_protected):
+        return None
+    if home_dir.parent.name == "home" and home_dir.parent in p.parents and home_dir not in p.parents and p != home_dir:
         return None
     return p
 
@@ -246,7 +256,7 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 rm -rf "$SHARE_BASE" "$STATE_BASE"
 
 echo "[3/4] Cleaning temp files..."
-rm -rf "${TMPDIR:-/tmp}/mch-"* "${TMPDIR:-/tmp}/mc-host-manager"* 2>/dev/null || true
+find "${TMPDIR:-/tmp}" -maxdepth 1 -user "$(id -u)" \( -name 'mch-update-*' -o -name 'mch-temurin25-*' -o -name 'mc-host-manager*' \) -exec rm -rf -- {} + 2>/dev/null || true
 
 SAFE_SERVER_DIRS=()
 SAFE_BACKUP_DIRS=()

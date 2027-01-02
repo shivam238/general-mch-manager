@@ -72,9 +72,9 @@ function resolvePresignStorage(env, clusterId) {
     try {
       const parsed = JSON.parse(rawMap);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        if (parsed[clusterId] && typeof parsed[clusterId] === "object") {
+        if (Object.prototype.hasOwnProperty.call(parsed, clusterId) && parsed[clusterId] && typeof parsed[clusterId] === "object") {
           rawEntry = parsed[clusterId];
-        } else if (parsed["*"] && typeof parsed["*"] === "object") {
+        } else if (Object.prototype.hasOwnProperty.call(parsed, "*") && parsed["*"] && typeof parsed["*"] === "object") {
           rawEntry = parsed["*"];
         }
       }
@@ -533,7 +533,7 @@ export class ClusterLockDO extends DurableObject {
     if (!Number.isFinite(ts) || Math.abs(now - ts) > HMAC_WINDOW_SECONDS) {
       return { ok: false, msg: "Ed25519 timestamp outside allowed window" };
     }
-    const edNonceKey = `ed:${actor}:${hdrNonce}`;
+    const edNonceKey = JSON.stringify(["ed", actor, hdrNonce]);
     const dupEd = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", edNonceKey).toArray();
     if (dupEd.length > 0) {
       return { ok: false, msg: "Replay detected: duplicate Ed25519 nonce" };
@@ -588,17 +588,18 @@ export class ClusterLockDO extends DurableObject {
     const clusterId = parts[0] || "my-smp";
     const action = parts[1] || "state";
 
-    const nonce = (request.headers.get("X-MC-Cluster-Nonce") || "").trim();
+    const nonce = (request.headers.get("X-MC-Cluster-Nonce") || "").trim().slice(0, 128);
     if (nonce) {
+      const hmacNonceKey = `hmac:${nonce}`;
       const nowSec = Math.floor(Date.now() / 1000);
       this.ctx.storage.sql.exec("DELETE FROM seen_nonces WHERE exp < ?", nowSec);
-      const dup = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", nonce).toArray();
+      const dup = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", hmacNonceKey).toArray();
       if (dup.length > 0) {
         return jsonResp({ ok: false, msg: "Replay detected: duplicate nonce" }, 401);
       }
       const ts = Number(request.headers.get("X-MC-Cluster-TS") || "0");
       const exp = (Number.isFinite(ts) && ts > 0 ? ts : nowSec) + HMAC_WINDOW_SECONDS + 5;
-      this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", nonce, exp);
+      this.ctx.storage.sql.exec("INSERT INTO seen_nonces (nonce, exp) VALUES (?, ?)", hmacNonceKey, exp);
     }
 
     if (request.method === "GET" && (action === "state" || action === "capabilities")) {
@@ -991,14 +992,15 @@ export class ClusterLockDO extends DurableObject {
         }
       }
 
-      state.pre_start = state.epoch > 0 ? {
+      const sameRunningOwner = state.owner_id === reqId && state.mc_state === "running";
+      state.pre_start = sameRunningOwner ? (state.pre_start || null) : (state.epoch > 0 ? {
         epoch: Number(state.epoch || 0),
         owner_id: String(state.owner_id || ""),
         owner_name: String(state.owner_name || ""),
         mc_state: String(state.mc_state || "stopped"),
         sync_state: String(state.sync_state || "uninitialized"),
         manifest_sha256: String(state.manifest_sha256 || ""),
-      } : null;
+      } : null);
       state.epoch = Number(state.epoch || 0) + 1;
       state.owner_id = reqId;
       state.owner_name = reqName;
@@ -1142,7 +1144,8 @@ export class ClusterLockDO extends DurableObject {
         return jsonResp({ ok: false, msg: `Owner mismatch (${state.owner_id} != ${fromOwner})`, state }, 409);
       }
       const pending = this._activePendingStart(state);
-      if (pending && pending.node_id !== newId && pending.node_id !== state.owner_id) {
+      const allowOwnerHandover = Boolean(pending && pending.node_id === state.owner_id && pending.phase === "handover");
+      if (pending && pending.node_id !== newId && !allowOwnerHandover) {
         return jsonResp({
           ok: false,
           msg: `${pending.node_name || pending.node_id} holds an active reservation (${pending.phase || "busy"}).`,
@@ -1209,7 +1212,7 @@ export class ClusterLockDO extends DurableObject {
         if (!prevOwnerPk) {
           return jsonResp({ ok: false, msg: `Previous owner '${prevOwnerTransfer}' has no pinned Ed25519 key to verify transfer_grant` }, 403);
         }
-        const xferKey = `xfer:${tgId}:${tgFrom}:${tgTo}`;
+        const xferKey = JSON.stringify(["xfer", tgId, tgFrom, tgTo]);
         const usedXfer = this.ctx.storage.sql.exec("SELECT 1 FROM seen_nonces WHERE nonce = ?", xferKey).toArray();
         if (usedXfer.length > 0) {
           return jsonResp({ ok: false, msg: "transfer_grant has already been used" }, 403);
@@ -1250,10 +1253,10 @@ export class ClusterLockDO extends DurableObject {
       if (existingPk && reqPk && reqPk !== existingPk) {
         return jsonResp({ ok: false, msg: `Cannot replace pinned Ed25519 public key for '${nodeId}'` }, 403);
       }
-      if (existingPk && hdrNode && hdrNode !== nodeId) {
+      if (existingPk && verifiedEdActor && verifiedEdActor !== nodeId) {
         const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
         const adminsNow = Array.isArray(state.admins) ? state.admins : [];
-        if (hdrNode !== ownerIdNow && !adminsNow.includes(hdrNode)) {
+        if (verifiedEdActor !== ownerIdNow && !adminsNow.includes(verifiedEdActor)) {
           return jsonResp({ ok: false, msg: `Only '${nodeId}' or an admin can update '${nodeId}' registration` }, 403);
         }
       }
@@ -1325,18 +1328,23 @@ export class ClusterLockDO extends DurableObject {
       }
       let allowedPk = "";
       if (hdrNode === nodeId && reqPk) {
-        const targetPriv = Boolean((ownerIdRevCheck && nodeId === ownerIdRevCheck) || adminsRevCheck.includes(nodeId));
-        if (!existingPk && targetPriv && (ownerIdRevCheck || adminsRevCheck.length > 0) && !adminApprovedReadd) {
-          return jsonResp({ ok: false, msg: `Cannot self-register an unpinned key for existing owner/admin '${nodeId}'` }, 403);
+        if (existingPk && verifiedEdActor === nodeId && reqPk === existingPk) {
+          // Already verified against pinned key (and nonce consumed) at request entry.
+          allowedPk = existingPk;
+        } else {
+          const targetPriv = Boolean((ownerIdRevCheck && nodeId === ownerIdRevCheck) || adminsRevCheck.includes(nodeId));
+          if (!existingPk && targetPriv && (ownerIdRevCheck || adminsRevCheck.length > 0) && !adminApprovedReadd) {
+            return jsonResp({ ok: false, msg: `Cannot self-register an unpinned key for existing owner/admin '${nodeId}'` }, 403);
+          }
+          if (!hdrSig) {
+            return jsonResp({ ok: false, msg: `Ed25519 signature required to register '${nodeId}' key` }, 403);
+          }
+          const selfReg = await this._verifyEd25519Actor(state, action, rawText, request.headers, nodeId, reqPk);
+          if (!selfReg.ok) {
+            return jsonResp({ ok: false, msg: selfReg.msg }, 403);
+          }
+          allowedPk = reqPk;
         }
-        if (!hdrSig) {
-          return jsonResp({ ok: false, msg: `Ed25519 signature required to register '${nodeId}' key` }, 403);
-        }
-        const selfReg = await this._verifyEd25519Actor(state, action, rawText, request.headers, nodeId, reqPk);
-        if (!selfReg.ok) {
-          return jsonResp({ ok: false, msg: selfReg.msg }, 403);
-        }
-        allowedPk = reqPk;
       } else if (!existingPk && reqPk) {
         const ownerIdNow = String(state.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
         const adminsNow = Array.isArray(state.admins) ? state.admins : [];
@@ -1352,12 +1360,16 @@ export class ClusterLockDO extends DurableObject {
       }
       this._upsertPeer(state, nodeId, nodeName, body.endpoints || [], body.port || 7842, body.os || "", allowedPk);
       if (Array.isArray(body.admins) && (!Array.isArray(state.admins) || state.admins.length === 0)) {
-        const cleanAdmins = [...new Set(body.admins.map((x) => String(x || "").trim()).filter(Boolean))];
+        const cleanAdmins = [...new Set(body.admins.map((x) => String(x || "").trim()).filter((x) => x && isSafeMemberId(x)))];
         if (cleanAdmins.length > 0) state.admins = cleanAdmins;
       }
       if (!state.cluster_owner) {
-        const candOwner = String(body.cluster_owner || "").trim() || (Array.isArray(state.admins) && state.admins[0]) || "";
-        if (candOwner) state.cluster_owner = candOwner;
+        if (Array.isArray(state.admins) && state.admins.length > 0 && isSafeMemberId(String(state.admins[0] || "").trim())) {
+          state.cluster_owner = String(state.admins[0]).trim();
+        } else {
+          const candOwner = String(body.cluster_owner || "").trim();
+          if (candOwner && isSafeMemberId(candOwner)) state.cluster_owner = candOwner;
+        }
       }
       const saved = this._saveState(state, "peer_registered", `id=${nodeId}`);
       return jsonResp({ ok: true, state: saved });
@@ -1399,9 +1411,15 @@ export class ClusterLockDO extends DurableObject {
           state.revoked_peers = [...curRev, nodeId];
         }
       }
-      if (Array.isArray(state.admins) && state.admins.length > 1) {
+      if (Array.isArray(state.admins) && state.admins.length > 0) {
         const remAdmins = state.admins.filter((a) => a !== nodeId);
-        if (remAdmins.length > 0) state.admins = remAdmins;
+        if (remAdmins.length > 0) {
+          state.admins = remAdmins;
+        } else if (ownerId) {
+          state.admins = [ownerId];
+        } else {
+          state.admins = [];
+        }
       }
       const saved = this._saveState(state, "peer_removed", `id=${nodeId}`);
       return jsonResp({ ok: true, state: saved });
@@ -1563,11 +1581,14 @@ export class ClusterLockDO extends DurableObject {
       if (rolesActive && verifiedEdActor !== reqId) {
         return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${reqId}' on reserve` }, 403);
       }
-      if (phase === "cleanup") {
+      if (phase === "cloud_cleanup" || phase === "cleanup") {
         if (!this._canCleanup(state, reqId)) {
           return jsonResp({ ok: false, msg: `Cleanup permission ('can_cleanup') required for '${reqId}'`, state }, 403);
         }
       } else if (phase === "pushing") {
+        if (state.sync_state !== "synced" && state.owner_id && state.owner_id !== reqId) {
+          return jsonResp({ ok: false, msg: `Only '${state.owner_id}' can push unsynced state.`, state }, 409);
+        }
         if (state.owner_id !== reqId && !this._canHost(state, reqId)) {
           return jsonResp({ ok: false, msg: `Hosting permission ('can_host') is disabled for '${reqId}'`, state }, 403);
         }
@@ -1611,6 +1632,9 @@ export class ClusterLockDO extends DurableObject {
       const nodeId = String(body.node_id || "").trim();
       const relLease = String(body.lease_id || "").trim().slice(0, 64);
       if (!nodeId) return jsonResp({ ok: false, msg: "node_id required" }, 400);
+      if (rolesActive && verifiedEdActor !== nodeId) {
+        return jsonResp({ ok: false, msg: `Pinned Ed25519 signature required for '${nodeId}' on release-reserve` }, 403);
+      }
       const pending = this._activePendingStart(state);
       if (pending && pending.node_id === nodeId && (!pending.lease_id || pending.lease_id === relLease)) {
         state.pending_start = null;

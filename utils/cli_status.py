@@ -110,9 +110,9 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False,
                 print(f"  Cloud Lock (CF DO):  UNREACHABLE ({msg_cs})")
         for pid, ok_p, msg_p, pdata in c.query_peers_parallel(cfg, timeout=(1.5, 4.0)):
             if ok_p:
-                pr = pdata.get("runtime") or {}
-                po = pdata.get("ownership") or {}
-                op = pdata.get("active_operation") or {}
+                pr = pdata.get("runtime") if isinstance(pdata.get("runtime"), dict) else {}
+                po = pdata.get("ownership") if isinstance(pdata.get("ownership"), dict) else {}
+                op = pdata.get("active_operation") if isinstance(pdata.get("active_operation"), dict) else {}
                 op_s = str(op.get("state") or "idle").lower()
                 extra_op = f", op={op_s}:{op.get('detail') or op_s} ({c._format_op_elapsed(op.get('elapsed_s'))})" if op_s not in ("", "idle") else ""
                 print(f"  Peer ({pid}):   ONLINE (mc_running={pr.get('running')}, owner={po.get('owner_id')}, epoch={po.get('epoch')}{extra_op})")
@@ -244,9 +244,9 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False,
         print("PEERS")
         for pid, ok_p, msg_p, pdata in peer_rows:
             if ok_p:
-                pr = pdata.get("runtime") or {}
-                po = pdata.get("ownership") or {}
-                op = pdata.get("active_operation") or {}
+                pr = pdata.get("runtime") if isinstance(pdata.get("runtime"), dict) else {}
+                po = pdata.get("ownership") if isinstance(pdata.get("ownership"), dict) else {}
+                op = pdata.get("active_operation") if isinstance(pdata.get("active_operation"), dict) else {}
                 op_s = str(op.get("state") or "idle").lower()
                 if op_s not in ("", "idle") and not pr.get("running"):
                     op_lbl = f"SYNCING/STARTING ({op.get('detail') or op_s}, {c._format_op_elapsed(op.get('elapsed_s'))})"

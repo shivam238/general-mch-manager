@@ -26,7 +26,10 @@ def _cli():
 
 
 def _format_op_elapsed(elapsed_s: Any) -> str:
-    sec = max(0, int(elapsed_s or 0))
+    try:
+        sec = max(0, int(elapsed_s or 0))
+    except (TypeError, ValueError):
+        sec = 0
     return f"{sec // 60}m {sec % 60}s" if sec >= 60 else f"{sec}s"
 
 
@@ -278,6 +281,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                                     lambda cb: c.perform_handover_to_me(
                                         cfg,
                                         expected_owner_id=c_owner,
+                                        expected_cloud_epoch=c_epoch,
                                         progress_cb=cb,
                                         backup_mode=("off" if skip_backup else None),
                                     ),
@@ -540,45 +544,49 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
             c.append_history(own, "server_stopped", "graceful")
             c.save_ownership(own)
 
-            if c.cloud_configured(cfg):
-                c._set_local_operation(cfg, "pushing_cloud", "Uploading updated server to Cloud")
-                try:
-                    ok_ms, msg_ms, cs_stopped = c.mark_cloud_stopped(cfg)
-                    if not ok_ms:
+        if c.cloud_configured(cfg):
+            c._set_local_operation(cfg, "pushing_cloud", "Uploading updated server to Cloud")
+            try:
+                ok_ms, msg_ms, cs_stopped = c.mark_cloud_stopped(cfg)
+                if not ok_ms:
+                    with c.cluster_mutex(timeout_seconds=10.0):
+                        own_ms = c.load_ownership(cfg)
                         if isinstance(cs_stopped, dict) and cs_stopped.get("owner_id"):
-                            own["owner_id"] = str(cs_stopped.get("owner_id") or "")
-                            own["owner_name"] = str(cs_stopped.get("owner_name") or own["owner_id"])
+                            own_ms["owner_id"] = str(cs_stopped.get("owner_id") or "")
+                            own_ms["owner_name"] = str(cs_stopped.get("owner_name") or own_ms["owner_id"])
                             if cs_stopped.get("epoch") is not None:
-                                own["epoch"] = int(cs_stopped["epoch"])
-                        if not own.get("owner_id") or own.get("owner_id") == cfg["node_id"]:
-                            own["pending_cloud_sync"] = True
-                            own["last_cloud_sync_error"] = c.redact_cloud_secrets(f"mark-stopped failed: {msg_ms}")[:200]
-                        c.save_ownership(own)
-                        print(f"[FAIL] Refusing Cloud push: could not mark host stopped in Cloud ({msg_ms}).", file=sys.stderr)
-                        return 1
-                    exp_ep = (
-                        int(cs_stopped["epoch"])
-                        if (isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None)
-                        else None
-                    )
-                    if not c.ui_is_live():
-                        print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
-                    push_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
-                    if exp_ep is not None:
-                        push_kw["expected_epoch"] = exp_ep
-                    (ok_push, msg_push, cstate), push_s = c.run_with_progress_box(
-                        "MC SERVER • CLOUD SYNC",
-                        lambda cb: c.push_server_to_cloud(cfg, progress_cb=cb, **push_kw),
-                        label="Cloud Upload",
-                    )
-                    if not ok_push:
+                                own_ms["epoch"] = int(cs_stopped["epoch"])
+                        if not own_ms.get("owner_id") or own_ms.get("owner_id") == cfg["node_id"]:
+                            own_ms["pending_cloud_sync"] = True
+                            own_ms["last_cloud_sync_error"] = c.redact_cloud_secrets(f"mark-stopped failed: {msg_ms}")[:200]
+                        c.save_ownership(own_ms)
+                    print(f"[FAIL] Refusing Cloud push: could not mark host stopped in Cloud ({msg_ms}).", file=sys.stderr)
+                    return 1
+                exp_ep = (
+                    int(cs_stopped["epoch"])
+                    if (isinstance(cs_stopped, dict) and cs_stopped.get("epoch") is not None)
+                    else None
+                )
+                if not c.ui_is_live():
+                    print("[INFO] Syncing updated world files to Cloud so the other PC can host even when this PC is OFF...")
+                push_kw: dict[str, Any] = {"backup_file": str(own.get("last_backup_file") or "")}
+                if exp_ep is not None:
+                    push_kw["expected_epoch"] = exp_ep
+                (ok_push, msg_push, cstate), push_s = c.run_with_progress_box(
+                    "MC SERVER • CLOUD SYNC",
+                    lambda cb: c.push_server_to_cloud(cfg, progress_cb=cb, **push_kw),
+                    label="Cloud Upload",
+                )
+                if not ok_push:
+                    with c.cluster_mutex(timeout_seconds=10.0):
                         own_pf = c.load_ownership(cfg)
                         own_pf["pending_cloud_sync"] = True
                         own_pf["last_cloud_sync_error"] = c.redact_cloud_secrets(msg_push or "Cloud push failed")[:200]
                         c.save_ownership(own_pf)
-                        print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
-                        print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
-                        return 1
+                    print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
+                    print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
+                    return 1
+                with c.cluster_mutex(timeout_seconds=10.0):
                     own2 = c.load_ownership(cfg)
                     own2["epoch"] = int(cstate.get("epoch") or own2.get("epoch") or 1)
                     own2["last_manifest_sha256"] = str(cstate.get("manifest_sha256") or "")
@@ -586,13 +594,13 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                     own2.pop("last_cloud_sync_error", None)
                     own2.pop("last_cloud_sync_error_at", None)
                     c.save_ownership(own2)
-                    if c.ui_is_live():
-                        print(c.format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
-                        print()
-                    else:
-                        print(f"[ OK ] {msg_push}")
-                finally:
-                    c._set_local_operation(cfg, "idle")
+                if c.ui_is_live():
+                    print(c.format_status_row("ok", "Cloud Sync", msg_push, f"{push_s:.2f}s", msg_width=0))
+                    print()
+                else:
+                    print(f"[ OK ] {msg_push}")
+            finally:
+                c._set_local_operation(cfg, "idle")
     except TimeoutError as e:
         print(f"[WARN] Local ownership state update deferred ({e}). Run 'mcserver sync-push' if Cloud is dirty.", file=sys.stderr)
         return 1
@@ -683,23 +691,41 @@ def run_handover_and_sync_cloud(cfg: dict[str, Any], *, progress_cb=None) -> tup
         )
         ho_sha = str((new_own or {}).get("last_manifest_sha256") or "").strip()
         if not rt_ho.get("running") and ho_sha:
-            ok_cs, _, cs_ho = c.fetch_cloud_state(cfg)
-            if ok_cs and str(cs_ho.get("owner_id") or "") == cfg["node_id"] and str(cs_ho.get("mc_state") or "") == "running":
-                ok_ms, _, cs_st = c.mark_cloud_stopped(cfg)
-                if ok_ms:
-                    exp_ep = int(cs_st["epoch"]) if isinstance(cs_st, dict) and cs_st.get("epoch") is not None else None
-                    ok_sy, _, cs_sy = c.mark_cloud_synced(
-                        cfg,
-                        manifest_sha256=ho_sha,
-                        backup_file=str((new_own or {}).get("last_backup_file") or ""),
-                        expected_epoch=exp_ep,
-                    )
-                    if ok_sy and isinstance(cs_sy, dict):
-                        with c.cluster_mutex(timeout_seconds=10.0):
-                            own_sy = c.load_ownership(cfg)
-                            if cs_sy.get("epoch") is not None:
-                                own_sy["epoch"] = int(cs_sy["epoch"])
-                            own_sy["mc_state"] = "stopped"
-                            c.save_ownership(own_sy)
-                            new_own = own_sy
+            ok_cs, msg_cs, cs_ho = c.fetch_cloud_state(cfg)
+            if not ok_cs:
+                with c.cluster_mutex(timeout_seconds=10.0):
+                    own_p = c.load_ownership(cfg)
+                    own_p["pending_cloud_sync"] = True
+                    c.save_ownership(own_p)
+                return False, f"Handover applied locally, but Cloud state check failed ({msg_cs}); run 'mcserver sync-push' to finalize Cloud lock.", new_own
+            if str(cs_ho.get("owner_id") or "") == cfg["node_id"] and str(cs_ho.get("mc_state") or "") == "running":
+                ok_ms, msg_ms, cs_st = c.mark_cloud_stopped(cfg)
+                if not ok_ms:
+                    with c.cluster_mutex(timeout_seconds=10.0):
+                        own_p = c.load_ownership(cfg)
+                        own_p["pending_cloud_sync"] = True
+                        c.save_ownership(own_p)
+                    return False, f"Handover applied locally, but Cloud mark-stopped failed ({msg_ms}); run 'mcserver sync-push' to finalize Cloud lock.", new_own
+                exp_ep = int(cs_st["epoch"]) if isinstance(cs_st, dict) and cs_st.get("epoch") is not None else None
+                ok_sy, msg_sy, cs_sy = c.mark_cloud_synced(
+                    cfg,
+                    manifest_sha256=ho_sha,
+                    backup_file=str((new_own or {}).get("last_backup_file") or ""),
+                    expected_epoch=exp_ep,
+                )
+                if not ok_sy:
+                    with c.cluster_mutex(timeout_seconds=10.0):
+                        own_p = c.load_ownership(cfg)
+                        own_p["pending_cloud_sync"] = True
+                        c.save_ownership(own_p)
+                    return False, f"Handover applied locally, but Cloud mark-synced failed ({msg_sy}); run 'mcserver sync-push' to finalize Cloud lock.", new_own
+                if isinstance(cs_sy, dict):
+                    with c.cluster_mutex(timeout_seconds=10.0):
+                        own_sy = c.load_ownership(cfg)
+                        if cs_sy.get("epoch") is not None:
+                            own_sy["epoch"] = int(cs_sy["epoch"])
+                        own_sy["mc_state"] = "stopped"
+                        own_sy.pop("pending_cloud_sync", None)
+                        c.save_ownership(own_sy)
+                        new_own = own_sy
     return ok, msg, new_own

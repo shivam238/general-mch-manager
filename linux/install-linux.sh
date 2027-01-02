@@ -119,12 +119,11 @@ if [[ -z "$JAVA_BIN" && "$SKIP_JAVA" == "0" ]]; then
     api_arch="x64"
     [[ "$arch" == "aarch64" || "$arch" == "arm64" ]] && api_arch="aarch64"
     if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-        tmp_tar="${TMPDIR:-/tmp}/mch-temurin25-$$.tar.gz"
-        tmp_ext="${TMPDIR:-/tmp}/mch-temurin25-ext-$$"
-        rm -rf "$tmp_ext" "$tmp_tar"
+        tmp_jdk_dir="$(mktemp -d "${TMPDIR:-/tmp}/mch-temurin25-XXXXXX")"
+        tmp_tar="$tmp_jdk_dir/temurin25.tar.gz"
+        tmp_ext="$tmp_jdk_dir/extract"
         mkdir -p "$tmp_ext"
-        if curl -fsSL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/${api_arch}/jdk/hotspot/normal/eclipse" -o "$tmp_tar"; then
-            tar -xzf "$tmp_tar" -C "$tmp_ext"
+        if curl -fsSL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/${api_arch}/jdk/hotspot/normal/eclipse" -o "$tmp_tar" && tar -xzf "$tmp_tar" -C "$tmp_ext"; then
             top_dir=$(find "$tmp_ext" -mindepth 1 -maxdepth 1 -type d | head -n 1)
             if [[ -n "$top_dir" && -x "$top_dir/bin/java" ]]; then
                 rm -rf "$PORTABLE_JAVA_DIR"
@@ -132,7 +131,7 @@ if [[ -z "$JAVA_BIN" && "$SKIP_JAVA" == "0" ]]; then
                 JAVA_BIN="$PORTABLE_JAVA_DIR/bin/java"
             fi
         fi
-        rm -rf "$tmp_ext" "$tmp_tar"
+        rm -rf "$tmp_jdk_dir"
     fi
 fi
 
@@ -317,6 +316,13 @@ if (( SKIP_FIREWALL == 0 )); then
 fi
 
 # 8. Install & start systemd --user service (with fallback)
+PY_BIN_SD="$(command -v python3)"
+REPO_SD_ESC="${REPO_INSTALL//\\/\\\\}"
+REPO_SD_ESC="${REPO_SD_ESC//\"/\\\"}"
+REPO_SD_ESC="${REPO_SD_ESC//%/%%}"
+PY_SD_ESC="${PY_BIN_SD//\\/\\\\}"
+PY_SD_ESC="${PY_SD_ESC//\"/\\\"}"
+PY_SD_ESC="${PY_SD_ESC//%/%%}"
 cat > "$SYSTEMD_USER_DIR/mc-host-agent.service" <<EOF
 [Unit]
 Description=passmyworld-cli Multi-Host Minecraft Peer & Sync Agent
@@ -325,8 +331,8 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$REPO_INSTALL
-Environment="PYTHONPATH=$REPO_INSTALL"
-ExecStart=$(command -v python3) $REPO_INSTALL/mc_agent.py
+Environment="PYTHONPATH=$REPO_SD_ESC"
+ExecStart="$PY_SD_ESC" "$REPO_SD_ESC/mc_agent.py"
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=150

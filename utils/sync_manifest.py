@@ -435,16 +435,39 @@ def verify_manifest_digest(manifest: dict[str, Any]) -> bool:
     if not isinstance(manifest, dict):
         return False
     files_map = manifest.get("files")
-    empty_dirs = manifest.get("empty_dirs") or []
+    raw_empty = manifest.get("empty_dirs")
+    if raw_empty is None:
+        empty_dirs: list[str] = []
+    elif isinstance(raw_empty, list) and all(isinstance(x, str) for x in raw_empty):
+        empty_dirs = list(raw_empty)
+    else:
+        return False
     expected = str(manifest.get("manifest_sha256") or "")
     if not isinstance(files_map, dict) or not expected:
         return False
-    if int(manifest.get("digest_version") or 1) >= 2:
-        return _manifest_digest_content(files_map, list(empty_dirs)) == expected
-    return (
-        _manifest_digest_legacy(files_map, list(empty_dirs)) == expected
-        or _manifest_digest_content(files_map, list(empty_dirs)) == expected
-    )
+    for rp, meta in files_map.items():
+        if not isinstance(rp, str) or not isinstance(meta, dict):
+            return False
+        sz_v = meta.get("size")
+        sha_v = meta.get("sha256")
+        if isinstance(sz_v, bool) or not isinstance(sha_v, str):
+            return False
+        try:
+            if int(sz_v) < 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    try:
+        dv_raw = manifest.get("digest_version")
+        dv = 1 if dv_raw is None else int(dv_raw)
+        if dv >= 2:
+            return _manifest_digest_content(files_map, empty_dirs) == expected
+        return (
+            _manifest_digest_legacy(files_map, empty_dirs) == expected
+            or _manifest_digest_content(files_map, empty_dirs) == expected
+        )
+    except (TypeError, ValueError, KeyError):
+        return False
 
 
 def compute_sync_plan(
@@ -615,6 +638,10 @@ def write_staged_file_from_stream(
                 fh.write(chunk)
                 h.update(chunk)
                 written += len(chunk)
+                if written > expected_size:
+                    raise RuntimeError(
+                        f"Incomplete/oversized transfer for {rel_posix}: exceeded expected {expected_size} bytes"
+                    )
             fh.flush()
             os.fsync(fh.fileno())
     except Exception:
@@ -698,8 +725,14 @@ def _rollback_sync_paths(
         if rb_src.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                if dest.is_dir() and not any(dest.iterdir()):
-                    dest.rmdir()
+                if dest.is_dir() and not dest.is_symlink():
+                    # Remove nested empty dirs created by step 3b/4 bottom-up before restoring a file at `dest`.
+                    for cur_d, _, _ in os.walk(dest, topdown=False, followlinks=False):
+                        dp = Path(cur_d)
+                        if not dp.is_symlink() and dp.is_dir() and not any(dp.iterdir()):
+                            dp.rmdir()
+                if dest.is_dir() and not dest.is_symlink():
+                    raise OSError(f"Cannot restore file over non-empty directory '{rel_p.as_posix()}'")
                 try:
                     shutil.move(str(rb_src), str(dest))
                 except FileExistsError:
@@ -716,7 +749,8 @@ def _rollback_sync_paths(
 def _collect_rollback_rels(rb_dir: Path) -> list[Path]:
     restore_rels: list[Path] = []
     for cur_r, dirs, files in os.walk(rb_dir, topdown=True, followlinks=False):
-        dirs[:] = [d for d in dirs if d != ".rename_hop"]
+        if Path(cur_r) == rb_dir:
+            dirs[:] = [d for d in dirs if d != ".rename_hop"]
         for fn in files:
             if fn.startswith(SYNC_JOURNAL_FILENAME):
                 continue
@@ -895,7 +929,7 @@ def apply_staged_sync(
                 hopped_renames.append((hop_r, root / to_rel))
         for fr_rel, _ in rename_pairs:
             parent_r = (root / fr_rel).parent
-            while parent_r != root and parent_r.is_dir():
+            while parent_r != root and parent_r.is_dir() and not parent_r.is_symlink():
                 try:
                     if any(parent_r.iterdir()):
                         break
@@ -916,7 +950,7 @@ def apply_staged_sync(
             shutil.move(str(hop_r), str(dst_r))
 
         # 4. Create empty persistent directories from manifest
-        remote_empty_dirs = list(plan.get("empty_dirs") or [])
+        remote_empty_dirs = list(remote_manifest.get("empty_dirs") or [])
         keep_dir_set: set[str] = set()
         for rf_posix in remote_files:
             rf_parts = rf_posix.split("/")
@@ -935,7 +969,7 @@ def apply_staged_sync(
         # 5. Clean up empty dirs left behind after deletions OR pre-existing stale empty dirs not on source
         for rel_p in delete_rels:
             parent = (root / rel_p).parent
-            while parent != root and parent.is_dir():
+            while parent != root and parent.is_dir() and not parent.is_symlink():
                 try:
                     rel_parent = parent.relative_to(root).as_posix()
                     if rel_parent in keep_dir_set or any(parent.iterdir()):
