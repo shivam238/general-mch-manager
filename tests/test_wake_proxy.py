@@ -1,6 +1,8 @@
 """Tests for the loopback-only Minecraft Wake-on-Join proxy."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -38,6 +40,7 @@ from utils.wake_proxy import (
     encode_mc_string,
     encode_varint,
     normalize_wake_mode,
+    normalize_wake_providers,
     parse_handshake_packet,
     query_mc_players_online,
     read_varint_from_bytes,
@@ -342,6 +345,7 @@ class WakeCliTests(unittest.TestCase):
             r = requests.get(base + "/v1/local/wake/status", headers={"X-MC-Local-Token": tok}, timeout=3)
             self.assertEqual(r.status_code, 200)
             self.assertFalse(r.json()["enabled"])
+            self.assertEqual(r.json()["providers"], ["playit", "tailscale"])
             r2 = requests.post(base + "/v1/local/wake/suspend", headers={"X-MC-Local-Token": tok}, json={}, timeout=3)
             self.assertEqual(r2.status_code, 200)
             self.assertTrue(r2.json()["wake_proxy"]["suspended"])
@@ -752,16 +756,136 @@ class SmartWakeUxTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_default_spawn_wake_start_preserves_pre_sync_backup(self):
-        from utils.wake_proxy import _default_spawn_wake_start
+        from utils.wake_proxy import _default_spawn_wake_start, get_wake_start_log_path
 
-        with mock.patch("utils.wake_proxy.subprocess.Popen") as m_popen:
-            ok, _ = _default_spawn_wake_start({"profile_name": ""}, "crossplay")
-        self.assertTrue(ok)
-        m_popen.assert_called_once()
-        cmd = m_popen.call_args[0][0]
-        self.assertIn("on", cmd)
-        self.assertIn("crossplay", cmd)
-        self.assertNotIn("--no-backup", cmd)
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_wk_log_"))
+        orig = dict(os.environ)
+        try:
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(tmp)
+            os.environ["MC_BASE_STATE_DIR"] = str(tmp / "base")
+            with mock.patch("utils.wake_proxy.subprocess.Popen") as m_popen:
+                ok, msg = _default_spawn_wake_start({"profile_name": "", "wake_providers": ["tailscale", "azure"]}, "crossplay")
+            self.assertTrue(ok)
+            m_popen.assert_called_once()
+            cmd = m_popen.call_args[0][0]
+            self.assertIn("on", cmd)
+            self.assertIn("crossplay", cmd)
+            self.assertEqual(cmd[-2:], ["tailscale", "azure"])
+            self.assertNotIn("--no-backup", cmd)
+            # Output goes to wake-start.log instead of DEVNULL, and parent closes the handle.
+            self.assertEqual(m_popen.call_args.kwargs["env"].get("PYTHONUNBUFFERED"), "1")
+            stdout_arg = m_popen.call_args.kwargs.get("stdout")
+            self.assertNotEqual(stdout_arg, subprocess.DEVNULL)
+            self.assertTrue(stdout_arg.closed)
+            self.assertEqual(m_popen.call_args.kwargs.get("stderr"), subprocess.STDOUT)
+            log_p = get_wake_start_log_path(tmp / "base")
+            self.assertTrue(log_p.is_file())
+            self.assertIn("wake-start.log", msg)
+            self.assertIn("Wake start crossplay tailscale,azure", log_p.read_text(encoding="utf-8"))
+
+            with mock.patch("utils.wake_proxy.subprocess.Popen") as m_popen2:
+                ok2, _ = _default_spawn_wake_start({"profile_name": "", "wake_providers": ["tailscale"]}, "local")
+            self.assertTrue(ok2)
+            cmd2 = m_popen2.call_args[0][0]
+            self.assertEqual(cmd2[-2:], ["on", "local"])
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_normalize_wake_providers_and_cli_flag(self):
+        from utils.wake_proxy import _WARNED_WAKE_TYPOS, relay_ssh_config_warning
+
+        self.assertEqual(normalize_wake_providers(None), ["playit", "tailscale"])
+        self.assertEqual(normalize_wake_providers([]), ["playit", "tailscale"])
+        self.assertEqual(normalize_wake_providers("playit.gg, relay, tailscale, playit"), ["playit", "azure", "tailscale"])
+        self.assertEqual(normalize_wake_providers("full"), ["playit", "tailscale", "azure"])
+        # Typo-only configs fail closed to private 'tailscale' (never silently open public 'playit').
+        self.assertEqual(normalize_wake_providers(["tailscal"]), ["tailscale"])
+        self.assertEqual(normalize_wake_providers(["Tailscale", "azur"]), ["tailscale"])
+        self.assertEqual(normalize_wake_providers(123), ["tailscale"])
+        _WARNED_WAKE_TYPOS.clear()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            self.assertEqual(normalize_wake_providers(["tailscal_warn_test"], warn=True), ["tailscale"])
+            self.assertEqual(normalize_wake_providers(["Tailscale", "azur_warn_test"], warn=True), ["tailscale"])
+        self.assertIn("tailscal_warn_test", err_buf.getvalue())
+        self.assertIn("azur_warn_test", err_buf.getvalue())
+        self.assertIn("Falling back to 'tailscale'", err_buf.getvalue())
+        with self.assertRaises(ValueError):
+            normalize_wake_providers("bogus", strict=True)
+        with self.assertRaises(ValueError):
+            normalize_wake_providers("playit,bogus", strict=True)
+        with self.assertRaises(ValueError):
+            normalize_wake_providers("", strict=True)
+        self.assertIn("relay_ssh", relay_ssh_config_warning({}))
+
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_wk_provs_"))
+        orig = dict(os.environ)
+        try:
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(tmp)
+            os.environ["MC_BASE_STATE_DIR"] = str(tmp / "base")
+            os.environ["MCSERVER_PLAIN_UI"] = "1"
+            with mock.patch.object(mc_cli, "_agent_alive", return_value=False):
+                # Setting providers while mode=local saves them and prints a [NOTE].
+                buf_note = io.StringIO()
+                with contextlib.redirect_stdout(buf_note):
+                    rc_local = mc_cli.main(["wake", "on", "--providers", "tailscale"])
+                self.assertEqual(rc_local, 0)
+                self.assertEqual(load_cluster_config()["wake_providers"], ["tailscale"])
+                self.assertIn("[NOTE]", buf_note.getvalue())
+
+                # Invalid provider fails with exit code 2.
+                self.assertEqual(mc_cli.main(["wake", "on", "--providers", "bogus"]), 2)
+
+                # Selecting azure without relay_ssh emits a warning on stderr.
+                buf_on = io.StringIO()
+                buf_err = io.StringIO()
+                with contextlib.redirect_stdout(buf_on), contextlib.redirect_stderr(buf_err):
+                    rc_cp = mc_cli.main(["wake", "on", "--mode", "crossplay", "--providers", "tailscale,azure"])
+                self.assertEqual(rc_cp, 0)
+                self.assertEqual(load_cluster_config()["wake_providers"], ["tailscale", "azure"])
+                self.assertIn("providers=tailscale,azure", buf_on.getvalue())
+                self.assertIn("relay_ssh", buf_err.getvalue())
+
+                buf_st = io.StringIO()
+                buf_st_err = io.StringIO()
+                with contextlib.redirect_stdout(buf_st), contextlib.redirect_stderr(buf_st_err):
+                    rc_st = mc_cli.main(["wake", "status"])
+                self.assertEqual(rc_st, 0)
+                self.assertIn("providers=tailscale,azure", buf_st.getvalue())
+                self.assertIn("wake-start.log", buf_st.getvalue())
+                self.assertIn("relay_ssh", buf_st_err.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_menu_wake_providers_selection(self):
+        from utils.cli_lifecycle import _menu_run_wake_idle
+
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_wk_pui_"))
+        orig = dict(os.environ)
+        try:
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(tmp)
+            os.environ["MC_BASE_STATE_DIR"] = str(tmp / "base")
+            os.environ["MCSERVER_PLAIN_UI"] = "1"
+            cfg = load_cluster_config()
+            save_cluster_config(cfg)
+            picks = ["toggle_mode", "wake_providers", "wake_providers", "__back__"]
+            prov_picks = [["tailscale"], None]
+            with mock.patch.object(mc_cli, "prompt_menu_tui", side_effect=picks), \
+                 mock.patch("utils.cli_lifecycle._prompt_providers", side_effect=prov_picks) as m_prov:
+                _menu_run_wake_idle(cfg)
+            out = load_cluster_config()
+            self.assertEqual(out["wake_mode"], "crossplay")
+            self.assertEqual(out["wake_providers"], ["tailscale"])
+            self.assertEqual(m_prov.call_args_list[0].kwargs.get("default_providers"), ("playit", "tailscale"))
+            self.assertEqual(m_prov.call_args_list[1].kwargs.get("default_providers"), ("tailscale",))
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_updaters_and_uninstallers_ignore_mc_agent_wake_listener(self):
         repo = Path(__file__).resolve().parent.parent

@@ -687,13 +687,16 @@ def handle_cluster_get(handler, path: str, mc_server, wake_proxy=None, idle_watc
             if wake_proxy is not None:
                 _send_json(handler, {"ok": True, **wake_proxy.status()})
             else:
+                from utils.wake_proxy import get_wake_start_log_path, normalize_wake_providers
                 _send_json(handler, {
                     "ok": True,
                     "enabled": bool(cfg.get("wake_on_join", False)),
                     "mode": str(cfg.get("wake_mode") or "local"),
+                    "providers": normalize_wake_providers(cfg.get("wake_providers")),
                     "cooldown_seconds": int(cfg.get("wake_cooldown_seconds") or 90),
                     "listening": False,
                     "suspended": False,
+                    "log_path": str(get_wake_start_log_path()),
                 })
             return True
 

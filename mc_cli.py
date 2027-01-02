@@ -784,11 +784,18 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         print("Usage: mcserver idle [status|on [--minutes N]|<minutes>|off]", file=sys.stderr)
         return 2
     if cmd == "wake":
-        from utils.wake_proxy import clamp_wake_cooldown, normalize_wake_mode
+        from utils.wake_proxy import (
+            clamp_wake_cooldown,
+            get_wake_start_log_path,
+            normalize_wake_mode,
+            normalize_wake_providers,
+            relay_ssh_config_warning,
+        )
         sub = rest[0].lower() if rest else "status"
         if sub == "on":
             p = argparse.ArgumentParser(prog="mcserver wake on")
             p.add_argument("--mode", default=None, choices=("local", "crossplay"))
+            p.add_argument("--providers", default=None, help="Comma-separated crossplay providers: playit,tailscale,azure,full")
             p.add_argument("--cooldown", type=int, default=None)
             p.add_argument("--auto-connect", dest="auto_connect", action="store_true", default=None)
             p.add_argument("--no-auto-connect", dest="auto_connect", action="store_false")
@@ -798,6 +805,12 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             cfg["wake_on_join"] = True
             if ns.mode is not None:
                 cfg["wake_mode"] = normalize_wake_mode(ns.mode)
+            if ns.providers is not None:
+                try:
+                    cfg["wake_providers"] = normalize_wake_providers(ns.providers, strict=True)
+                except ValueError as exc:
+                    print(f"[FAIL] {exc}", file=sys.stderr)
+                    return 2
             if ns.cooldown is not None:
                 cfg["wake_cooldown_seconds"] = clamp_wake_cooldown(ns.cooldown)
             if ns.auto_connect is not None:
@@ -818,11 +831,20 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
                 msg_extra = f" | agent listening={data_w.get('listening')}"
             else:
                 msg_extra = " | start agent ('mcserver agent start') to listen"
+            mode_w = normalize_wake_mode(cfg.get("wake_mode"))
+            provs_w = normalize_wake_providers(cfg.get("wake_providers"))
+            prov_part = f", providers={','.join(provs_w)}" if mode_w == "crossplay" else ""
             print(
                 f"[ OK ] Wake-on-Join ENABLED (127.0.0.1:{cfg.get('mc_port', 25565)}, "
-                f"mode={normalize_wake_mode(cfg.get('wake_mode'))}, "
+                f"mode={mode_w}{prov_part}, "
                 f"cooldown={clamp_wake_cooldown(cfg.get('wake_cooldown_seconds'))}s{msg_extra})"
             )
+            if ns.providers is not None and mode_w != "crossplay":
+                print("[NOTE] Wake providers apply when mode=crossplay (use 'mcserver wake on --mode crossplay').")
+            if "azure" in provs_w:
+                az_warn = relay_ssh_config_warning(cfg)
+                if az_warn:
+                    print(f"[WARN] {az_warn}", file=sys.stderr)
             return 0
         if sub == "off":
             cfg["wake_on_join"] = False
@@ -845,21 +867,30 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
                     live_st = None
             en = bool(cfg.get("wake_on_join", False))
             mode_w = normalize_wake_mode(cfg.get("wake_mode"))
+            provs_w = normalize_wake_providers(cfg.get("wake_providers"))
+            prov_part = f", providers={','.join(provs_w)}" if mode_w == "crossplay" else ""
             cd_w = clamp_wake_cooldown(cfg.get("wake_cooldown_seconds"))
+            log_w = str((live_st or {}).get("log_path") or get_wake_start_log_path())
             if live_st is not None:
                 print(
                     f"Wake-on-Join: {'ENABLED' if en else 'DISABLED'} "
                     f"({live_st.get('host', '127.0.0.1')}:{live_st.get('port', cfg.get('mc_port', 25565))}, "
-                    f"mode={mode_w}, cooldown={cd_w}s, listening={live_st.get('listening')})"
+                    f"mode={mode_w}{prov_part}, cooldown={cd_w}s, listening={live_st.get('listening')})"
                 )
+                print(f"  Start log:    {log_w}")
                 if live_st.get("last_trigger_msg"):
                     print(f"  Last trigger: {live_st['last_trigger_msg']}")
                 if live_st.get("last_error"):
                     print(f"  Last error:   {live_st['last_error']}")
             else:
-                print(f"Wake-on-Join: {'ENABLED' if en else 'DISABLED'} (mode={mode_w}, cooldown={cd_w}s, agent stopped)")
+                print(f"Wake-on-Join: {'ENABLED' if en else 'DISABLED'} (mode={mode_w}{prov_part}, cooldown={cd_w}s, agent stopped)")
+                print(f"  Start log:    {log_w}")
+            if mode_w == "crossplay" and "azure" in provs_w:
+                az_warn = relay_ssh_config_warning(cfg)
+                if az_warn:
+                    print(f"[WARN] {az_warn}", file=sys.stderr)
             return 0
-        print("Usage: mcserver wake [status|on [--mode local|crossplay] [--cooldown SEC]|off]", file=sys.stderr)
+        print("Usage: mcserver wake [status|on [--mode local|crossplay] [--providers LIST] [--cooldown SEC]|off]", file=sys.stderr)
         return 2
     if cmd == "agent":
         sub = rest[0].lower() if rest else "status"

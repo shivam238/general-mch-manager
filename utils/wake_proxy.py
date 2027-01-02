@@ -31,15 +31,44 @@ MAX_HANDSHAKE_BYTES = 2048
 MAX_CONCURRENT_CONNS = 16
 SOCKET_IO_TIMEOUT = 3.0
 DEFAULT_WAKE_MODE = "local"
+DEFAULT_WAKE_PROVIDERS = ("playit", "tailscale")
+VALID_WAKE_PROVIDERS = ("playit", "tailscale", "azure")
 DEFAULT_WAKE_COOLDOWN_SECONDS = 90
 MIN_WAKE_COOLDOWN_SECONDS = 15
 MAX_WAKE_COOLDOWN_SECONDS = 600
 WAKE_BIND_HOST = "127.0.0.1"
 WAKE_STAMP_NAME = ".mc-wake-proxy.json"
+WAKE_START_LOG_NAME = "wake-start.log"
+WAKE_START_LOG_MAX_BYTES = 1_048_576
 
 # In-process registry so is_port_listening_tcp() inside the agent never waits on disk.
 _ACTIVE_PORTS_LOCK = threading.Lock()
 _ACTIVE_PORTS: set[int] = set()
+_WARNED_WAKE_TYPOS_LOCK = threading.Lock()
+_WARNED_WAKE_TYPOS: set[tuple[str, ...]] = set()
+
+
+def get_wake_start_log_path(state_dir: Path | None = None) -> Path:
+    if state_dir is None:
+        from utils.cluster_state import get_cluster_state_dir
+        state_dir = get_cluster_state_dir()
+    return Path(state_dir) / WAKE_START_LOG_NAME
+
+
+def relay_ssh_config_warning(cfg: dict[str, Any]) -> str:
+    """Return a warning message if 'azure' relay is selected without valid local relay_ssh config."""
+    prov = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    relay = prov.get("relay_ssh") if isinstance(prov.get("relay_ssh"), dict) else {}
+    host = str(relay.get("host") or "").strip()
+    key_raw = str(relay.get("key_path") or "").strip()
+    if not host or not key_raw:
+        return (
+            "Provider 'azure' selected, but providers.relay_ssh (host/key_path) "
+            "is not configured on this PC."
+        )
+    if not Path(key_raw).expanduser().is_file():
+        return f"Provider 'azure' selected, but relay_ssh key file not found: {key_raw}"
+    return ""
 
 
 def _wake_stamp_path(state_dir: Path | None = None) -> Path:
@@ -222,6 +251,81 @@ def normalize_wake_mode(mode: Any) -> str:
     return m if m in ("local", "crossplay") else DEFAULT_WAKE_MODE
 
 
+def normalize_wake_providers(raw: Any, *, strict: bool = False, warn: bool = False) -> list[str]:
+    """Normalize configured Wake-on-Join crossplay providers.
+
+    - Unset / empty config defaults to ``["playit", "tailscale"]``.
+    - Non-empty invalid entries emit an optional one-shot warning; if nothing
+      valid remains, fail closed to private ``["tailscale"]`` so a typo never
+      unexpectedly opens a public Playit tunnel.
+    """
+    tokens: list[str]
+    if raw is None:
+        if strict:
+            raise ValueError("Specify at least one provider: playit, tailscale, azure, full")
+        return list(DEFAULT_WAKE_PROVIDERS)
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        tokens = [str(t).strip() for t in raw if str(t).strip()]
+    else:
+        if strict:
+            raise ValueError("Invalid providers value. Valid: playit, tailscale, azure, full")
+        if warn:
+            key = (repr(raw),)
+            with _WARNED_WAKE_TYPOS_LOCK:
+                if key not in _WARNED_WAKE_TYPOS:
+                    _WARNED_WAKE_TYPOS.add(key)
+                    print(
+                        f"[WARN] Invalid wake_providers value {raw!r}; defaulting to 'tailscale'. "
+                        "Valid: playit, tailscale, azure, full",
+                        file=sys.stderr,
+                    )
+        return ["tailscale"]
+
+    out: list[str] = []
+    unknown: list[str] = []
+    for tok_raw in tokens:
+        tok = tok_raw.lower()
+        if tok in ("playit", "playit.gg"):
+            if "playit" not in out:
+                out.append("playit")
+        elif tok == "tailscale":
+            if "tailscale" not in out:
+                out.append("tailscale")
+        elif tok in ("azure", "relay"):
+            if "azure" not in out:
+                out.append("azure")
+        elif tok == "full":
+            for p in VALID_WAKE_PROVIDERS:
+                if p not in out:
+                    out.append(p)
+        else:
+            if strict:
+                raise ValueError(f"Unknown provider '{tok_raw}'. Valid: playit, tailscale, azure, full")
+            unknown.append(tok_raw)
+
+    if unknown and warn:
+        key = tuple(sorted({u.lower() for u in unknown}))
+        with _WARNED_WAKE_TYPOS_LOCK:
+            if key not in _WARNED_WAKE_TYPOS:
+                _WARNED_WAKE_TYPOS.add(key)
+                fallback_note = " Falling back to 'tailscale'." if not out else ""
+                print(
+                    f"[WARN] Ignoring unknown wake provider(s): {', '.join(unknown)}. "
+                    f"Valid: playit, tailscale, azure, full.{fallback_note}",
+                    file=sys.stderr,
+                )
+
+    if not out:
+        if strict:
+            raise ValueError("Specify at least one provider: playit, tailscale, azure, full")
+        if unknown:
+            return ["tailscale"]
+        return list(DEFAULT_WAKE_PROVIDERS)
+    return out
+
+
 def clamp_wake_cooldown(seconds: Any) -> int:
     try:
         val = int(seconds)
@@ -231,15 +335,18 @@ def clamp_wake_cooldown(seconds: Any) -> int:
 
 
 def _default_spawn_wake_start(cfg: dict[str, Any], mode: str) -> tuple[bool, str]:
-    """Launch ``mc_cli.py on <mode>`` in a detached subprocess."""
+    """Launch ``mc_cli.py on <mode> [providers...]`` in a detached subprocess."""
     repo_root = Path(__file__).resolve().parent.parent
     cli_path = repo_root / "mc_cli.py"
     if not cli_path.is_file():
         return False, f"CLI script not found: {cli_path}"
-    cmd = [sys.executable, str(cli_path), "on", normalize_wake_mode(mode)]
+    norm_mode = normalize_wake_mode(mode)
+    provs = normalize_wake_providers(cfg.get("wake_providers"), warn=True) if norm_mode == "crossplay" else []
+    cmd = [sys.executable, str(cli_path), "on", norm_mode, *provs]
     env = os.environ.copy()
     env["MCSERVER_PLAIN_UI"] = "1"
     env["MCSERVER_WAKE_STARTED"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
     env.setdefault("PYTHONPATH", str(repo_root))
     from utils.cluster_state import get_cluster_state_dir
     _st_dir = get_cluster_state_dir().resolve()
@@ -250,12 +357,29 @@ def _default_spawn_wake_start(cfg: dict[str, Any], mode: str) -> tuple[bool, str
         env["MC_SERVER_PROFILE"] = _st_dir.name
     else:
         env["MC_CLUSTER_STATE_DIR"] = str(_st_dir)
+    log_path = get_wake_start_log_path(_st_dir)
+    log_fh = None
+    try:
+        _st_dir.mkdir(parents=True, exist_ok=True)
+        mode_open = "wb" if (log_path.is_file() and log_path.stat().st_size > WAKE_START_LOG_MAX_BYTES) else "ab"
+        log_fh = open(log_path, mode_open)
+        prov_lbl = f" {','.join(provs)}" if provs else ""
+        header = f"\n=== Wake start {norm_mode}{prov_lbl} @ {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n"
+        log_fh.write(header.encode("utf-8", errors="replace"))
+        log_fh.flush()
+    except OSError:
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
+        log_fh = None
     kwargs: dict[str, Any] = {
         "cwd": str(repo_root),
         "env": env,
         "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stdout": log_fh if log_fh is not None else subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
         "close_fds": True,
     }
     if os.name == "nt":
@@ -266,9 +390,15 @@ def _default_spawn_wake_start(cfg: dict[str, Any], mode: str) -> tuple[bool, str
         kwargs["start_new_session"] = True
     try:
         subprocess.Popen(cmd, **kwargs)
-        return True, "Triggered"
+        return True, (f"Triggered (log: {log_path})" if log_fh is not None else "Triggered")
     except Exception as exc:
         return False, str(exc)
+    finally:
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except OSError:
+                pass
 
 
 def send_desktop_notification(title: str, message: str, *, timeout: float = 3.0) -> bool:
@@ -659,6 +789,7 @@ class WakeProxyManager:
             return {
                 "enabled": bool(cfg.get("wake_on_join", False)),
                 "mode": normalize_wake_mode(cfg.get("wake_mode")),
+                "providers": normalize_wake_providers(cfg.get("wake_providers")),
                 "cooldown_seconds": cooldown,
                 "cooldown_remaining": rem,
                 "listening": self._sock is not None,
@@ -667,6 +798,7 @@ class WakeProxyManager:
                 "suspended": self._suspended,
                 "last_trigger_msg": self._last_trigger_msg,
                 "last_error": self._last_error,
+                "log_path": str(get_wake_start_log_path(self._state_dir)),
             }
 
     def _resolve_remote_info(self, cfg: dict[str, Any]) -> dict[str, Any] | None:
@@ -1003,6 +1135,8 @@ class WakeProxyManager:
 
         cooldown = clamp_wake_cooldown(cfg.get("wake_cooldown_seconds"))
         mode = normalize_wake_mode(cfg.get("wake_mode"))
+        provs = normalize_wake_providers(cfg.get("wake_providers")) if mode == "crossplay" else []
+        mode_lbl = f"'{mode}' ({','.join(provs)})" if provs else f"'{mode}'"
         with self._lock:
             now = time.monotonic()
             if self._last_trigger_ts > 0 and (now - self._last_trigger_ts) < cooldown:
@@ -1010,7 +1144,7 @@ class WakeProxyManager:
                 conn.sendall(build_login_disconnect(f"PassMyWorld: Server is starting... rejoin in ~{rem}s."))
                 return
             self._last_trigger_ts = now
-            self._last_trigger_msg = f"Triggered '{mode}' wake start"
+            self._last_trigger_msg = f"Triggered {mode_lbl} wake start"
 
         try:
             conn.sendall(build_login_disconnect("PassMyWorld: Starting server now! Rejoin in 30-60 seconds."))
@@ -1025,7 +1159,7 @@ class WakeProxyManager:
             ok, msg = self._start_launcher(cfg, mode)
             with self._lock:
                 if ok:
-                    self._last_trigger_msg = f"Launched '{mode}' start ({time.strftime('%H:%M:%S')})"
+                    self._last_trigger_msg = f"Start triggered {mode_lbl} ({time.strftime('%H:%M:%S')}) — see {WAKE_START_LOG_NAME}"
                 else:
                     self._last_error = f"Wake launch failed: {msg}"
                     self._last_trigger_ts = 0.0

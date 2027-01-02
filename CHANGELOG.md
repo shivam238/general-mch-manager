@@ -2,6 +2,17 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.3.2 — Wake-on-Join Provider Selection & Start Logging (2027-01-02)
+
+### Added
+- **Configurable Wake-on-Join providers (`wake_providers`):** Choose which crossplay providers (`playit`, `tailscale`, `azure`, or any combination) auto-start on Minecraft Join via **Settings → Wake & Auto-Off → Wake Providers** or `mcserver wake on --mode crossplay --providers <list>`.
+- **Wake-start diagnostic log (`wake-start.log`):** Detached wake launches now write unbuffered stdout/stderr (`PYTHONUNBUFFERED=1`) to `wake-start.log` (1 MiB auto-rotate) instead of `DEVNULL`, with the log path shown in `mcserver wake status` and `/v1/local/wake/status`.
+
+### Fixed
+- **Fail-closed typo handling for `wake_providers`:** Manual config typos emit a one-shot warning and fall back to private `tailscale` instead of silently opening public `playit` (unset/empty config still defaults to `playit,tailscale`).
+- **Missing Azure relay warning:** Selecting `azure` without local `providers.relay_ssh` (`host`/`key_path`) now warns immediately in `mcserver wake on`, `mcserver wake status`, and the `Wake & Auto-Off` menu.
+- **Clearer wake status message:** Trigger message now reports `Start triggered ... — see wake-start.log` instead of implying the async start already succeeded.
+
 ## v1.3.1 — Phase 22 Security Hardening & Contract Parity Fixes (2027-01-02)
 
 ### Security

@@ -151,7 +151,7 @@ mcserver on
 | `mcserver menu` | Open the interactive dashboard |
 | `mcserver on` · `off` | Start or stop hosting (syncs automatically) |
 | `mcserver pause` · `resume` | Stop Minecraft briefly, keep tunnel/network up |
-| `mcserver wake on` · `off` | Auto-start on `localhost:<port>` Join (opt-in, loopback-only) |
+| `mcserver wake on [--mode crossplay --providers playit,tailscale]` · `off` | Auto-start on `localhost:<port>` Join (opt-in, loopback-only) |
 | `mcserver idle` · `idle off` | Auto-stop empty server after 5 min (default ON; change/disable anytime) |
 | `mcserver status --watch` | Live view of host, lock, cloud state, and peers |
 
