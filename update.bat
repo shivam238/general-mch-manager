@@ -122,7 +122,7 @@ if (-not $alreadyInstalled -and -not $isAdmin -and -not $noElevate -and [Environ
 $mcPorts = New-Object System.Collections.Generic.HashSet[int]
 [void]$mcPorts.Add(25565)
 $jarPatterns = New-Object System.Collections.Generic.List[string]
-foreach ($basePat in @('fabric-server-launch', 'cardboard-server', 'paper', 'purpur', 'forge', 'neoforge', 'server\.jar')) {
+foreach ($basePat in @('fabric-server-launch', 'quilt-server-launch', 'cardboard-server', 'paper', 'purpur', 'folia', 'pufferfish', 'leaves', 'leaf', 'quilt', 'forge', 'neoforge', 'mohist', 'arclight', 'catserver', 'magma', 'banner', 'sponge', 'spigot', 'minecraft_server', 'server\.jar')) {
     $jarPatterns.Add($basePat)
 }
 $cfgCandidates = @((Join-Path $installBase 'cluster_config.json'))
@@ -142,7 +142,7 @@ foreach ($cp in $cfgCandidates) {
     }
 }
 $jarRegex = ($jarPatterns | Select-Object -Unique) -join '|'
-$jarRegex = "-jar\s+.*($jarRegex)|(?:win_args|unix_args)\.txt"
+$jarRegex = "-jar\s+.*($jarRegex)|(?:win_args|unix_args|user_jvm_args)\.txt"
 
 $portOpen = $false
 foreach ($pt in $mcPorts) {

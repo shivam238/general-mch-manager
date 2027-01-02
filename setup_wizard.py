@@ -46,11 +46,22 @@ from utils.providers_win import collect_tailscale_info, get_lan_ipv4
 
 _PREFERRED_JAR_ORDER = (
     "fabric-server-launch.jar",
+    "quilt-server-launch.jar",
     "paper",
     "purpur",
     "folia",
+    "pufferfish",
+    "leaves",
+    "leaf",
+    "quilt",
     "neoforge",
     "forge",
+    "mohist",
+    "arclight",
+    "catserver",
+    "magma",
+    "banner",
+    "sponge",
     "spigot",
     "server.jar",
 )

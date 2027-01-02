@@ -64,10 +64,16 @@ echo "[SETUP] Checking Python 3.10+ & requests..."
 if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
     if command -v dnf >/dev/null 2>&1; then
         sudo dnf install -y python3 python3-pip python3-requests || true
+    elif command -v yum >/dev/null 2>&1; then
+        sudo yum install -y python3 python3-pip python3-requests || true
     elif command -v apt-get >/dev/null 2>&1; then
         sudo apt-get update && sudo apt-get install -y python3 python3-pip python3-requests || true
     elif command -v pacman >/dev/null 2>&1; then
         sudo pacman -Sy --noconfirm python python-pip python-requests || true
+    elif command -v zypper >/dev/null 2>&1; then
+        sudo zypper --non-interactive install python3 python3-pip python3-requests || true
+    elif command -v apk >/dev/null 2>&1; then
+        sudo apk add python3 py3-pip py3-requests || true
     fi
 fi
 python3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1 || {
@@ -82,7 +88,11 @@ if ! python3 -c "import requests" >/dev/null 2>&1; then
         || python3 -m pip install --user --break-system-packages requests >/dev/null 2>&1 \
         || {
             if command -v dnf >/dev/null 2>&1; then sudo dnf install -y python3-requests python3-psutil || true; fi
+            if command -v yum >/dev/null 2>&1; then sudo yum install -y python3-requests python3-psutil || true; fi
             if command -v apt-get >/dev/null 2>&1; then sudo apt-get install -y python3-requests python3-psutil || true; fi
+            if command -v pacman >/dev/null 2>&1; then sudo pacman -Sy --noconfirm python-requests python-psutil || true; fi
+            if command -v zypper >/dev/null 2>&1; then sudo zypper --non-interactive install python3-requests python3-psutil || true; fi
+            if command -v apk >/dev/null 2>&1; then sudo apk add py3-requests py3-psutil || true; fi
         }
 fi
 if ! python3 -c "import psutil" >/dev/null 2>&1; then

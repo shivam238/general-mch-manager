@@ -69,7 +69,7 @@ mcserver off   # save, stop, and hand it on
   <tr>
     <td valign="top">
       <strong>🧩 Your server, your way</strong><br>
-      Vanilla, Paper, Purpur, Fabric, Forge, NeoForge and more.
+      Vanilla, Paper, Purpur, Folia, Spigot, Pufferfish, Leaves, Leaf, Fabric, Quilt, Forge, NeoForge, Mohist, Arclight, CatServer, Magma, Banner, Sponge and more.
     </td>
     <td valign="top">
       <strong>🖥️ Terminal dashboard</strong><br>

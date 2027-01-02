@@ -87,9 +87,9 @@ PY
 
     local ports="${meta_out%%|||*}"
     local extra_jars="${meta_out#*|||}"
-    local pat_list='fabric-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|forge.*\.jar|neoforge.*\.jar|minecraft_server.*\.jar|server\.jar'
+    local pat_list='fabric-server-launch\.jar|quilt-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|folia.*\.jar|pufferfish.*\.jar|leaves.*\.jar|leaf.*\.jar|quilt.*\.jar|forge.*\.jar|neoforge.*\.jar|mohist.*\.jar|arclight.*\.jar|catserver.*\.jar|magma.*\.jar|banner.*\.jar|sponge.*\.jar|spigot.*\.jar|minecraft_server.*\.jar|server\.jar'
     [[ -n "$extra_jars" ]] && pat_list="${pat_list}|${extra_jars}"
-    local jar_regex="-jar[[:space:]]+.*(${pat_list})|unix_args\.txt"
+    local jar_regex="-jar[[:space:]]+.*(${pat_list})|unix_args\.txt|user_jvm_args\.txt"
 
     local java_procs
     java_procs="$(pgrep -a -x java 2>/dev/null || true)"

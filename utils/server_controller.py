@@ -444,11 +444,31 @@ class ServerController:
         if not jars:
             return None
 
-        preferred_names = ("server.jar", "fabric-server-launch.jar", "forge", "paper", "spigot")
-        for jar in jars:
-            low = jar.name.lower()
-            if any(name in low for name in preferred_names):
-                return jar
+        preferred_names = (
+            "fabric-server-launch.jar",
+            "quilt-server-launch.jar",
+            "paper",
+            "purpur",
+            "folia",
+            "pufferfish",
+            "leaves",
+            "leaf",
+            "quilt",
+            "neoforge",
+            "forge",
+            "mohist",
+            "arclight",
+            "catserver",
+            "magma",
+            "banner",
+            "sponge",
+            "spigot",
+            "server.jar",
+        )
+        for pref in preferred_names:
+            for jar in jars:
+                if pref in jar.name.lower():
+                    return jar
         return jars[0]
 
     def stop(self, timeout_seconds: float = 120.0, force_kill_on_timeout: bool = False):

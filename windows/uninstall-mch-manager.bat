@@ -201,11 +201,11 @@ try {
     }
 } catch {}
 
-$jarPat = 'fabric-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|forge.*\.jar|neoforge.*\.jar|minecraft_server.*\.jar|server\.jar'
+$jarPat = 'fabric-server-launch\.jar|quilt-server-launch\.jar|cardboard-server|paper.*\.jar|purpur.*\.jar|folia.*\.jar|pufferfish.*\.jar|leaves.*\.jar|leaf.*\.jar|quilt.*\.jar|forge.*\.jar|neoforge.*\.jar|mohist.*\.jar|arclight.*\.jar|catserver.*\.jar|magma.*\.jar|banner.*\.jar|sponge.*\.jar|spigot.*\.jar|minecraft_server.*\.jar|server\.jar'
 if ($extraJarPatterns.Count -gt 0) {
     $jarPat = "$jarPat|$($extraJarPatterns -join '|')"
 }
-$jarRegex = "-jar\s+.*($jarPat)|win_args\.txt"
+$jarRegex = "-jar\s+.*($jarPat)|(?:win_args|user_jvm_args)\.txt"
 
 $javaRunning = $false
 try {
