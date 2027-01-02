@@ -28,8 +28,10 @@ from utils.cluster_state import (
     load_cluster_config,
 )
 from utils.server_controller import ServerController
+from utils.wake_proxy import WakeProxyManager
 
 mc_agent_server = ServerController()
+mc_wake_proxy = WakeProxyManager(mc_agent_server)
 
 
 class AgentHTTPServer(ThreadingMixIn, HTTPServer):
@@ -45,7 +47,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
-        if handle_cluster_get(self, self.path, mc_agent_server):
+        if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy):
             return
         self.send_response(404)
         self.end_headers()
@@ -68,7 +70,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
-        if handle_cluster_post(self, self.path, mc_agent_server):
+        if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy):
             return
         self.send_response(404)
         self.end_headers()
@@ -123,6 +125,23 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     sync_thread = threading.Thread(target=_auto_sync_loop, daemon=True)
     sync_thread.start()
 
+    try:
+        wake_poll_s = max(0.5, float(os.environ.get("MC_WAKE_POLL_INTERVAL") or 5.0))
+    except (TypeError, ValueError):
+        wake_poll_s = 5.0
+
+    def _wake_loop() -> None:
+        while True:
+            try:
+                mc_wake_proxy.sync()
+            except Exception:
+                pass
+            if stop_evt.wait(wake_poll_s):
+                break
+
+    wake_thread = threading.Thread(target=_wake_loop, name="pmw-wake-sync", daemon=True)
+    wake_thread.start()
+
     print(f"[mc-agent] Listening on {host}:{listen_port} (node_id={cfg['node_id']})", flush=True)
     try:
         srv.serve_forever()
@@ -130,6 +149,7 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
         pass
     finally:
         stop_evt.set()
+        mc_wake_proxy.stop()
         if mc_agent_server.is_running():
             mc_agent_server.stop(timeout_seconds=120.0)
         win_providers.stop_all()

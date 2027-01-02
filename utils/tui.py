@@ -1153,6 +1153,7 @@ def build_help_sections(*, allow_console: bool = True) -> list[tuple[str, list[t
         ("mcserver recover --confirm-peer-offline", "Break-glass ownership recovery when peer PC is dead"),
         ("mcserver domain [set <dom> <tok>|off]", "Configure constant DuckDNS subdomain for Tailscale joins"),
         ("mcserver agent [start|stop|status]", "Start, stop, or check background cluster agent daemon"),
+        ("mcserver wake [status|on|off]", "Auto-start server when joining localhost:<port> in Minecraft"),
         ("mcserver update [--branch B] [--source S]", "Update passmyworld-cli safely (keeps worlds & configs)"),
         ("mcserver uninstall", "Safely uninstall passmyworld-cli (keeps worlds by default)"),
     ]

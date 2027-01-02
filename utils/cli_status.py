@@ -200,6 +200,10 @@ def cmd_status(cfg: dict[str, Any], *, brief: bool = False, watch: bool = False,
     print("LOCAL PORTS (THIS PC)")
     print(f"  Java TCP {cfg['mc_port']}:      {'listening' if rt['tcp_port_open'] else 'not listening'}")
     print(f"  VoiceChat UDP {cfg['voicechat_port']}: {'listening' if rt['udp_voicechat_open'] else 'not listening'}")
+    if cfg.get("wake_on_join"):
+        from utils.wake_proxy import wake_proxy_is_holding_port
+        wk_live = wake_proxy_is_holding_port(int(cfg.get("mc_port") or 25565))
+        print(f"  Wake-on-Join:        enabled (127.0.0.1:{cfg['mc_port']}, {'listening' if wk_live else 'idle'})")
 
     if ts is not None:
         pl_lbl = (f"Running ({pl_addr})" if pl_addr else "Running") if pl_running else (f"Stopped ({pl_addr})" if pl_addr else "Stopped")

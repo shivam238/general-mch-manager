@@ -593,7 +593,7 @@ class OfflineAutoSyncWatcher:
             _local_op_lock.release()
 
 
-def handle_cluster_get(handler, path: str, mc_server) -> bool:
+def handle_cluster_get(handler, path: str, mc_server, wake_proxy=None) -> bool:
     if path == "/v1/cluster/ping":
         payload: dict[str, Any] = {"ok": True, "service": "mc-host-agent", "os": platform.system().lower()}
         if (
@@ -665,7 +665,22 @@ def handle_cluster_get(handler, path: str, mc_server) -> bool:
                 "managed_running": mc_server.is_running(),
                 "managed_ready": mc_server.is_ready(),
                 "uptime_s": mc_server.get_uptime_seconds(),
+                "wake_proxy": wake_proxy.status() if wake_proxy is not None else None,
             })
+            return True
+
+        if path == "/v1/local/wake/status":
+            if wake_proxy is not None:
+                _send_json(handler, {"ok": True, **wake_proxy.status()})
+            else:
+                _send_json(handler, {
+                    "ok": True,
+                    "enabled": bool(cfg.get("wake_on_join", False)),
+                    "mode": str(cfg.get("wake_mode") or "local"),
+                    "cooldown_seconds": int(cfg.get("wake_cooldown_seconds") or 90),
+                    "listening": False,
+                    "suspended": False,
+                })
             return True
 
         if path.startswith("/v1/local/console/logs"):
@@ -755,7 +770,7 @@ def _verify_handover_caller(handler, path: str, body_bytes: bytes, body: dict[st
     return True, cur_cfg
 
 
-def handle_cluster_post(handler, path: str, mc_server) -> bool:
+def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None) -> bool:
     if path.startswith("/v1/cluster/"):
         try:
             body_bytes = _read_raw_body(handler)
@@ -1176,6 +1191,20 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
             _send_json(handler, {"ok": False, "msg": str(exc)}, code=500)
             return True
 
+        if path == "/v1/local/wake/suspend":
+            if wake_proxy is not None:
+                wake_proxy.suspend()
+            _send_json(handler, {"ok": True, "wake_proxy": wake_proxy.status() if wake_proxy is not None else None})
+            return True
+
+        if path == "/v1/local/wake/sync":
+            if wake_proxy is not None:
+                st_w = wake_proxy.resume() if not bool((body or {}).get("keep_suspended")) else wake_proxy.sync()
+                _send_json(handler, {"ok": True, **st_w})
+            else:
+                _send_json(handler, {"ok": True, "listening": False})
+            return True
+
         if path == "/v1/local/start":
             with _local_op_lock:
                 providers = list(body.get("providers") or [])
@@ -1190,6 +1219,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                     if cfg.get("enabled") and own.get("owner_id") != cfg["node_id"]:
                         _send_json(handler, {"ok": False, "msg": f"Cannot start: owner is {own.get('owner_id')}"}, code=409)
                         return True
+                    if wake_proxy is not None:
+                        wake_proxy.suspend()
                     rt = inspect_minecraft_runtime(
                         cfg["server_dir"],
                         server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
@@ -1211,6 +1242,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
 
                     server_dir = Path(cfg["server_dir"]).expanduser()
                     if not server_dir.is_dir():
+                        if wake_proxy is not None:
+                            wake_proxy.resume()
                         _send_json(handler, {"ok": False, "msg": f"Server directory missing: {server_dir}"}, code=400)
                         return True
 
@@ -1228,6 +1261,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                         java_bin=str(cfg.get("java_bin") or ""),
                     )
                     if not ok_s:
+                        if wake_proxy is not None:
+                            wake_proxy.resume()
                         _send_json(handler, {"ok": False, "msg": msg_s}, code=500)
                         return True
 
@@ -1237,6 +1272,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 ready = False
                 while time.monotonic() < deadline:
                     if not mc_server.is_running():
+                        if wake_proxy is not None:
+                            wake_proxy.resume()
                         tail = "\n".join(mc_server.get_logs(15))
                         _send_json(handler, {"ok": False, "msg": f"Minecraft exited during startup.\n{tail}"}, code=500)
                         return True
@@ -1261,6 +1298,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                             win_providers.stop_all()
                         except Exception:
                             pass
+                    if wake_proxy is not None:
+                        wake_proxy.resume()
                     try:
                         wait_for_minecraft_stopped(
                             server_dir,
@@ -1466,6 +1505,8 @@ def handle_cluster_post(handler, path: str, mc_server) -> bool:
                 append_history(own, "server_stopped", "graceful")
                 save_ownership(own)
                 set_active_operation(get_cluster_state_dir(), state="idle")
+                if wake_proxy is not None:
+                    wake_proxy.resume()
 
                 _send_json(handler, {"ok": True, "providers": prov_stop, "ownership": own})
                 return True

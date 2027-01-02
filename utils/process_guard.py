@@ -50,6 +50,13 @@ def _tcp_probe_hosts(server_dir: str | Path | None = None, host: str = "127.0.0.
 
 def is_port_listening_tcp(port: int, host: str = "127.0.0.1", *, server_dir: str | Path | None = None) -> bool:
     for probe_host in _tcp_probe_hosts(server_dir, host=host):
+        if probe_host in ("127.0.0.1", "localhost"):
+            try:
+                from utils.wake_proxy import wake_proxy_is_holding_port
+                if wake_proxy_is_holding_port(int(port)):
+                    continue
+            except Exception:
+                pass
         try:
             with socket.create_connection((probe_host, int(port)), timeout=0.4):
                 return True

@@ -1,0 +1,329 @@
+"""Tests for the loopback-only Minecraft Wake-on-Join proxy."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+import mc_cli
+from utils.cluster_state import load_cluster_config, save_cluster_config
+from utils.process_guard import is_port_listening_tcp
+from utils.wake_proxy import (
+    WakeProxyManager,
+    _read_mc_packet,
+    _remove_wake_stamp,
+    _write_wake_stamp,
+    build_mc_packet,
+    clamp_wake_cooldown,
+    encode_mc_string,
+    encode_varint,
+    normalize_wake_mode,
+    parse_handshake_packet,
+    read_varint_from_bytes,
+    wake_proxy_is_holding_port,
+)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _handshake_bytes(host: str, port: int, next_state: int, proto: int = 767) -> bytes:
+    payload = (
+        encode_varint(proto)
+        + encode_mc_string(host)
+        + struct.pack(">H", port)
+        + encode_varint(next_state)
+    )
+    return build_mc_packet(0x00, payload)
+
+
+def _mc_status_ping(port: int, proto: int = 767) -> tuple[dict, bytes]:
+    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+        s.sendall(_handshake_bytes("localhost", port, 1, proto=proto))
+        s.sendall(build_mc_packet(0x00, b""))
+        resp_body = _read_mc_packet(s, max_len=4096)
+        pkt_id, off = read_varint_from_bytes(resp_body, 0)
+        assert pkt_id == 0x00
+        str_len, off = read_varint_from_bytes(resp_body, off)
+        data = json.loads(resp_body[off : off + str_len].decode("utf-8"))
+        ping_payload = struct.pack(">q", 123456789)
+        s.sendall(build_mc_packet(0x01, ping_payload))
+        pong_body = _read_mc_packet(s, max_len=64)
+        pong_id, pong_off = read_varint_from_bytes(pong_body, 0)
+        assert pong_id == 0x01
+        return data, pong_body[pong_off:]
+
+
+def _mc_login_attempt(port: int, player: str = "Steve", proto: int = 767) -> str:
+    with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+        s.sendall(_handshake_bytes("localhost", port, 2, proto=proto))
+        s.sendall(build_mc_packet(0x00, encode_mc_string(player)))
+        resp_body = _read_mc_packet(s, max_len=4096)
+        pkt_id, off = read_varint_from_bytes(resp_body, 0)
+        assert pkt_id == 0x00
+        str_len, off = read_varint_from_bytes(resp_body, off)
+        doc = json.loads(resp_body[off : off + str_len].decode("utf-8"))
+        return str(doc.get("text") or "")
+
+
+class _FakeMcServer:
+    def __init__(self, running: bool = False) -> None:
+        self._running = running
+
+    def is_running(self) -> bool:
+        return self._running
+
+
+class WakeProxyProtocolTests(unittest.TestCase):
+    def test_handshake_roundtrip_and_helpers(self):
+        raw = _handshake_bytes("localhost", 25565, 2, proto=767)
+        pkt_len, off = read_varint_from_bytes(raw, 0)
+        self.assertEqual(pkt_len, len(raw) - off)
+        hs = parse_handshake_packet(raw[off:])
+        self.assertEqual(hs["protocol_version"], 767)
+        self.assertEqual(hs["host"], "localhost")
+        self.assertEqual(hs["port"], 25565)
+        self.assertEqual(hs["next_state"], 2)
+        self.assertEqual(normalize_wake_mode("crossplay"), "crossplay")
+        self.assertEqual(normalize_wake_mode("bogus"), "local")
+        self.assertEqual(clamp_wake_cooldown(1), 15)
+        self.assertEqual(clamp_wake_cooldown(9999), 600)
+        self.assertEqual(clamp_wake_cooldown("bad"), 90)
+
+
+class WakeProxyManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pmw_wake_"))
+        self.port = _free_port()
+        self.cfg = {
+            "enabled": False,
+            "node_id": "alex-linux",
+            "mc_port": self.port,
+            "server_dir": str(self.tmp),
+            "wake_on_join": True,
+            "wake_mode": "local",
+            "wake_cooldown_seconds": 60,
+        }
+        self.triggers: list[tuple[dict, str]] = []
+        self.other_host = (False, "", "")
+        self.fake_mc = _FakeMcServer(running=False)
+        self.mgr = WakeProxyManager(
+            self.fake_mc,
+            cfg_loader=lambda: dict(self.cfg),
+            start_launcher=self._record_trigger,
+            other_host_checker=lambda _c: self.other_host,
+            runtime_inspector=lambda _c: {"running": False},
+            state_dir=self.tmp,
+        )
+
+    def tearDown(self):
+        self.mgr.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _record_trigger(self, cfg: dict, mode: str) -> tuple[bool, str]:
+        self.triggers.append((cfg, mode))
+        return True, "ok"
+
+    def test_status_ping_does_not_start_and_echoes_pong(self):
+        st = self.mgr.sync()
+        self.assertTrue(st["listening"])
+        doc, pong = _mc_status_ping(self.port, proto=766)
+        self.assertEqual(doc["version"]["protocol"], 766)
+        self.assertIn("auto-start", doc["description"]["text"].lower())
+        self.assertEqual(pong, struct.pack(">q", 123456789))
+        self.assertEqual(self.triggers, [])
+
+    def test_status_ping_shows_active_other_host(self):
+        self.other_host = (True, "Alice", "100.2.3.4:25565")
+        self.mgr.sync()
+        doc, _ = _mc_status_ping(self.port)
+        self.assertIn("Alice", doc["description"]["text"])
+        self.assertIn("100.2.3.4:25565", doc["description"]["text"])
+        self.assertEqual(self.triggers, [])
+
+    def test_login_triggers_start_and_releases_port(self):
+        self.mgr.sync()
+        self.assertTrue(self.mgr.is_listening())
+        # Empty EOF probe (like is_port_listening_tcp) must NOT trigger start.
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2.0):
+            pass
+        time.sleep(0.05)
+        self.assertEqual(self.triggers, [])
+        self.assertTrue(self.mgr.is_listening())
+
+        msg = _mc_login_attempt(self.port, player="Shivam")
+        self.assertIn("Starting server", msg)
+        deadline = time.monotonic() + 2.0
+        while not self.triggers and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(self.triggers), 1)
+        self.assertEqual(self.triggers[0][1], "local")
+        # Port must be released immediately so real Minecraft can bind it.
+        self.assertFalse(self.mgr.is_listening())
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", self.port))
+
+    def test_login_refused_when_other_host_active(self):
+        self.other_host = (True, "Bob", "bob.duckdns.org:25565")
+        self.mgr.sync()
+        msg = _mc_login_attempt(self.port)
+        self.assertIn("Bob", msg)
+        self.assertIn("bob.duckdns.org:25565", msg)
+        self.assertEqual(self.triggers, [])
+        self.assertTrue(self.mgr.is_listening())
+
+    def test_login_refused_when_can_host_disabled(self):
+        self.cfg.update({
+            "enabled": True,
+            "cluster_owner": "owner1",
+            "node_id": "sam",
+            "member_permissions": {"sam": {"can_host": False}},
+        })
+        self.mgr.sync()
+        msg = _mc_login_attempt(self.port)
+        self.assertIn("can_host", msg)
+        self.assertEqual(self.triggers, [])
+
+    def test_cooldown_prevents_duplicate_triggers(self):
+        self.mgr.sync()
+        _mc_login_attempt(self.port)
+        deadline = time.monotonic() + 2.0
+        while not self.triggers and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(self.triggers), 1)
+        # sync() must keep port free while cooldown is active.
+        st = self.mgr.sync()
+        self.assertFalse(st["listening"])
+        self.assertGreater(st["cooldown_remaining"], 0)
+
+    def test_port_probe_ignores_wake_proxy_only(self):
+        self.mgr.sync()
+        self.assertTrue(wake_proxy_is_holding_port(self.port, state_dir=self.tmp))
+        self.assertFalse(is_port_listening_tcp(self.port))
+        self.mgr.suspend()
+        self.assertFalse(wake_proxy_is_holding_port(self.port, state_dir=self.tmp))
+        # A real non-wake listener must still be detected as True.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", self.port))
+        srv.listen(1)
+        try:
+            self.assertTrue(is_port_listening_tcp(self.port))
+        finally:
+            srv.close()
+        self.mgr.resume()
+        self.assertTrue(self.mgr.is_listening())
+
+    def test_stamp_file_cross_process_detection_and_stale_cleanup(self):
+        p = _free_port()
+        _write_wake_stamp(p, state_dir=self.tmp)
+        self.assertTrue(wake_proxy_is_holding_port(p, state_dir=self.tmp))
+        _remove_wake_stamp(state_dir=self.tmp, only_own_pid=True)
+        self.assertFalse(wake_proxy_is_holding_port(p, state_dir=self.tmp))
+        # Dead PID stamp is cleaned up automatically.
+        stamp = self.tmp / ".mc-wake-proxy.json"
+        stamp.write_text(json.dumps({"pid": 99999999, "port": p, "host": "127.0.0.1"}), encoding="utf-8")
+        with mock.patch("utils.process_guard.pid_alive", return_value=False):
+            self.assertFalse(wake_proxy_is_holding_port(p, state_dir=self.tmp))
+        self.assertFalse(stamp.exists())
+
+    def test_malformed_packet_does_not_crash_listener(self):
+        self.mgr.sync()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=2.0) as s:
+            s.sendall(b"\xff\xff\xff\xff\xff\xff")
+        time.sleep(0.05)
+        self.assertEqual(self.triggers, [])
+        doc, _ = _mc_status_ping(self.port)
+        self.assertIn("PassMyWorld", doc["description"]["text"])
+
+
+class WakeCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pmw_wake_cli_"))
+        self.orig_env = dict(os.environ)
+        os.environ["MC_CLUSTER_STATE_DIR"] = str(self.tmp)
+        os.environ["MC_BASE_STATE_DIR"] = str(self.tmp / "base")
+        os.environ["MCSERVER_PLAIN_UI"] = "1"
+        cfg = load_cluster_config()
+        cfg["server_dir"] = str(self.tmp / "srv")
+        (self.tmp / "srv").mkdir(parents=True, exist_ok=True)
+        save_cluster_config(cfg)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_wake_cli_on_status_off(self):
+        with mock.patch.object(mc_cli, "_agent_alive", return_value=False):
+            self.assertEqual(mc_cli.main(["wake", "on", "--mode", "crossplay", "--cooldown", "120"]), 0)
+            cfg = load_cluster_config()
+            self.assertTrue(cfg["wake_on_join"])
+            self.assertEqual(cfg["wake_mode"], "crossplay")
+            self.assertEqual(cfg["wake_cooldown_seconds"], 120)
+            self.assertEqual(mc_cli.main(["wake", "status"]), 0)
+            self.assertEqual(mc_cli.main(["wake", "off"]), 0)
+            cfg2 = load_cluster_config()
+            self.assertFalse(cfg2["wake_on_join"])
+
+    def test_local_wake_endpoints_require_auth(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from utils.cluster_api import handle_cluster_get, handle_cluster_post
+        from utils.cluster_state import get_or_create_local_token
+        import requests
+
+        tok = get_or_create_local_token()
+        mgr = WakeProxyManager(_FakeMcServer(False), runtime_inspector=lambda _c: {"running": False}, state_dir=self.tmp)
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                if not handle_cluster_get(self, self.path, _FakeMcServer(False), wake_proxy=mgr):
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if not handle_cluster_post(self, self.path, _FakeMcServer(False), wake_proxy=mgr):
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            self.assertEqual(requests.get(base + "/v1/local/wake/status", timeout=3).status_code, 401)
+            r = requests.get(base + "/v1/local/wake/status", headers={"X-MC-Local-Token": tok}, timeout=3)
+            self.assertEqual(r.status_code, 200)
+            self.assertFalse(r.json()["enabled"])
+            r2 = requests.post(base + "/v1/local/wake/suspend", headers={"X-MC-Local-Token": tok}, json={}, timeout=3)
+            self.assertEqual(r2.status_code, 200)
+            self.assertTrue(r2.json()["wake_proxy"]["suspended"])
+        finally:
+            mgr.stop()
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

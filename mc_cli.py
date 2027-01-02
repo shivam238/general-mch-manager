@@ -695,6 +695,64 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
         p.add_argument("--record-current", action="store_true")
         ns = p.parse_args(rest)
         return cmd_launch_check(cfg, record_sha=ns.record, record_current=ns.record_current)
+    if cmd == "wake":
+        from utils.wake_proxy import clamp_wake_cooldown, normalize_wake_mode
+        sub = rest[0].lower() if rest else "status"
+        if sub == "on":
+            p = argparse.ArgumentParser(prog="mcserver wake on")
+            p.add_argument("--mode", default=None, choices=("local", "crossplay"))
+            p.add_argument("--cooldown", type=int, default=None)
+            ns = p.parse_args(rest[1:])
+            cfg["wake_on_join"] = True
+            if ns.mode is not None:
+                cfg["wake_mode"] = normalize_wake_mode(ns.mode)
+            if ns.cooldown is not None:
+                cfg["wake_cooldown_seconds"] = clamp_wake_cooldown(ns.cooldown)
+            save_cluster_config(cfg)
+            msg_extra = ""
+            if _agent_alive(cfg):
+                code_w, data_w = _local_post(cfg, "/v1/local/wake/sync", {}, timeout=5.0)
+                if code_w == 200 and data_w.get("ok"):
+                    msg_extra = f" | agent listening={data_w.get('listening')}"
+            else:
+                msg_extra = " | start agent ('mcserver agent start') to listen"
+            print(
+                f"[ OK ] Wake-on-Join ENABLED (127.0.0.1:{cfg.get('mc_port', 25565)}, "
+                f"mode={normalize_wake_mode(cfg.get('wake_mode'))}, "
+                f"cooldown={clamp_wake_cooldown(cfg.get('wake_cooldown_seconds'))}s{msg_extra})"
+            )
+            return 0
+        if sub == "off":
+            cfg["wake_on_join"] = False
+            save_cluster_config(cfg)
+            if _agent_alive(cfg):
+                _local_post(cfg, "/v1/local/wake/sync", {}, timeout=5.0)
+            print("[ OK ] Wake-on-Join DISABLED")
+            return 0
+        if sub == "status":
+            live_st = None
+            if _agent_alive(cfg):
+                code_w, data_w = _local_get(cfg, "/v1/local/wake/status", timeout=4.0)
+                if code_w == 200 and data_w.get("ok"):
+                    live_st = data_w
+            en = bool(cfg.get("wake_on_join", False))
+            mode_w = normalize_wake_mode(cfg.get("wake_mode"))
+            cd_w = clamp_wake_cooldown(cfg.get("wake_cooldown_seconds"))
+            if live_st is not None:
+                print(
+                    f"Wake-on-Join: {'ENABLED' if en else 'DISABLED'} "
+                    f"({live_st.get('host', '127.0.0.1')}:{live_st.get('port', cfg.get('mc_port', 25565))}, "
+                    f"mode={mode_w}, cooldown={cd_w}s, listening={live_st.get('listening')})"
+                )
+                if live_st.get("last_trigger_msg"):
+                    print(f"  Last trigger: {live_st['last_trigger_msg']}")
+                if live_st.get("last_error"):
+                    print(f"  Last error:   {live_st['last_error']}")
+            else:
+                print(f"Wake-on-Join: {'ENABLED' if en else 'DISABLED'} (mode={mode_w}, cooldown={cd_w}s, agent stopped)")
+            return 0
+        print("Usage: mcserver wake [status|on [--mode local|crossplay] [--cooldown SEC]|off]", file=sys.stderr)
+        return 2
     if cmd == "agent":
         sub = rest[0].lower() if rest else "status"
         if sub == "start":
