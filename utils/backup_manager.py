@@ -671,6 +671,7 @@ def create_verified_tar_backup(
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "cluster_id": str(cluster_id or ""),
+            "server_uid": _read_server_uid(server_path),
             "server_dir": str(server_path),
             "server_name": server_path.name,
             "files": file_meta,
@@ -782,6 +783,7 @@ def create_delta_pre_sync_backup(
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "cluster_id": str(cluster_id or ""),
+            "server_uid": _read_server_uid(server_path),
             "server_dir": str(server_path),
             "server_name": server_path.name,
             "transfer_id": str(transfer_id or ""),
@@ -1014,8 +1016,22 @@ def get_tar_backup_kind(archive_path: str | Path) -> str:
     return "full"
 
 
+def _read_server_uid(server_path: Path) -> str:
+    """Read local server_uid from ``.pmw-server.json`` if present (never raises)."""
+    marker = Path(server_path) / ".pmw-server.json"
+    if not marker.is_file() or marker.is_symlink():
+        return ""
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            return str(data.get("server_uid") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def read_backup_owner_meta(archive_path: str | Path) -> dict[str, str]:
-    """Read cluster_id and server_dir owner metadata stored in a verified tar archive."""
+    """Read cluster_id, server_uid, and server_dir owner metadata stored in a verified tar archive."""
     archive = Path(archive_path)
     kind = get_tar_backup_kind(archive)
     manifest_name = {
@@ -1027,6 +1043,7 @@ def read_backup_owner_meta(archive_path: str | Path) -> dict[str, str]:
         return {}
     return {
         "cluster_id": str(meta.get("cluster_id") or "").strip(),
+        "server_uid": str(meta.get("server_uid") or "").strip(),
         "server_dir": str(meta.get("server_dir") or "").strip(),
         "server_name": str(meta.get("server_name") or "").strip(),
     }
@@ -1043,16 +1060,27 @@ def _check_backup_belongs_to_server(
         return True, ""
     om = read_backup_owner_meta(archive)
     m_cid = om.get("cluster_id") or ""
+    m_uid = om.get("server_uid") or ""
     m_srv = om.get("server_dir") or ""
     cid_clean = str(cluster_id or "").strip()
-    if m_cid and cid_clean:
-        if m_cid != cid_clean:
+    if m_cid and cid_clean and m_cid != cid_clean:
+        return (
+            False,
+            f"Backup '{archive.name}' belongs to cluster '{m_cid}', not '{cid_clean}'. "
+            "Refusing cross-server restore (use --force to override).",
+        )
+    cur_uid = _read_server_uid(server_path)
+    if m_uid and cur_uid:
+        if m_uid != cur_uid:
             return (
                 False,
-                f"Backup '{archive.name}' belongs to cluster '{m_cid}', not '{cid_clean}'. "
+                f"Backup '{archive.name}' belongs to a different server instance (server_uid mismatch). "
                 "Refusing cross-server restore (use --force to override).",
             )
-        # Same verified cluster_id matches even if the user renamed/moved their local server folder.
+        # Same server_uid matches even if the user renamed/moved their local server folder.
+        return True, ""
+    if m_cid and cid_clean:
+        # Legacy backup or server without .pmw-server.json: fall back to matching cluster_id.
         return True, ""
     if m_srv:
         norm_meta_srv = os.path.normcase(os.path.realpath(m_srv))
@@ -1177,6 +1205,7 @@ def create_differential_tar_backup(
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "cluster_id": str(cluster_id or ""),
+            "server_uid": _read_server_uid(server_path),
             "server_dir": str(server_path),
             "server_name": server_path.name,
             "base_archive": base_full.name,
@@ -1334,6 +1363,7 @@ def _create_world_config_delta_snapshot(
             "version": 1,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "cluster_id": str(cluster_id or ""),
+            "server_uid": _read_server_uid(server_path),
             "server_dir": str(server_path),
             "server_name": server_path.name,
             "transfer_id": "handover",
