@@ -1729,8 +1729,11 @@ def push_server_to_cloud(
             else:
                 _upload_blob_bytes(sas_url, manifest_key, manifest_bytes, content_type="application/json", extra_headers={"If-None-Match": "*"})
         except Exception as exc:
-            if "HTTP 412" in str(exc):
-                # Idempotent retry: accept existing manifest ONLY if its content hash matches manifest_sha exactly
+            err_txt = str(exc)
+            if "HTTP 412" in err_txt or "HTTP 409" in err_txt:
+                conflict_code = "HTTP 409" if "HTTP 409" in err_txt else "HTTP 412"
+                # Idempotent retry: accept existing manifest ONLY if its content hash matches manifest_sha exactly.
+                # S3 returns 412 PreconditionFailed; Azure Blob returns 409 BlobAlreadyExists.
                 try:
                     sess_chk = _http_session() or requests
                     if storage_kind == "presign":
@@ -1742,9 +1745,9 @@ def push_server_to_cloud(
                         r_ex = sess_chk.get(_blob_url(sas_url, manifest_key), headers={"x-ms-version": AZURE_API_VERSION}, timeout=30.0)
                     ex_m = r_ex.json() if r_ex.status_code == 200 else None
                     if not (isinstance(ex_m, dict) and verify_manifest_digest(ex_m) and str(ex_m.get("manifest_sha256") or "").lower() == manifest_sha):
-                        return False, f"Cloud manifest already exists with mismatched/unreadable content (HTTP 412).", {}
+                        return False, f"Cloud manifest already exists with mismatched/unreadable content ({conflict_code}).", {}
                 except Exception as exc_v:
-                    return False, f"Cloud manifest verification after HTTP 412 failed ({redact_cloud_secrets(exc_v)}).", {}
+                    return False, f"Cloud manifest verification after {conflict_code} failed ({redact_cloud_secrets(exc_v)}).", {}
             else:
                 return False, f"Cloud manifest upload failed ({redact_cloud_secrets(exc)}). Retry 'mcserver sync-push'.", {}
 
