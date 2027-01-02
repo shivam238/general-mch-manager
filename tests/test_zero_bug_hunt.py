@@ -910,3 +910,99 @@ console.log("ZBH_057_OK");
 """
     res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
     assert res.returncode == 0 and "ZBH_057_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_zbh_058_final_hardening_pass(tmp_path: Path, monkeypatch):
+    import json
+    import shutil
+    import mc_cli
+    import setup_wizard
+    from utils import cluster_state
+
+    # 1. mc_cli._extract_server_override stops at '--'
+    prof, cleaned, err = mc_cli._extract_server_override(["--server", "smp1", "kick", "--", "--server", "literal"])
+    assert err == "" and prof == "smp1" and cleaned == ["kick", "--", "--server", "literal"]
+
+    # 2. setup_wizard rejects min_ram > max_ram and invalid host server_jar
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    (srv / "world").mkdir()
+    (srv / "server.jar").write_bytes(b"JAR")
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(tmp_path / "st"))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    assert setup_wizard.run_setup_wizard(role="host", cluster_name="t", server_path=str(srv), server_jar="server.jar", min_ram="8G", max_ram="4G", non_interactive=True) == 1
+    assert setup_wizard.run_setup_wizard(role="host", cluster_name="t", server_path=str(srv), server_jar="../evil.jar", min_ram="2G", max_ram="4G", non_interactive=True) == 1
+
+    # 3. worker.js advertises ed25519_sig_v2 and hashes >128-char nonces (no prefix collision)
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    js = r"""
+import { readFileSync } from "node:fs";
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\s+.*from\s+["']cloudflare:workers["'];\s*$/m, "class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }");
+const { ClusterLockDO } = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+let saved = null;
+const seen = new Map();
+const fakeCtx = {
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: { sql: { exec: (sql, ...args) => {
+    if (sql.startsWith("SELECT payload")) return { toArray: () => saved ? [{ payload: saved }] : [] };
+    if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+    if (sql.startsWith("SELECT 1 FROM seen_nonces")) return { toArray: () => seen.has(args[0]) ? [{ 1: 1 }] : [] };
+    if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+    return { toArray: () => [] };
+  } } }
+};
+const doObj = new ClusterLockDO(fakeCtx, {});
+const pref = "a".repeat(140);
+const r1 = await doObj.fetch(new Request("https://do.internal/c1/capabilities", { method: "GET", headers: { "X-MC-Cluster-Nonce": pref + "1" } }));
+const d1 = await r1.json();
+if (r1.status !== 200 || d1.capabilities?.ed25519_sig_v2 !== true) throw new Error("missing ed25519_sig_v2 cap: " + JSON.stringify(d1));
+const r2 = await doObj.fetch(new Request("https://do.internal/c1/capabilities", { method: "GET", headers: { "X-MC-Cluster-Nonce": pref + "2" } }));
+if (r2.status !== 200) throw new Error("distinct >128-char nonces collided! status=" + r2.status);
+console.log("ZBH_058_OK");
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "ZBH_058_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+    # 4. cmd_pair_join rolls back config when register_cloud_peer fails
+    import argparse
+    import base64
+    from utils import cli_pairing, cloud_sync
+    st2 = tmp_path / "st2"
+    st2.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st2))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    monkeypatch.setattr(mc_cli, "ensure_local_agent", lambda *_a, **_kw: (True, "mock"))
+    monkeypatch.setattr(mc_cli, "register_cloud_peer", lambda *_a, **_kw: (False, "forbidden", {}))
+    monkeypatch.setattr(cloud_sync, "register_cloud_peer", lambda *_a, **_kw: (False, "forbidden", {}))
+    tok_raw = base64.urlsafe_b64encode(json.dumps({
+        "v": 3,
+        "cluster_id": "rb-test",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://w.example",
+        "cloud_auth_mode": "presign",
+        "initial_owner_id": "host-a",
+        "peer": {"node_id": "host-a", "endpoints": ["100.1.1.1:7842"]},
+    }).encode("utf-8")).decode("ascii")
+    args = argparse.Namespace(
+        token=f"MCHOST-PAIR-v1:{tok_raw}",
+        my_id="joiner-1",
+        my_name="Joiner",
+        my_ip="",
+        port=0,
+        smp_root=str(tmp_path / "smp-rb"),
+        jar="",
+        mc_port=None,
+        voicechat_port=None,
+        min_ram="",
+        max_ram="",
+        yes=True,
+    )
+    cfg_init = cluster_state.load_cluster_config()
+    rc = cli_pairing.cmd_pair_join(cfg_init, args)
+    assert rc == 1
+    assert not (st2 / "cluster_config.json").exists()

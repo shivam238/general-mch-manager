@@ -330,7 +330,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=$REPO_INSTALL
+WorkingDirectory=${REPO_INSTALL//%/%%}
 Environment="PYTHONPATH=$REPO_SD_ESC"
 ExecStart="$PY_SD_ESC" "$REPO_SD_ESC/mc_agent.py"
 Restart=on-failure

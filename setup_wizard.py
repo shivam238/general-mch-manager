@@ -946,6 +946,9 @@ def _run_setup_wizard_impl(
             def_jar_txt = str(cfg.get("server_jar") or "server.jar") if already_enabled_same_cluster else "server.jar"
             chosen_jar = def_jar_txt if non_interactive else _prompt("Server JAR filename (e.g. server.jar, paper.jar, fabric-server-launch.jar)", def_jar_txt)
 
+    if not chosen_jar or "/" in chosen_jar or "\\" in chosen_jar or ".." in chosen_jar or not chosen_jar.lower().endswith(".jar"):
+        print(f"[FAIL] Invalid server JAR filename: {chosen_jar!r}", file=sys.stderr)
+        return 1
     det_mc, det_vc = _read_server_properties_ports(server_dir)
     prof_slug_preview = str(explicit_prof or get_active_profile_name() or cfg.get("profile_name") or cid)
     free_mc = allocate_next_mc_port(det_mc, exclude_profile=prof_slug_preview)
@@ -956,6 +959,12 @@ def _run_setup_wizard_impl(
         print(f"[INFO] VoiceChat port {det_vc} already used by another server profile; suggesting free UDP port {free_vc}.")
     chosen_mc_port = mc_port if mc_port is not None else (free_mc if non_interactive else _prompt_int("Minecraft TCP port", free_mc, min_val=1, max_val=65535))
     chosen_vc_port = voicechat_port if voicechat_port is not None else (free_vc if non_interactive else _prompt_int("Simple Voice Chat UDP port (0 if unused)", free_vc, min_val=0, max_val=65535))
+    if isinstance(chosen_mc_port, bool) or not (1 <= int(chosen_mc_port) <= 65535):
+        print(f"[FAIL] Invalid mc_port: {chosen_mc_port!r} (expected 1..65535).", file=sys.stderr)
+        return 1
+    if isinstance(chosen_vc_port, bool) or not (0 <= int(chosen_vc_port) <= 65535):
+        print(f"[FAIL] Invalid voicechat_port: {chosen_vc_port!r} (expected 0..65535).", file=sys.stderr)
+        return 1
     def_min = str(cfg.get("min_ram") or "2G") if already_enabled_same_cluster else "2G"
     def_max = str(cfg.get("max_ram") or "4G") if already_enabled_same_cluster else "4G"
     if non_interactive or min_ram:
@@ -972,6 +981,16 @@ def _run_setup_wizard_impl(
             return 1
     else:
         chosen_max = _prompt_ram("Maximum RAM (-Xmx)", def_max)
+    def _ram_to_mb(spec: str) -> int:
+        s = str(spec).strip().upper()
+        if s.endswith("G"):
+            return int(s[:-1]) * 1024
+        if s.endswith("M"):
+            return int(s[:-1])
+        return 0
+    if _ram_to_mb(chosen_min) > _ram_to_mb(chosen_max):
+        print(f"[FAIL] min_ram ({chosen_min}) cannot exceed max_ram ({chosen_max}).", file=sys.stderr)
+        return 1
     sync_local_server_port_files(server_dir, chosen_mc_port, chosen_vc_port)
     _ensure_launch_script(server_dir, chosen_jar, chosen_min, chosen_max)
     _prompt_eula_if_needed(server_dir, non_interactive=non_interactive)

@@ -599,13 +599,14 @@ export class ClusterLockDO extends DurableObject {
   _capabilities(clusterId) {
     const sc = resolvePresignStorage(this.env, clusterId);
     if (!sc) {
-      return { cloud_presign: false, storage_type: "", max_expires_s: MAX_PRESIGN_EXPIRES_SECONDS };
+      return { cloud_presign: false, storage_type: "", max_expires_s: MAX_PRESIGN_EXPIRES_SECONDS, ed25519_sig_v2: true };
     }
     return {
       cloud_presign: true,
       storage_type: sc.type,
       prefix: sc.prefix,
       max_expires_s: MAX_PRESIGN_EXPIRES_SECONDS,
+      ed25519_sig_v2: true,
     };
   }
 
@@ -616,8 +617,9 @@ export class ClusterLockDO extends DurableObject {
     const clusterId = parts[0] || "my-smp";
     const action = parts[1] || "state";
 
-    const nonce = (request.headers.get("X-MC-Cluster-Nonce") || "").trim().slice(0, 128);
-    if (nonce) {
+    const rawNonce = (request.headers.get("X-MC-Cluster-Nonce") || "").trim();
+    if (rawNonce) {
+      const nonce = rawNonce.length > 128 ? await sha256Hex(new TextEncoder().encode(rawNonce)) : rawNonce;
       const hmacNonceKey = `hmac:${nonce}`;
       const nowSec = Math.floor(Date.now() / 1000);
       this.ctx.storage.sql.exec("DELETE FROM seen_nonces WHERE exp < ?", nowSec);
