@@ -2002,7 +2002,17 @@ def list_backups(backup_dir: str | Path) -> List[Dict[str, Any]]:
 
 
 def safe_rmtree(path: Path) -> None:
+    root_abs = os.path.abspath(str(path))
+
     def handle_remove_readonly(func, path_str, exc_info):
+        if os.name != "nt":
+            parent_dir = os.path.dirname(os.path.abspath(path_str))
+            if parent_dir == root_abs or parent_dir.startswith(root_abs + os.sep):
+                if not os.path.islink(parent_dir):
+                    try:
+                        os.chmod(parent_dir, stat.S_IRWXU)
+                    except OSError:
+                        pass
         if not os.path.islink(path_str):
             mode = (stat.S_IRWXU if os.path.isdir(path_str) else (stat.S_IRUSR | stat.S_IWUSR)) if os.name != "nt" else stat.S_IWRITE
             os.chmod(path_str, mode)

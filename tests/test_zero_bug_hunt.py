@@ -306,6 +306,7 @@ def test_zbh_035_verify_manifest_digest_rejects_malformed_and_nondict():
     assert sync_manifest.verify_manifest_digest({"files": {}, "digest_version": "bad", "manifest_sha256": "0" * 64}) is False
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux bash updater tested on ubuntu-latest")
 def test_zbh_032_update_sh_missing_flag_value_exits_cleanly():
     r = subprocess.run(["bash", "update.sh", "--branch"], capture_output=True, text=True, check=False)
     assert r.returncode == 2
@@ -697,6 +698,7 @@ console.log("WORKER_V2_OK");
     assert res.returncode == 0 and "WORKER_V2_OK" in res.stdout, res.stdout + "\n" + res.stderr
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 0600 file mode bits tested on ubuntu-latest")
 def test_zbh_048_atomic_write_json_mode_0600(tmp_path: Path):
     import stat
     from utils import cluster_state
