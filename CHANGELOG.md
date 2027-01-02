@@ -2,6 +2,12 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.2.3 — Mixed-Version Sync Compatibility Hotfix (2027-01-02)
+
+### Fixed
+- **Mixed-version `run.sh` / `run.bat` compatibility (`ZBH-071`):** Re-added `run.sh` and `run.bat` to `SYNC_EXCLUDE_FILES` and guarded `compute_sync_plan` so they are never placed in `to_delete`. This prevents `v1.2.2` hosts from breaking older (`<= v1.2.1`) peers with `Excluded path cannot be synced`, and prevents `v1.2.2` peers from deleting local Forge/NeoForge run scripts when pulling from older hosts.
+- **Note on Java selection (`ZBH-068`):** When both older (17/21) and newer (25) JDKs are installed and an older modpack requires a specific version, pin `java_bin` in cluster config.
+
 ## v1.2.2 — Startup, EULA, Forge/NeoForge Sync & Java Selection Fixes (2027-01-02)
 
 ### Fixed

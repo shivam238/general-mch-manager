@@ -33,6 +33,8 @@ SYNC_EXCLUDE_ANY_DEPTH_DIRS = {".git", "__pycache__"}
 SYNC_EXCLUDE_FILES = {
     "start.sh",
     "start.bat",
+    "run.sh",
+    "run.bat",
     "session.lock",
     ".mc_project_key",
     ".remote_console.json",
@@ -562,6 +564,8 @@ def compute_sync_plan(
     to_rename: list[dict[str, str]] = []
     for _, rel_posix, _, _ in local_entries:
         if rel_posix in remote_files:
+            continue
+        if rel_posix.lower() in ("run.sh", "run.bat"):
             continue
         renamed_to = ""
         local_fp = root / validate_rel_posix(rel_posix)

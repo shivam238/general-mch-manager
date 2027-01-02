@@ -1292,11 +1292,22 @@ def test_zbh_064_to_070_startup_eula_sync_and_java_selection(tmp_path: Path, mon
     ok_e, msg_e = ServerController().start(srv_eula, "server.jar", "-Xms512M")
     assert ok_e is False and "eula is set to false" in msg_e.lower()
 
-    # ZBH-065 (#2): run.sh and run.bat are synced (not excluded), while start.sh/start.bat remain excluded
-    assert not sync_manifest.is_excluded_rel(("run.sh",))
-    assert not sync_manifest.is_excluded_rel(("run.bat",))
+    # ZBH-071 (replaces ZBH-065): run.sh/run.bat stay excluded from manifest['files'] for <=v1.2.1 compatibility
+    # and compute_sync_plan never adds them to to_delete.
+    assert sync_manifest.is_excluded_rel(("run.sh",))
+    assert sync_manifest.is_excluded_rel(("run.bat",))
     assert sync_manifest.is_excluded_rel(("start.sh",))
     assert sync_manifest.is_excluded_rel(("start.bat",))
+    srv_mix = tmp_path / "mix_srv"
+    srv_mix.mkdir()
+    (srv_mix / "world").mkdir()
+    (srv_mix / "world" / "level.dat").write_bytes(b"MIX")
+    (srv_mix / "run.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    (srv_mix / "run.bat").write_text("@echo off\r\n", encoding="utf-8")
+    m_mix = sync_manifest.build_manifest(srv_mix)
+    assert "run.sh" not in m_mix["files"] and "run.bat" not in m_mix["files"]
+    plan_mix = sync_manifest.compute_sync_plan(m_mix, srv_mix)
+    assert "run.sh" not in plan_mix["to_delete"] and "run.bat" not in plan_mix["to_delete"]
 
     # ZBH-066 (#3) & ZBH-070 (#7): Stale managed start.sh falls through to run.sh with 'nogui'
     srv_nf = tmp_path / "nf_srv"
