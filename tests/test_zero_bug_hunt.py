@@ -1049,3 +1049,64 @@ def test_zbh_059_remove_peer_warning_and_ram_suffix(tmp_path: Path, monkeypatch,
     tok = f"MCHOST-PAIR-v1:{tok_raw}"
     assert setup_wizard.run_setup_wizard(role="join", invite_token=tok, server_path=str(tmp_path / "jsrv"), min_ram="8G", max_ram="4G", non_interactive=True) == 1
     assert setup_wizard.run_setup_wizard(role="join", invite_token=tok, server_path=str(tmp_path / "jsrv"), min_ram="4", max_ram="4G", non_interactive=True) == 1
+
+
+def test_zbh_060_azure_manifest_409_idempotent_retry(tmp_path: Path, monkeypatch):
+    from utils import cloud_sync, sync_manifest
+
+    srv = tmp_path / "srv"
+    (srv / "world").mkdir(parents=True)
+    (srv / "world" / "level.dat").write_bytes(b"WORLD_AZURE_409")
+    manifest = sync_manifest.build_manifest(srv)
+    manifest_sha = manifest["manifest_sha256"]
+
+    cfg = {
+        "enabled": True,
+        "cluster_id": "az409",
+        "node_id": "host-a",
+        "node_name": "HostA",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://w.example",
+        "cloud_auth_mode": "legacy",
+        "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=2026-04-06&sig=fake",
+        "server_dir": str(srv),
+        "backups_dir": str(tmp_path / "bkp"),
+    }
+
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_state", lambda _c: (True, "OK", {"owner_id": "host-a", "mc_state": "stopped", "sync_state": "dirty", "epoch": 3}))
+    monkeypatch.setattr(cloud_sync, "reserve_cloud_start", lambda *_a, **_kw: (True, "OK", {"epoch": 3}))
+    monkeypatch.setattr(cloud_sync, "release_cloud_reservation", lambda *_a, **_kw: (True, "OK", {}))
+    monkeypatch.setattr(cloud_sync, "_list_container_blobs", lambda *_a, **_kw: {f"objects/{m['sha256']}": {"size": m["size"]} for m in manifest["files"].values()})
+    monkeypatch.setattr(cloud_sync, "mark_cloud_synced", lambda *_a, **_kw: (True, "OK", {"epoch": 3, "sync_state": "synced", "manifest_sha256": manifest_sha}))
+
+    def _raise_409(*_a, **_kw):
+        raise RuntimeError("Blob upload failed for manifests/x.json (HTTP 409): BlobAlreadyExists")
+
+    monkeypatch.setattr(cloud_sync, "_upload_blob_bytes", _raise_409)
+
+    class _FakeResp:
+        def __init__(self, payload: dict):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeSess:
+        def __init__(self, payload: dict):
+            self._payload = payload
+
+        def get(self, *_a, **_kw):
+            return _FakeResp(self._payload)
+
+    # Matching digest on Azure HTTP 409 -> idempotent retry succeeds
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: _FakeSess(manifest))
+    ok, msg, st = cloud_sync.push_server_to_cloud(cfg, expected_epoch=3)
+    assert ok is True, msg
+    assert st.get("sync_state") == "synced"
+
+    # Mismatched/corrupt manifest on Azure HTTP 409 -> must fail closed
+    bad_manifest = dict(manifest, manifest_sha256="0" * 64)
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: _FakeSess(bad_manifest))
+    ok_bad, msg_bad, _ = cloud_sync.push_server_to_cloud(cfg, expected_epoch=3)
+    assert ok_bad is False and "HTTP 409" in msg_bad, msg_bad
