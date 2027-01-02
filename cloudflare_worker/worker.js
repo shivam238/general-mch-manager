@@ -1296,6 +1296,9 @@ export class ClusterLockDO extends DurableObject {
       if (revokedList.includes(nodeId) && !adminApprovedReadd) {
         return jsonResp({ ok: false, msg: `Member '${nodeId}' was revoked; a verified admin must re-invite before re-registering` }, 403);
       }
+      if (existingPk && verifiedEdActor !== nodeId && !adminApprovedReadd) {
+        return jsonResp({ ok: false, msg: `Signature from '${nodeId}' or an admin required to update '${nodeId}'` }, 403);
+      }
       let consumeInviteKey = "";
       let consumeInviteExp = 0;
       if (hasRolesReg && !isExistingMember && !adminApprovedReadd) {
@@ -1439,7 +1442,15 @@ export class ClusterLockDO extends DurableObject {
           state.admins = [];
         }
       }
+      const removedActiveHost = state.owner_id === nodeId && state.mc_state === "running";
       const saved = this._saveState(state, "peer_removed", `id=${nodeId}`);
+      if (removedActiveHost) {
+        return jsonResp({
+          ok: true,
+          state: saved,
+          warning: `Removed '${nodeId}' while marked as actively hosting (epoch ${state.epoch}). Run 'mcserver recover --confirm-peer-offline' once confirmed stopped.`,
+        });
+      }
       return jsonResp({ ok: true, state: saved });
     }
 
