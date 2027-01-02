@@ -129,14 +129,21 @@ class ServerController:
         cmd: list[str]
         system = platform.system()
         env = self._build_process_env(java_bin=java_bin)
-        if system == "Windows" and start_bat.exists():
+        use_start_bat = system == "Windows" and start_bat.exists()
+        use_start_sh = system != "Windows" and start_sh.exists()
+        if use_start_bat and self._managed_script_jar_missing(start_bat, server_path, is_bat=True):
+            use_start_bat = False
+        if use_start_sh and self._managed_script_jar_missing(start_sh, server_path, is_bat=False):
+            use_start_sh = False
+
+        if use_start_bat:
             cmd = ["cmd", "/d", "/s", "/c", "call", "start.bat"]
         elif system == "Windows" and run_bat.exists():
-            cmd = ["cmd", "/d", "/s", "/c", "call", "run.bat"]
-        elif start_sh.exists() and system != "Windows":
+            cmd = ["cmd", "/d", "/s", "/c", "call", "run.bat", "nogui"]
+        elif use_start_sh:
             cmd = ["bash", "start.sh"]
         elif run_sh.exists() and system != "Windows":
-            cmd = ["bash", "run.sh"]
+            cmd = ["bash", "run.sh", "nogui"]
         else:
             jar_file = self._resolve_server_jar(server_path, jar_name)
             if jar_file is None:
@@ -270,9 +277,6 @@ class ServerController:
         which_java = shutil.which("java")
         if which_java:
             _add(which_java)
-            # Fast path: keep PATH java when it is already Java 21+
-            if cls._java_major_version(which_java) >= 21:
-                return which_java
 
         search_roots: list[Path] = []
         if platform.system() == "Windows":
@@ -314,8 +318,6 @@ class ServerController:
         best_ver = -1
         for cand in candidates:
             ver = cls._java_major_version(cand)
-            if ver >= 21:
-                return cand
             if ver > best_ver:
                 best_ver = ver
                 best_path = cand
@@ -431,13 +433,39 @@ class ServerController:
             self.player_stats.clear()
 
     @staticmethod
+    def _managed_script_jar_missing(script_path: Path, server_path: Path, *, is_bat: bool) -> bool:
+        """True if script_path is PassMyWorld-managed and its referenced JAR does not exist in server_path."""
+        try:
+            content = script_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        marker = "REM passmyworld-managed" if is_bat else "# passmyworld-managed"
+        is_managed = marker in content or (
+            "MIN_RAM" in content
+            and "MAX_RAM" in content
+            and "-XX:+UseG1GC -jar " in content
+            and " nogui" in content
+        )
+        if not is_managed:
+            return False
+        m = re.search(r'-jar\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))', content)
+        if not m:
+            return False
+        ref_jar = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if is_bat:
+            ref_jar = ref_jar.replace("%%", "%")
+        if not ref_jar or (not is_bat and "$" in ref_jar) or (is_bat and "%" in ref_jar):
+            return False
+        return not (server_path / ref_jar).is_file()
+
+    @staticmethod
     def _resolve_server_jar(server_path: Path, jar_name: str) -> Optional[Path]:
         direct = server_path / str(jar_name).strip()
         if direct.exists() and direct.is_file():
             return direct
 
         jars = sorted(
-            [p for p in server_path.glob("*.jar") if p.is_file()],
+            [p for p in server_path.glob("*.jar") if p.is_file() and "installer" not in p.name.lower()],
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )

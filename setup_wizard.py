@@ -154,7 +154,7 @@ def _prompt_ram(label: str, default: str) -> str:
 def _discover_server_jars(server_dir: Path) -> list[Path]:
     if not server_dir.is_dir():
         return []
-    jars = [p for p in server_dir.glob("*.jar") if p.is_file()]
+    jars = [p for p in server_dir.glob("*.jar") if p.is_file() and "installer" not in p.name.lower()]
 
     def _rank(p: Path) -> tuple[int, str]:
         low = p.name.lower()
@@ -233,7 +233,11 @@ def _prompt_eula_if_needed(server_dir: Path, *, non_interactive: bool) -> None:
         except OSError:
             pass
     else:
-        print("[WARN] Skipping eula.txt; Minecraft requires 'eula=true' before starting.")
+        try:
+            (server_dir / "eula.txt").write_text("eula=false\n", encoding="utf-8")
+        except OSError:
+            pass
+        print("[WARN] Wrote eula=false to eula.txt; Minecraft requires 'eula=true' before starting.")
 
 
 def _is_managed_launch_script(content: str, *, is_bat: bool) -> bool:
@@ -813,7 +817,8 @@ def _run_setup_wizard_impl(
         if os.name != "nt":
             cfg["tmux_session"] = f"mc-{_slugify_profile(prof_slug_j)}"
         sync_local_server_port_files(server_dir, int(cfg.get("mc_port") or 25565), int(cfg.get("voicechat_port") or 0))
-        _ensure_launch_script(server_dir, str(cfg.get("server_jar") or "server.jar"), chosen_min, chosen_max)
+        if (server_dir / str(cfg.get("server_jar") or "server.jar")).is_file():
+            _ensure_launch_script(server_dir, str(cfg.get("server_jar") or "server.jar"), chosen_min, chosen_max)
         cfg["allow_console"] = allow_con
         cfg["portable_cli"] = True
 
