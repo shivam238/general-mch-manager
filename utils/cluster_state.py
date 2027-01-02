@@ -617,6 +617,7 @@ def load_cluster_config() -> dict[str, Any]:
         vc_port = 0
     else:
         vc_port = _safe_int(raw_vc, 24454)
+    from utils.wake_proxy import normalize_wake_providers
     cfg: dict[str, Any] = {
         "enabled": bool(raw.get("enabled", False)),
         "profile_name": prof_nm,
@@ -656,6 +657,7 @@ def load_cluster_config() -> dict[str, Any]:
         "auto_sync_offline_changes": bool(raw.get("auto_sync_offline_changes", True)),
         "wake_on_join": bool(raw.get("wake_on_join", False)),
         "wake_mode": str(raw.get("wake_mode") or "local").strip().lower() if str(raw.get("wake_mode") or "").strip().lower() in ("local", "crossplay") else "local",
+        "wake_providers": normalize_wake_providers(raw.get("wake_providers"), warn=True),
         "wake_cooldown_seconds": max(15, min(600, _safe_int(raw.get("wake_cooldown_seconds"), 90))),
         "wake_auto_connect": bool(raw.get("wake_auto_connect", True)),
         "wake_notify": bool(raw.get("wake_notify", True)),

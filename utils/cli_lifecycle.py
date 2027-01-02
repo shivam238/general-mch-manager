@@ -47,8 +47,10 @@ def _normalize_providers(args_list: list[str]) -> list[str]:
     return out
 
 
-def _prompt_providers() -> list[str] | None:
+def _prompt_providers(default_providers: tuple[str, ...] | None = None) -> list[str] | None:
     if _cli().ui_is_live():
+        if default_providers is not None:
+            return _cli().prompt_providers_tui(default_providers=default_providers)
         return _cli().prompt_providers_tui()
     print("\nSelect crossplay providers:")
     print("  [1] Playit.gg + Tailscale (Recommended default)")
@@ -57,10 +59,13 @@ def _prompt_providers() -> list[str] | None:
     print("  [4] Azure / SSH Relay (requires local relay_ssh config)")
     print("  [5] Full (playit, tailscale, azure)")
     print("  Or type names comma-separated (e.g. playit,tailscale)")
+    def_label = ",".join(default_providers) if default_providers else "1 / playit,tailscale"
     try:
-        raw = input("Providers [1 / playit,tailscale]: ").strip() or "1"
+        raw = input(f"Providers [{def_label}]: ").strip()
     except EOFError:
         return None
+    if not raw:
+        return list(default_providers) if default_providers else ["playit", "tailscale"]
     mapping = {
         "1": ["playit", "tailscale"],
         "2": ["playit"],
@@ -1903,7 +1908,7 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
 
 def _menu_run_wake_idle(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = None) -> None:
     """Interactive sub-menu for Wake-on-Join, auto-connect, notify, and Idle Auto-Off."""
-    from utils.wake_proxy import clamp_idle_minutes, normalize_wake_mode
+    from utils.wake_proxy import clamp_idle_minutes, normalize_wake_mode, normalize_wake_providers, relay_ssh_config_warning
 
     c = _cli()
     nav = nav_state if nav_state is not None else {}
@@ -1912,6 +1917,7 @@ def _menu_run_wake_idle(cur_cfg: dict[str, Any], nav_state: dict[str, str] | Non
         cur_cfg = c.load_cluster_config()
         w_en = bool(cur_cfg.get("wake_on_join", False))
         w_mode = normalize_wake_mode(cur_cfg.get("wake_mode"))
+        w_provs = normalize_wake_providers(cur_cfg.get("wake_providers"))
         w_ac = bool(cur_cfg.get("wake_auto_connect", True))
         w_nf = bool(cur_cfg.get("wake_notify", True))
         i_en = bool(cur_cfg.get("idle_shutdown_enabled", True))
@@ -1924,9 +1930,15 @@ def _menu_run_wake_idle(cur_cfg: dict[str, Any], nav_state: dict[str, str] | Non
                 rows.append(f"  {note}")
             return rows
 
+        prov_desc = (
+            "Choose hosting providers for crossplay auto-start"
+            if w_mode == "crossplay"
+            else "Used when Wake Mode is set to 'crossplay'"
+        )
         opts = [
             ("toggle_wake", f"Wake-on-Join: [{'ON' if w_en else 'OFF'}]", "Auto-start when joining localhost:<port> in Minecraft"),
             ("toggle_mode", f"Wake Mode: [{w_mode}]", "Switch between 'local' and 'crossplay' auto-start"),
+            ("wake_providers", f"Wake Providers: [{', '.join(w_provs)}]", prov_desc),
             ("toggle_ac", f"Auto-Connect to Friend: [{'ON' if w_ac else 'OFF'}]", "Relay TCP + UDP Voice Chat to an active friend host"),
             ("toggle_notify", f"Ready Notification: [{'ON' if w_nf else 'OFF'}]", "Show desktop popup when wake-started server is online"),
             ("idle_cfg", f"Idle Auto-Off: [{f'ON ({i_min}m)' if i_en else 'OFF'}]", "Auto-stop when 0 players are online"),
@@ -1952,6 +1964,20 @@ def _menu_run_wake_idle(cur_cfg: dict[str, Any], nav_state: dict[str, str] | Non
             cur_cfg["wake_mode"] = "crossplay" if w_mode == "local" else "local"
             c.save_cluster_config(cur_cfg)
             status_note = f"Saved: Wake Mode = {cur_cfg['wake_mode']}"
+        elif pick == "wake_providers":
+            picked_p = _prompt_providers(default_providers=tuple(w_provs))
+            if picked_p:
+                norm_p = normalize_wake_providers(picked_p)
+                cur_cfg["wake_providers"] = norm_p
+                c.save_cluster_config(cur_cfg)
+                if w_mode == "crossplay":
+                    status_note = f"Saved: Wake Providers = {', '.join(norm_p)}"
+                else:
+                    status_note = f"Saved: Wake Providers = {', '.join(norm_p)} (switch Wake Mode to crossplay to use)"
+                if "azure" in norm_p:
+                    az_warn = relay_ssh_config_warning(cur_cfg)
+                    if az_warn:
+                        status_note += f" | WARN: {az_warn}"
         elif pick == "toggle_ac":
             cur_cfg["wake_auto_connect"] = not w_ac
             c.save_cluster_config(cur_cfg)
