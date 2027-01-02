@@ -728,6 +728,7 @@ class TwoHostSystemTests(unittest.TestCase):
             srv_dir = smp_root / "server"
             bkp_dir = smp_root / "backups"
             _populate_sample_server(srv_dir)
+            (srv_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
 
             mc_port = _free_port()
             agent_port = _free_port()

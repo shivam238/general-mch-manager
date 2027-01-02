@@ -2,6 +2,12 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.2.4 — Critical Worker Lock Data-Safety & Explicit EULA Enforcement (2027-01-02)
+
+### Fixed
+- **CRITICAL — Worker `pre_start` rollback data-loss bug (`ZBH-072`):** When a host crashed while `running`/`dirty`, rebooted, re-acquired the lock (`sameRunningOwner === true`), and failed to start, `abort-start` previously reverted the lock to the *pre-crash* owner's `synced` state — allowing a friend to acquire the lock with an outdated world. Re-acquiring as the same running owner now clears `state.pre_start = null` so `abort-start` keeps ownership `dirty` (fail-closed `409`). **Requires Cloudflare Worker redeploy.**
+- **Explicit EULA required on server start (`ZBH-073`):** `ServerController.start()` no longer silently creates `eula.txt` with `eula=true` when missing (including after non-interactive setup). Users must explicitly accept the Minecraft EULA.
+
 ## v1.2.3 — Mixed-Version Sync Compatibility Hotfix (2027-01-02)
 
 ### Fixed

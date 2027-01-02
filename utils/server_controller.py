@@ -107,18 +107,13 @@ class ServerController:
         
         server_path = Path(server_dir)
         eula_file = server_path / "eula.txt"
-        if eula_file.is_file():
-            try:
-                for ln in eula_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if re.match(r"^\s*eula\s*=\s*false\s*(?:#.*)?$", ln, re.IGNORECASE):
-                        return False, "Minecraft EULA is set to false in eula.txt (review https://aka.ms/MinecraftEULA and set eula=true)."
-            except OSError:
-                pass
+        if not eula_file.is_file():
+            return False, "Minecraft EULA has not been accepted yet (missing eula.txt). Review https://aka.ms/MinecraftEULA and set eula=true in eula.txt."
         try:
-            server_path.mkdir(parents=True, exist_ok=True)
-            if not eula_file.is_file():
-                eula_file.write_text("eula=true\n", encoding="utf-8")
-        except Exception:
+            for ln in eula_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if re.match(r"^\s*eula\s*=\s*false\s*(?:#.*)?$", ln, re.IGNORECASE):
+                    return False, "Minecraft EULA is set to false in eula.txt (review https://aka.ms/MinecraftEULA and set eula=true)."
+        except OSError:
             pass
 
         run_sh = server_path / "run.sh"

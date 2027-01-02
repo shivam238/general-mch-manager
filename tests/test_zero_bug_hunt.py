@@ -1397,3 +1397,113 @@ def test_zbh_064_to_070_startup_eula_sync_and_java_selection(tmp_path: Path, mon
         ok_wnf, msg_wnf = ServerController().start(srv_win_nf, "server.jar", "-Xms512M")
         assert ok_wnf is True, msg_wnf
         assert mock_popen.call_args[0][0] == ["cmd", "/d", "/s", "/c", "call", "run.bat", "nogui"]
+
+
+def test_zbh_072_and_073_worker_prestart_and_explicit_eula(tmp_path: Path):
+    import json
+    import shutil
+    import time
+    from utils.server_controller import ServerController
+
+    # ZBH-073: missing eula.txt fails closed (never auto-creates eula=true)
+    srv_no_eula = tmp_path / "no_eula"
+    srv_no_eula.mkdir()
+    (srv_no_eula / "server.jar").write_bytes(b"JAR")
+    ok_ne, msg_ne = ServerController().start(srv_no_eula, "server.jar", "-Xms512M")
+    assert ok_ne is False and "eula.txt" in msg_ne.lower()
+    assert not (srv_no_eula / "eula.txt").exists()
+
+    # ZBH-072: worker.js clears pre_start when the same running owner re-acquires after a crash
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    sk_you, pk_you = ed25519.generate_keypair()
+    sk_fr, pk_fr = ed25519.generate_keypair()
+    pk_you_b64 = ed25519.b64u_encode(pk_you)
+    pk_fr_b64 = ed25519.b64u_encode(pk_fr)
+
+    def _sign_hdr(node_id: str, seed: bytes, pub_b64: str, action: str, body_bytes: bytes, nonce: str) -> dict[str, str]:
+        ts = str(int(time.time()))
+        bhash = hashlib.sha256(body_bytes).hexdigest()
+        canon = f"{ts}\n{nonce}\n{node_id}\nPOST\n{action}\n{bhash}".encode("utf-8")
+        sig = ed25519.b64u_encode(ed25519.sign(seed, canon))
+        return {
+            "Content-Type": "application/json",
+            "X-MC-Node-Id": node_id,
+            "X-MC-Node-Ts": ts,
+            "X-MC-Node-Nonce": nonce,
+            "X-MC-Node-PubKey": pub_b64,
+            "X-MC-Node-Sig": sig,
+        }
+
+    b_reg_you = json.dumps({"node_id": "you", "node_name": "You", "endpoints": ["100.1.1.1:7842"], "public_key": pk_you_b64, "admins": ["you"]}).encode()
+    b_reg_fr = json.dumps({"node_id": "friend", "node_name": "Friend", "endpoints": ["100.1.1.2:7842"], "public_key": pk_fr_b64}).encode()
+    b_acq_fr = json.dumps({"requester_id": "friend", "requester_name": "Friend"}).encode()
+    b_stop_fr = json.dumps({"node_id": "friend"}).encode()
+    b_sync_fr = json.dumps({"node_id": "friend", "manifest_sha256": "a" * 64, "expected_epoch": 1}).encode()
+    b_acq_you = json.dumps({"requester_id": "you", "requester_name": "You"}).encode()
+    b_abort_you = json.dumps({"node_id": "you"}).encode()
+
+    tc = json.dumps({
+        "b_reg_you": b_reg_you.decode(), "h_reg_you": _sign_hdr("you", sk_you, pk_you_b64, "register-peer", b_reg_you, "n72-1"),
+        "b_reg_fr": b_reg_fr.decode(), "h_reg_fr": _sign_hdr("you", sk_you, pk_you_b64, "register-peer", b_reg_fr, "n72-2"),
+        "b_acq_fr": b_acq_fr.decode(), "h_acq_fr": _sign_hdr("friend", sk_fr, pk_fr_b64, "acquire", b_acq_fr, "n72-3"),
+        "b_stop_fr": b_stop_fr.decode(), "h_stop_fr": _sign_hdr("friend", sk_fr, pk_fr_b64, "mark-stopped", b_stop_fr, "n72-4"),
+        "b_sync_fr": b_sync_fr.decode(), "h_sync_fr": _sign_hdr("friend", sk_fr, pk_fr_b64, "mark-synced", b_sync_fr, "n72-5"),
+        "b_acq_you1": b_acq_you.decode(), "h_acq_you1": _sign_hdr("you", sk_you, pk_you_b64, "acquire", b_acq_you, "n72-6"),
+        "b_acq_you2": b_acq_you.decode(), "h_acq_you2": _sign_hdr("you", sk_you, pk_you_b64, "acquire", b_acq_you, "n72-7"),
+        "b_abort_you": b_abort_you.decode(), "h_abort_you": _sign_hdr("you", sk_you, pk_you_b64, "abort-start", b_abort_you, "n72-8"),
+        "b_acq_fr2": b_acq_fr.decode(), "h_acq_fr2": _sign_hdr("friend", sk_fr, pk_fr_b64, "acquire", b_acq_fr, "n72-9"),
+    })
+
+    js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const {{ ClusterLockDO }} = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{ sql: {{ exec: (sql, ...args) => {{
+    if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+    if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+    if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+    if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+    return {{ toArray: () => [] }};
+  }} }} }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function post(action, body, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/c1/" + action, {{ method: "POST", body, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+let r;
+r = await post("register-peer", tc.b_reg_you, tc.h_reg_you); if (r.status !== 200) throw new Error("reg you: " + JSON.stringify(r));
+r = await post("register-peer", tc.b_reg_fr, tc.h_reg_fr); if (r.status !== 200) throw new Error("reg fr: " + JSON.stringify(r));
+// Friend hosts and syncs cleanly (epoch 1 -> stopped/synced)
+r = await post("acquire", tc.b_acq_fr, tc.h_acq_fr); if (r.status !== 200) throw new Error("acq fr: " + JSON.stringify(r));
+r = await post("mark-stopped", tc.b_stop_fr, tc.h_stop_fr); if (r.status !== 200) throw new Error("stop fr: " + JSON.stringify(r));
+r = await post("mark-synced", tc.b_sync_fr, tc.h_sync_fr); if (r.status !== 200) throw new Error("sync fr: " + JSON.stringify(r));
+// You acquire (running/dirty, pre_start = friend) and then crash
+r = await post("acquire", tc.b_acq_you1, tc.h_acq_you1); if (r.status !== 200) throw new Error("acq you1: " + JSON.stringify(r));
+if (!r.data.state.pre_start || r.data.state.pre_start.owner_id !== "friend") throw new Error("expected pre_start=friend");
+// Reboot & re-acquire as same running owner -> MUST clear pre_start
+r = await post("acquire", tc.b_acq_you2, tc.h_acq_you2); if (r.status !== 200) throw new Error("acq you2: " + JSON.stringify(r));
+if (r.data.state.pre_start !== null) throw new Error("pre_start MUST be cleared on re-acquire: " + JSON.stringify(r.data.state.pre_start));
+// Start fails -> abort-start MUST keep owner=you & sync_state=dirty
+r = await post("abort-start", tc.b_abort_you, tc.h_abort_you); if (r.status !== 200) throw new Error("abort you: " + JSON.stringify(r));
+if (r.data.state.owner_id !== "you" || r.data.state.sync_state !== "dirty" || r.data.state.mc_state !== "stopped") {{
+  throw new Error("abort-start reverted to stale state: " + JSON.stringify(r.data.state));
+}}
+// Friend acquire MUST fail closed with 409!
+r = await post("acquire", tc.b_acq_fr2, tc.h_acq_fr2);
+if (r.status !== 409 || !String(r.data.msg || "").includes("unsynced state")) {{
+  throw new Error("friend MUST be blocked with 409 dirty, got " + JSON.stringify(r));
+}}
+console.log("ZBH_072_OK");
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "ZBH_072_OK" in res.stdout, res.stdout + "\n" + res.stderr
