@@ -315,6 +315,10 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         print(f"[FAIL] Invalid pairing token: {e}", file=sys.stderr)
         return 1
 
+    if not isinstance(payload, dict):
+        print("[FAIL] Invalid pairing token.", file=sys.stderr)
+        return 1
+
     if not str(payload.get("cluster_secret") or "").strip():
         print("[FAIL] Invalid pairing token: missing 'cluster_secret'.", file=sys.stderr)
         return 1

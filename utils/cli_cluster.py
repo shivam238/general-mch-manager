@@ -323,9 +323,7 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                         print(c.format_status_row("ok", "Cloud Sync", msg_pull, msg_width=0) if c.ui_is_live() else f"[ OK ] {msg_pull}")
             elif c_epoch > 0 and c_owner == my_id and c_sync_state == "synced" and c_manifest:
                 srv_p = Path(cfg["server_dir"]).expanduser()
-                jar_name = str(cfg.get("server_jar") or "").strip()
-                missing_jar = bool(jar_name and not (srv_p / jar_name).is_file())
-                if not _primary_world_dir(srv_p).is_dir() or missing_jar:
+                if not _primary_world_dir(srv_p).is_dir():
                     c._set_local_operation(cfg, "pulling_cloud", "Cloud Restore")
                     set_local_op = True
                     ok_rsv, msg_rsv, _ = c.reserve_cloud_start(cfg, phase="pulling_cloud", detail="Cloud Restore")

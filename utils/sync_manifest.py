@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -45,6 +46,18 @@ SYNC_EXCLUDE_FILES = {
 }
 
 SYNC_EXCLUDE_PREFIXES = (".mc-backup-", ".mcserver-backup-", ".mcserver-restore-", ".mc-sync-")
+
+
+def _is_local_eula_false(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if re.match(r"^\s*eula\s*=\s*false\s*(?:#.*)?$", ln, re.IGNORECASE):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -493,6 +506,9 @@ def compute_sync_plan(
     for rel_posix, meta in sorted(remote_files.items()):
         rel_path = validate_rel_posix(rel_posix)
         dest = root / rel_path
+        if rel_posix.lower() == "eula.txt" and _is_local_eula_false(dest):
+            unchanged.append(rel_posix)
+            continue
         expected_size = int(meta["size"])
         expected_sha = str(meta["sha256"]).lower()
 
@@ -831,7 +847,10 @@ def apply_staged_sync(
     files_stage = stage_root / "files"
     remote_files: dict[str, dict[str, Any]] = remote_manifest.get("files") or {}
 
-    to_dl = list(plan.get("to_download") or [])
+    to_dl = [
+        item for item in (plan.get("to_download") or [])
+        if not (str(item.get("path") or "").lower() == "eula.txt" and _is_local_eula_false(root / validate_rel_posix(str(item["path"]))))
+    ]
     _emit(5, f"Checking {len(to_dl)} staged file(s)...")
     # 1. Pre-flight check: verify every file in plan['to_download'] is staged and valid
     if len(to_dl) > 1:
@@ -1000,11 +1019,18 @@ def apply_staged_sync(
 
         # 6. Post-apply verification: full SHA-256 on applied updates + presence/size check on untouched files
         applied_set = {str(item["path"]) for item in to_dl}
+        preserved_eula_false = {
+            rp for rp in remote_files
+            if rp.lower() == "eula.txt" and rp not in applied_set and _is_local_eula_false(root / validate_rel_posix(rp))
+        }
         to_hash_verify: list[tuple[str, Path, int, str]] = []
         total_verify = max(1, len(remote_files))
         last_verify_pct = -1
         checked_stat = 0
         for rel_posix, meta in remote_files.items():
+            if rel_posix in preserved_eula_false:
+                checked_stat += 1
+                continue
             rel_p = validate_rel_posix(rel_posix)
             fp = root / rel_p
             exp_sz = int(meta["size"])
