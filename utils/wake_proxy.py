@@ -629,7 +629,7 @@ class WakeProxyManager:
             return dict(self._runtime_inspector(cfg))
         from utils.process_guard import inspect_minecraft_runtime
         return inspect_minecraft_runtime(
-            cfg["server_dir"],
+            cfg.get("server_dir") or "",
             server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
             tmux_session=cfg.get("tmux_session", "mc-cardboard"),
             mc_port=int(cfg.get("mc_port", 25565)),

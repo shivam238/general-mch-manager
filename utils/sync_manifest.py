@@ -100,8 +100,8 @@ def validate_rel_posix(rel_posix: str) -> Path:
     raw = str(rel_posix if rel_posix is not None else "")
     if not raw or "\x00" in raw:
         raise ValueError(f"Unsafe relative path: {rel_posix!r}")
-    if os.name == "nt" and "\\" in raw:
-        raise ValueError(f"Cross-platform incompatible path on Windows: {rel_posix!r}")
+    if "\\" in raw:
+        raise ValueError(f"Cross-platform incompatible backslash path rejected: {rel_posix!r}")
     if raw.startswith("/"):
         raise ValueError(f"Unsafe relative path: {rel_posix!r}")
     raw_parts = raw.split("/")
