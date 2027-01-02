@@ -1358,6 +1358,15 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                     "providers": prov_res,
                     "ownership": own,
                 })
+                if bool(body.get("from_wake")) and bool(cfg.get("wake_notify", True)):
+                    from utils.wake_proxy import send_desktop_notification
+                    mc_port_n = int(cfg.get("mc_port") or 25565)
+                    threading.Thread(
+                        target=send_desktop_notification,
+                        args=("PassMyWorld", f"Server is ONLINE on localhost:{mc_port_n} — click Join!"),
+                        name="pmw-wake-notify",
+                        daemon=True,
+                    ).start()
                 return True
 
         if path == "/v1/local/operation":

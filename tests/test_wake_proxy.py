@@ -23,7 +23,11 @@ from utils.cluster_state import load_cluster_config, save_cluster_config
 from utils.process_guard import is_port_listening_tcp
 from utils.wake_proxy import (
     IdleAutoStopWatcher,
+    UdpVoiceForwarder,
     WakeProxyManager,
+    _build_starting_motd,
+    _is_self_loop_target,
+    _parse_host_port,
     _read_mc_packet,
     _remove_wake_stamp,
     _write_wake_stamp,
@@ -36,6 +40,7 @@ from utils.wake_proxy import (
     parse_handshake_packet,
     query_mc_players_online,
     read_varint_from_bytes,
+    send_desktop_notification,
     wake_proxy_is_holding_port,
 )
 
@@ -489,6 +494,183 @@ class IdleAutoStopTests(unittest.TestCase):
                 self.assertEqual(mc_cli.main(["idle", "status"]), 0)
                 self.assertEqual(mc_cli.main(["idle", "off"]), 0)
                 self.assertFalse(load_cluster_config()["idle_shutdown_enabled"])
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class SmartWakeUxTests(unittest.TestCase):
+    def test_parse_host_port_and_self_loop_guard(self):
+        self.assertEqual(_parse_host_port("100.1.2.3"), ("100.1.2.3", 25565))
+        self.assertEqual(_parse_host_port("100.1.2.3:25570"), ("100.1.2.3", 25570))
+        self.assertEqual(_parse_host_port("[::1]:25565"), ("::1", 25565))
+        self.assertEqual(_parse_host_port("bad host:25565"), ("", 0))
+        self.assertTrue(_is_self_loop_target("127.0.0.1", 25565, 25565))
+        self.assertTrue(_is_self_loop_target("localhost", 25565, 25565))
+        self.assertFalse(_is_self_loop_target("127.0.0.1", 25566, 25565))
+        self.assertFalse(_is_self_loop_target("100.1.2.3", 25565, 25565))
+
+    def test_desktop_notification_linux_and_headless(self):
+        if os.name == "nt":
+            self.skipTest("Linux notify-send branch test")
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False), \
+             mock.patch("utils.wake_proxy.shutil.which", return_value="/usr/bin/notify-send"), \
+             mock.patch("utils.wake_proxy.subprocess.run") as m_run:
+            self.assertTrue(send_desktop_notification("PassMyWorld", "Server online!"))
+            m_run.assert_called_once()
+            self.assertEqual(m_run.call_args[0][0][0], "/usr/bin/notify-send")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("utils.wake_proxy.shutil.which", return_value="/usr/bin/notify-send"):
+            self.assertFalse(send_desktop_notification("PassMyWorld", "Server online!"))
+
+    def test_starting_motd_shows_stage_and_elapsed(self):
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_motd_"))
+        try:
+            logs = tmp / "logs"
+            logs.mkdir()
+            (logs / "latest.log").write_text("Preparing start region for minecraft:overworld\n", encoding="utf-8")
+            motd = _build_starting_motd({"server_dir": str(tmp)}, 18.0)
+            self.assertIn("18s", motd)
+            self.assertIn("Loading world chunks", motd)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_status_and_login_auto_connect_tcp_to_friend_server(self):
+        proxy_port = _free_port()
+        friend_port = _free_port()
+        stop = threading.Event()
+        friend_got_login = []
+        triggers = []
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", friend_port))
+        srv.listen(4)
+        srv.settimeout(0.2)
+
+        def _friend_server():
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with c:
+                    try:
+                        hs_body = _read_mc_packet(c)
+                        hs = parse_handshake_packet(hs_body)
+                        if hs["next_state"] == 1:
+                            _read_mc_packet(c)
+                            doc = {"version": {"name": "1.21.4", "protocol": 769}, "players": {"online": 3, "max": 20}, "description": {"text": "Rahul's SMP"}}
+                            c.sendall(build_mc_packet(0x00, encode_mc_string(json.dumps(doc))))
+                            ping_pkt = _read_mc_packet(c)
+                            pid, off = read_varint_from_bytes(ping_pkt, 0)
+                            if pid == 0x01:
+                                c.sendall(build_mc_packet(0x01, ping_pkt[off:]))
+                        elif hs["next_state"] == 2:
+                            login_body = _read_mc_packet(c)
+                            friend_got_login.append(login_body)
+                            # Reply with Login Disconnect carrying marker proving transparent TCP relay.
+                            c.sendall(build_mc_packet(0x00, encode_mc_string(json.dumps({"text": "WELCOME_FROM_FRIEND"}))))
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=_friend_server, daemon=True)
+        t.start()
+
+        cfg = {
+            "enabled": True,
+            "node_id": "shivam",
+            "mc_port": proxy_port,
+            "voicechat_port": 0,
+            "wake_on_join": True,
+            "wake_auto_connect": True,
+            "wake_mode": "local",
+            "wake_cooldown_seconds": 60,
+        }
+        remote = {
+            "owner_name": "Rahul",
+            "node_id": "rahul",
+            "join_hint": f"127.0.0.1:{friend_port}",
+            "host": "127.0.0.1",
+            "mc_port": friend_port,
+            "vc_port": 0,
+            "mc_state": "running",
+        }
+        mgr = WakeProxyManager(
+            _FakeMcServer(False),
+            cfg_loader=lambda: dict(cfg),
+            start_launcher=lambda c, m: (triggers.append(m), (True, "ok"))[1],
+            remote_host_resolver=lambda _c: remote,
+            runtime_inspector=lambda _c: {"running": False},
+            state_dir=Path(tempfile.mkdtemp(prefix="pmw_ac_")),
+        )
+        try:
+            mgr.sync()
+            # Status ping relays friend's real MOTD & player count.
+            doc, pong = _mc_status_ping(proxy_port, proto=769)
+            self.assertEqual(doc["description"]["text"], "Rahul's SMP")
+            self.assertEqual(doc["players"]["online"], 3)
+            self.assertEqual(pong, struct.pack(">q", 123456789))
+            # Login transparently relays to friend without triggering local wake start.
+            msg = _mc_login_attempt(proxy_port, player="Shivam", proto=769)
+            self.assertEqual(msg, "WELCOME_FROM_FRIEND")
+            self.assertEqual(len(friend_got_login), 1)
+            self.assertEqual(triggers, [])
+        finally:
+            stop.set()
+            mgr.stop()
+            srv.close()
+            shutil.rmtree(mgr._state_dir, ignore_errors=True)
+
+    def test_udp_voice_forwarder_relays_both_directions(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe1, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe2:
+            probe1.bind(("127.0.0.1", 0))
+            local_vc = probe1.getsockname()[1]
+            probe2.bind(("127.0.0.1", 0))
+            remote_vc = probe2.getsockname()[1]
+
+        remote_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        remote_sock.bind(("127.0.0.1", remote_vc))
+        remote_sock.settimeout(2.0)
+
+        def _echo():
+            try:
+                data, addr = remote_sock.recvfrom(1024)
+                remote_sock.sendto(b"ECHO:" + data, addr)
+            except OSError:
+                pass
+
+        t = threading.Thread(target=_echo, daemon=True)
+        t.start()
+        fwd = UdpVoiceForwarder()
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.settimeout(2.0)
+        try:
+            self.assertTrue(fwd.acquire(local_vc, "127.0.0.1", remote_vc))
+            client.sendto(b"hello-vc", ("127.0.0.1", local_vc))
+            reply, _ = client.recvfrom(1024)
+            self.assertEqual(reply, b"ECHO:hello-vc")
+        finally:
+            fwd.release()
+            client.close()
+            remote_sock.close()
+
+    def test_wake_cli_auto_connect_and_notify_flags(self):
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_wk_flags_"))
+        orig = dict(os.environ)
+        try:
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(tmp)
+            os.environ["MC_BASE_STATE_DIR"] = str(tmp / "base")
+            os.environ["MCSERVER_PLAIN_UI"] = "1"
+            with mock.patch.object(mc_cli, "_agent_alive", return_value=False):
+                self.assertEqual(mc_cli.main(["wake", "on", "--no-auto-connect", "--no-notify"]), 0)
+                cfg = load_cluster_config()
+                self.assertTrue(cfg["wake_on_join"])
+                self.assertFalse(cfg["wake_auto_connect"])
+                self.assertFalse(cfg["wake_notify"])
         finally:
             os.environ.clear()
             os.environ.update(orig)

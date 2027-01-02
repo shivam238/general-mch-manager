@@ -13,8 +13,11 @@ No external dependencies; pure Python stdlib sockets.
 """
 from __future__ import annotations
 
+import base64
+import ipaddress
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -236,6 +239,7 @@ def _default_spawn_wake_start(cfg: dict[str, Any], mode: str) -> tuple[bool, str
     cmd = [sys.executable, str(cli_path), "on", normalize_wake_mode(mode), "--no-backup"]
     env = os.environ.copy()
     env["MCSERVER_PLAIN_UI"] = "1"
+    env["MCSERVER_WAKE_STARTED"] = "1"
     env.setdefault("PYTHONPATH", str(repo_root))
     prof = str(cfg.get("profile_name") or "").strip()
     if prof:
@@ -261,14 +265,124 @@ def _default_spawn_wake_start(cfg: dict[str, Any], mode: str) -> tuple[bool, str
         return False, str(exc)
 
 
-def _check_other_host_active(cfg: dict[str, Any]) -> tuple[bool, str, str]:
-    """Best-effort check whether another cluster member is currently hosting.
+def send_desktop_notification(title: str, message: str, *, timeout: float = 3.0) -> bool:
+    """Send a best-effort OS desktop notification when a wake-started server is ready."""
+    t_clean = str(title or "PassMyWorld").strip()[:80]
+    m_clean = str(message or "").strip()[:240]
+    if not m_clean:
+        return False
+    try:
+        if os.name == "nt":
+            if not shutil.which("powershell"):
+                return False
+            # Pass text via single-quoted PowerShell escaping inside -EncodedCommand to prevent injection.
+            def _ps_q(s: str) -> str:
+                return "'" + s.replace("'", "''") + "'"
+            ps_script = (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "$n = New-Object System.Windows.Forms.NotifyIcon;"
+                "$n.Icon = [System.Drawing.SystemIcons]::Information;"
+                "$n.Visible = $true;"
+                f"$n.ShowBalloonTip(5000, {_ps_q(t_clean)}, {_ps_q(m_clean)}, [System.Windows.Forms.ToolTipIcon]::Info);"
+                "Start-Sleep -Milliseconds 1500; $n.Dispose()"
+            )
+            enc = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", enc],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return True
+        notify_bin = shutil.which("notify-send")
+        if notify_bin and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            subprocess.run(
+                [notify_bin, "-a", "PassMyWorld", t_clean, m_clean],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+            return True
+    except Exception:
+        pass
+    return False
 
-    Returns ``(other_active, owner_label, join_address)``.
-    """
+
+def _parse_host_port(addr: str, default_port: int = 25565) -> tuple[str, int]:
+    """Parse ``host``, ``host:port``, or ``[ipv6]:port`` safely."""
+    s = str(addr or "").strip()
+    if not s or any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return "", 0
+    if s.startswith("["):
+        if "]:" in s:
+            host_p, port_s = s[1:].rsplit("]:", 1)
+            try:
+                return host_p.strip(), int(port_s)
+            except ValueError:
+                return "", 0
+        if s.endswith("]"):
+            return s[1:-1].strip(), int(default_port)
+        return "", 0
+    if s.count(":") == 1:
+        host_p, port_s = s.split(":", 1)
+        try:
+            return host_p.strip(), int(port_s)
+        except ValueError:
+            return "", 0
+    try:
+        ipaddress.ip_address(s)
+        return s, int(default_port)
+    except ValueError:
+        return (s, int(default_port)) if ":" not in s else ("", 0)
+
+
+def _is_self_loop_target(host: str, port: int, local_mc_port: int) -> bool:
+    h = str(host or "").strip().lower()
+    if int(port) != int(local_mc_port):
+        return False
+    if h in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_active_remote_host(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Return structured info for an active remote cluster host, or ``None``."""
     if not cfg.get("enabled"):
-        return False, "", ""
+        return None
     my_id = str(cfg.get("node_id") or "").strip()
+    local_mc_port = int(cfg.get("mc_port") or 25565)
+    peers = cfg.get("peers") if isinstance(cfg.get("peers"), dict) else {}
+
+    def _peer_target(pid: str, addrs: dict[str, Any], default_mc_port: int, default_vc_port: int) -> tuple[str, int, int, str]:
+        pinfo = peers.get(pid) if isinstance(peers.get(pid), dict) else {}
+        join_hint = str(
+            addrs.get("duckdns")
+            or addrs.get("playit")
+            or addrs.get("tailscale")
+            or addrs.get("azure")
+            or pinfo.get("tailscale_ip")
+            or ""
+        ).strip()
+        # Prefer Tailscale/direct endpoint for lowest-latency forwarding & UDP Voice Chat.
+        cand = str(addrs.get("tailscale") or pinfo.get("tailscale_ip") or join_hint).strip()
+        host, port = _parse_host_port(cand, default_port=default_mc_port)
+        if not host or port <= 0 or port > 65535 or _is_self_loop_target(host, port, local_mc_port):
+            host, port = "", 0
+        vc_raw = addrs.get("voicechat_tailscale") or ""
+        vc_port = int(default_vc_port or 0)
+        if vc_raw:
+            vc_clean = str(vc_raw).split("(", 1)[0].strip()
+            _, parsed_vc = _parse_host_port(vc_clean, default_port=vc_port)
+            if 0 < parsed_vc <= 65535:
+                vc_port = parsed_vc
+        return host, port, vc_port, join_hint
+
     try:
         from utils.cloud_sync import cloud_configured, get_cloud_state
         if cloud_configured(cfg):
@@ -279,41 +393,192 @@ def _check_other_host_active(cfg: dict[str, Any]) -> tuple[bool, str, str]:
                 mc_st = str(cstate.get("mc_state") or "").strip().lower()
                 if owner_id and owner_id != my_id and mc_st in ("running", "paused", "starting"):
                     addrs = cstate.get("joining_addresses") or {}
-                    join_hint = str(
-                        addrs.get("duckdns")
-                        or addrs.get("playit")
-                        or addrs.get("tailscale")
-                        or addrs.get("azure")
-                        or ""
-                    )
-                    return True, owner_name, join_hint
+                    p_mc_port = int(cfg.get("mc_port") or 25565)
+                    p_vc_port = int(cfg.get("voicechat_port") or 0)
+                    host, port, vc_port, join_hint = _peer_target(owner_id, addrs, p_mc_port, p_vc_port)
+                    return {
+                        "owner_name": owner_name,
+                        "node_id": owner_id,
+                        "join_hint": join_hint,
+                        "host": host,
+                        "mc_port": port,
+                        "vc_port": vc_port,
+                        "mc_state": mc_st,
+                    }
     except Exception:
         pass
     try:
         from utils.cluster_state import query_peer_status
-        peers = cfg.get("peers") or {}
-        if isinstance(peers, dict):
-            for pid, pinfo in peers.items():
-                if pid == my_id or not isinstance(pinfo, dict):
-                    continue
-                ok_p, pdata, _ = query_peer_status(cfg, pid, timeout=1.5)
-                if ok_p and isinstance(pdata, dict):
-                    pr = pdata.get("runtime") or {}
-                    if pr.get("running"):
-                        po = pdata.get("ownership") or {}
-                        owner_name = str(po.get("owner_name") or pinfo.get("name") or pid)
-                        addrs = po.get("joining_addresses") or {}
-                        join_hint = str(
-                            addrs.get("duckdns")
-                            or addrs.get("playit")
-                            or addrs.get("tailscale")
-                            or pinfo.get("tailscale_ip")
-                            or ""
-                        )
-                        return True, owner_name, join_hint
+        for pid, pinfo in peers.items():
+            if pid == my_id or not isinstance(pinfo, dict):
+                continue
+            ok_p, pdata, _ = query_peer_status(cfg, pid, timeout=1.5)
+            if ok_p and isinstance(pdata, dict):
+                pr = pdata.get("runtime") or {}
+                if pr.get("running"):
+                    po = pdata.get("ownership") or {}
+                    owner_name = str(po.get("owner_name") or pinfo.get("name") or pid)
+                    addrs = po.get("joining_addresses") or {}
+                    p_mc_port = int((pdata.get("config") or {}).get("mc_port") or cfg.get("mc_port") or 25565)
+                    p_vc_port = int((pdata.get("config") or {}).get("voicechat_port") or cfg.get("voicechat_port") or 0)
+                    host, port, vc_port, join_hint = _peer_target(pid, addrs, p_mc_port, p_vc_port)
+                    return {
+                        "owner_name": owner_name,
+                        "node_id": pid,
+                        "join_hint": join_hint,
+                        "host": host,
+                        "mc_port": port,
+                        "vc_port": vc_port,
+                        "mc_state": "running",
+                    }
     except Exception:
         pass
-    return False, "", ""
+    return None
+
+
+def _check_other_host_active(cfg: dict[str, Any]) -> tuple[bool, str, str]:
+    """Best-effort check whether another cluster member is currently hosting.
+
+    Returns ``(other_active, owner_label, join_address)``.
+    """
+    info = resolve_active_remote_host(cfg)
+    if info is None:
+        return False, "", ""
+    return True, str(info.get("owner_name") or ""), str(info.get("join_hint") or "")
+
+
+def _pipe_tcp_oneway(src: socket.socket, dst: socket.socket) -> None:
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def _build_starting_motd(cfg: dict[str, Any], elapsed_s: float) -> str:
+    """Build a friendly live MOTD showing startup stage and elapsed time."""
+    el = max(0, int(elapsed_s))
+    stage = ""
+    try:
+        from utils.tui import detect_mc_log_stage
+        srv_dir = str(cfg.get("server_dir") or "").strip()
+        if srv_dir:
+            stage = str(detect_mc_log_stage(srv_dir, float(el)) or "").strip()
+    except Exception:
+        stage = ""
+    if stage:
+        return f"PassMyWorld: Starting... {el}s ({stage})"
+    return f"PassMyWorld: Starting server... {el}s"
+
+
+class UdpVoiceForwarder:
+    """Reference-counted loopback UDP relay for Simple Voice Chat while auto-connected."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._refcount = 0
+        self._sock: socket.socket | None = None
+        self._local_port = 0
+        self._remote: tuple[str, int] | None = None
+        self._client_addr: tuple[str, int] | None = None
+        self._stop_evt = threading.Event()
+
+    def acquire(self, local_vc_port: int, remote_host: str, remote_vc_port: int) -> bool:
+        if local_vc_port <= 0 or remote_vc_port <= 0 or not remote_host:
+            return False
+        with self._lock:
+            target = (str(remote_host), int(remote_vc_port))
+            if self._sock is not None and self._local_port == int(local_vc_port) and self._remote == target:
+                self._refcount += 1
+                return True
+            if self._sock is not None:
+                self._stop_locked()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.bind((WAKE_BIND_HOST, int(local_vc_port)))
+                sock.settimeout(0.5)
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            self._sock = sock
+            self._local_port = int(local_vc_port)
+            self._remote = target
+            self._client_addr = None
+            self._refcount = 1
+            self._stop_evt = threading.Event()
+            threading.Thread(
+                target=self._loop,
+                args=(sock, target, self._stop_evt),
+                name=f"pmw-vc-relay-{local_vc_port}",
+                daemon=True,
+            ).start()
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._refcount > 0:
+                self._refcount -= 1
+            if self._refcount <= 0:
+                self._stop_locked()
+
+    def stop_all(self) -> None:
+        with self._lock:
+            self._refcount = 0
+            self._stop_locked()
+
+    def _stop_locked(self) -> None:
+        self._stop_evt.set()
+        sock = self._sock
+        self._sock = None
+        self._local_port = 0
+        self._remote = None
+        self._client_addr = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _loop(self, sock: socket.socket, remote: tuple[str, int], stop_evt: threading.Event) -> None:
+        try:
+            remote_ip = socket.gethostbyname(remote[0])
+        except OSError:
+            remote_ip = remote[0]
+        remote_ep = (remote_ip, int(remote[1]))
+        while not stop_evt.is_set():
+            try:
+                data, sender = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            sender_ip, sender_port = sender[0], sender[1]
+            if sender == remote_ep:
+                with self._lock:
+                    caddr = self._client_addr
+                if caddr is not None:
+                    try:
+                        sock.sendto(data, caddr)
+                    except OSError:
+                        continue
+            elif sender_ip == WAKE_BIND_HOST:
+                with self._lock:
+                    self._client_addr = (sender_ip, sender_port)
+                try:
+                    sock.sendto(data, remote_ep)
+                except OSError:
+                    continue
 
 
 class WakeProxyManager:
@@ -326,15 +591,18 @@ class WakeProxyManager:
         cfg_loader: Callable[[], dict[str, Any]] | None = None,
         start_launcher: Callable[[dict[str, Any], str], tuple[bool, str]] | None = None,
         other_host_checker: Callable[[dict[str, Any]], tuple[bool, str, str]] | None = None,
+        remote_host_resolver: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
         runtime_inspector: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         state_dir: Path | None = None,
     ) -> None:
         self._mc_server = mc_server
         self._cfg_loader = cfg_loader
         self._start_launcher = start_launcher or _default_spawn_wake_start
-        self._other_host_checker = other_host_checker or _check_other_host_active
+        self._other_host_checker = other_host_checker
+        self._remote_host_resolver = remote_host_resolver
         self._runtime_inspector = runtime_inspector
         self._state_dir = state_dir
+        self._vc_forwarder = UdpVoiceForwarder()
 
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
@@ -395,12 +663,32 @@ class WakeProxyManager:
                 "last_error": self._last_error,
             }
 
+    def _resolve_remote_info(self, cfg: dict[str, Any]) -> dict[str, Any] | None:
+        if self._remote_host_resolver is not None:
+            return self._remote_host_resolver(cfg)
+        if self._other_host_checker is not None:
+            other_on, owner, addr = self._other_host_checker(cfg)
+            if not other_on:
+                return None
+            host, port = _parse_host_port(addr, default_port=int(cfg.get("mc_port") or 25565))
+            return {
+                "owner_name": owner,
+                "node_id": "",
+                "join_hint": addr,
+                "host": host,
+                "mc_port": port,
+                "vc_port": 0,
+                "mc_state": "running",
+            }
+        return resolve_active_remote_host(cfg)
+
     def _stop_listener_locked(self) -> None:
         sock = self._sock
         port = self._port
         self._stop_evt.set()
         self._sock = None
         self._port = 0
+        self._vc_forwarder.stop_all()
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -541,27 +829,78 @@ class WakeProxyManager:
             )
             t.start()
 
-    def _cached_other_host(self, cfg: dict[str, Any]) -> tuple[bool, str, str]:
+    def _cached_other_host(self, cfg: dict[str, Any]) -> dict[str, Any] | None:
         now = time.monotonic()
-        ts, active, owner, addr = self._other_cache
+        ts, info = self._other_cache if len(self._other_cache) == 2 else (0.0, None)
         if now - ts < 5.0:
-            return active, owner, addr
-        active, owner, addr = self._other_host_checker(cfg)
-        self._other_cache = (now, active, owner, addr)
-        return active, owner, addr
+            return info
+        info = self._resolve_remote_info(cfg)
+        self._other_cache = (now, info)  # type: ignore[assignment]
+        return info
+
+    def _relay_tcp_stream(
+        self,
+        conn: socket.socket,
+        initial_bytes: bytes,
+        remote_info: dict[str, Any],
+        cfg: dict[str, Any],
+        *,
+        is_login: bool,
+    ) -> bool:
+        """Forward Minecraft TCP stream (and UDP Voice Chat on login) to an active friend host."""
+        r_host = str(remote_info.get("host") or "").strip()
+        r_port = int(remote_info.get("mc_port") or 0)
+        if not r_host or r_port <= 0 or r_port > 65535:
+            return False
+        local_mc_port = int(cfg.get("mc_port") or 25565)
+        if _is_self_loop_target(r_host, r_port, local_mc_port):
+            return False
+        try:
+            upstream = socket.create_connection((r_host, r_port), timeout=1.5)
+        except OSError:
+            return False
+
+        vc_acquired = False
+        try:
+            upstream.sendall(initial_bytes)
+            if is_login:
+                conn.settimeout(None)
+                upstream.settimeout(None)
+                local_vc = int(cfg.get("voicechat_port") or 0)
+                remote_vc = int(remote_info.get("vc_port") or 0)
+                if local_vc > 0 and remote_vc > 0:
+                    vc_acquired = self._vc_forwarder.acquire(local_vc, r_host, remote_vc)
+            else:
+                conn.settimeout(SOCKET_IO_TIMEOUT)
+                upstream.settimeout(SOCKET_IO_TIMEOUT)
+            t1 = threading.Thread(target=_pipe_tcp_oneway, args=(conn, upstream), daemon=True)
+            t2 = threading.Thread(target=_pipe_tcp_oneway, args=(upstream, conn), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            return True
+        finally:
+            if vc_acquired:
+                self._vc_forwarder.release()
+            try:
+                upstream.close()
+            except OSError:
+                pass
 
     def _handle_client(self, conn: socket.socket) -> None:
         try:
             conn.settimeout(SOCKET_IO_TIMEOUT)
             hs_payload = _read_mc_packet(conn)
+            raw_hs = encode_varint(len(hs_payload)) + hs_payload
             hs = parse_handshake_packet(hs_payload)
             proto = int(hs["protocol_version"])
             next_state = int(hs["next_state"])
 
             if next_state == 1:
-                self._handle_status(conn, proto)
+                self._handle_status(conn, proto, raw_hs)
             elif next_state == 2:
-                self._handle_login(conn)
+                self._handle_login(conn, raw_hs)
         except (EOFError, OSError, ValueError):
             pass
         finally:
@@ -571,10 +910,11 @@ class WakeProxyManager:
                 pass
             self._conn_sem.release()
 
-    def _handle_status(self, conn: socket.socket, proto: int) -> None:
+    def _handle_status(self, conn: socket.socket, proto: int, raw_hs: bytes) -> None:
         # Expect Status Request (0x00, empty payload).
         try:
             req = _read_mc_packet(conn, max_len=16)
+            raw_req = encode_varint(len(req)) + req
             pkt_id, _ = read_varint_from_bytes(req, 0)
             if pkt_id != 0x00:
                 return
@@ -584,12 +924,21 @@ class WakeProxyManager:
         cfg = self._load_cfg()
         cooldown = clamp_wake_cooldown(cfg.get("wake_cooldown_seconds"))
         with self._lock:
-            in_cooldown = self._last_trigger_ts > 0 and (time.monotonic() - self._last_trigger_ts) < cooldown
+            elapsed = (time.monotonic() - self._last_trigger_ts) if self._last_trigger_ts > 0 else 0.0
+            in_cooldown = self._last_trigger_ts > 0 and elapsed < cooldown
         if in_cooldown:
-            motd = "PassMyWorld: Starting server... rejoin soon!"
+            motd = _build_starting_motd(cfg, elapsed)
         else:
-            other_on, owner, addr = self._cached_other_host(cfg)
-            if other_on:
+            remote_info = self._cached_other_host(cfg)
+            if remote_info is not None:
+                if (
+                    bool(cfg.get("wake_auto_connect", True))
+                    and str(remote_info.get("mc_state") or "running") == "running"
+                    and self._relay_tcp_stream(conn, raw_hs + raw_req, remote_info, cfg, is_login=False)
+                ):
+                    return
+                owner = str(remote_info.get("owner_name") or "peer")
+                addr = str(remote_info.get("join_hint") or "")
                 suffix = f" ({addr})" if addr else ""
                 motd = f"PassMyWorld: Online on {owner}{suffix}"
             else:
@@ -605,10 +954,12 @@ class WakeProxyManager:
         except (EOFError, OSError, ValueError):
             pass
 
-    def _handle_login(self, conn: socket.socket) -> None:
-        # Consume Login Start packet best-effort (bounded).
+    def _handle_login(self, conn: socket.socket, raw_hs: bytes) -> None:
+        # Read Login Start packet best-effort so we can forward it intact on auto-connect.
+        raw_login = b""
         try:
-            _read_mc_packet(conn, max_len=512)
+            login_body = _read_mc_packet(conn, max_len=512)
+            raw_login = encode_varint(len(login_body)) + login_body
         except (EOFError, OSError, ValueError):
             pass
 
@@ -623,8 +974,17 @@ class WakeProxyManager:
                 conn.sendall(build_login_disconnect("PassMyWorld: Hosting permission ('can_host') is disabled for this member."))
                 return
 
-        other_on, owner, addr = self._other_host_checker(cfg)
-        if other_on:
+        remote_info = self._resolve_remote_info(cfg)
+        if remote_info is not None:
+            owner = str(remote_info.get("owner_name") or "peer")
+            addr = str(remote_info.get("join_hint") or "")
+            if (
+                bool(cfg.get("wake_auto_connect", True))
+                and str(remote_info.get("mc_state") or "running") == "running"
+                and raw_login
+                and self._relay_tcp_stream(conn, raw_hs + raw_login, remote_info, cfg, is_login=True)
+            ):
+                return
             hint = f"\nJoin: {addr}" if addr else ""
             conn.sendall(build_login_disconnect(f"PassMyWorld: Already hosted by {owner}.{hint}"))
             return

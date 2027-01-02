@@ -744,12 +744,20 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             p = argparse.ArgumentParser(prog="mcserver wake on")
             p.add_argument("--mode", default=None, choices=("local", "crossplay"))
             p.add_argument("--cooldown", type=int, default=None)
+            p.add_argument("--auto-connect", dest="auto_connect", action="store_true", default=None)
+            p.add_argument("--no-auto-connect", dest="auto_connect", action="store_false")
+            p.add_argument("--notify", dest="notify", action="store_true", default=None)
+            p.add_argument("--no-notify", dest="notify", action="store_false")
             ns = p.parse_args(rest[1:])
             cfg["wake_on_join"] = True
             if ns.mode is not None:
                 cfg["wake_mode"] = normalize_wake_mode(ns.mode)
             if ns.cooldown is not None:
                 cfg["wake_cooldown_seconds"] = clamp_wake_cooldown(ns.cooldown)
+            if ns.auto_connect is not None:
+                cfg["wake_auto_connect"] = bool(ns.auto_connect)
+            if ns.notify is not None:
+                cfg["wake_notify"] = bool(ns.notify)
             save_cluster_config(cfg)
             msg_extra = ""
             if _agent_alive(cfg):

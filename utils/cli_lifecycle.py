@@ -193,6 +193,7 @@ def _execute_local_start(
         "mode": mode,
         "providers": providers,
         "preserve_paused_on_fail": preserve_paused_on_fail,
+        "from_wake": os.environ.get("MCSERVER_WAKE_STARTED", "0") == "1",
     }
     from utils.cluster_state import get_startup_timeout_seconds
 
