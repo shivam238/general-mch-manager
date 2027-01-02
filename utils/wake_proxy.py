@@ -7,7 +7,7 @@ Listens on ``127.0.0.1:<mc_port>`` while the server is stopped (opt-in via
 - Status ping (next_state=1): replies with a status MOTD without starting anything.
 - Login attempt (next_state=2): checks hosting permission / active cluster owner /
   cooldown, sends a clear disconnect message, releases the port, and triggers
-  ``mcserver on <mode> --no-backup`` in a detached background process.
+  ``mcserver on <mode>`` in a detached background process.
 
 No external dependencies; pure Python stdlib sockets.
 """
@@ -231,12 +231,12 @@ def clamp_wake_cooldown(seconds: Any) -> int:
 
 
 def _default_spawn_wake_start(cfg: dict[str, Any], mode: str) -> tuple[bool, str]:
-    """Launch ``mc_cli.py on <mode> --no-backup`` in a detached subprocess."""
+    """Launch ``mc_cli.py on <mode>`` in a detached subprocess."""
     repo_root = Path(__file__).resolve().parent.parent
     cli_path = repo_root / "mc_cli.py"
     if not cli_path.is_file():
         return False, f"CLI script not found: {cli_path}"
-    cmd = [sys.executable, str(cli_path), "on", normalize_wake_mode(mode), "--no-backup"]
+    cmd = [sys.executable, str(cli_path), "on", normalize_wake_mode(mode)]
     env = os.environ.copy()
     env["MCSERVER_PLAIN_UI"] = "1"
     env["MCSERVER_WAKE_STARTED"] = "1"

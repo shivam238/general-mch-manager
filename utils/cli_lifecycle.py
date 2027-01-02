@@ -888,6 +888,20 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
                 print("Restore cancelled.")
                 return 0
 
+    srv_p = Path(cfg["server_dir"]).expanduser()
+    if srv_p.is_dir() and c.backup_manager._collect_server_entries(srv_p):
+        try:
+            safety_arc = c.backup_manager.create_verified_tar_backup(
+                cfg["server_dir"],
+                cfg["backups_dir"],
+                keep=1000,
+                cluster_id=str(cfg.get("cluster_id") or ""),
+            )
+            print(f"[ OK ] Pre-restore safety backup created: {safety_arc.name}")
+        except Exception as e:
+            print(f"[FAIL] Safety backup before restore failed, nothing changed: {e}", file=sys.stderr)
+            return 1
+
     if not c.ui_is_live():
         print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
     marked_op = bool(c._agent_alive(cfg))

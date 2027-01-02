@@ -750,6 +750,18 @@ class SmartWakeUxTests(unittest.TestCase):
             os.environ.update(orig)
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_default_spawn_wake_start_preserves_pre_sync_backup(self):
+        from utils.wake_proxy import _default_spawn_wake_start
+
+        with mock.patch("utils.wake_proxy.subprocess.Popen") as m_popen:
+            ok, _ = _default_spawn_wake_start({"profile_name": ""}, "crossplay")
+        self.assertTrue(ok)
+        m_popen.assert_called_once()
+        cmd = m_popen.call_args[0][0]
+        self.assertIn("on", cmd)
+        self.assertIn("crossplay", cmd)
+        self.assertNotIn("--no-backup", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

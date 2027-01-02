@@ -887,12 +887,25 @@ class BackupIsolationAndProcessBoundaryTests(unittest.TestCase):
                 self.assertEqual(rc_yes, 0)
                 self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "LEGACY_RESTORE")
 
-                # Non-TTY with --force proceeds cleanly
-                (srv / "level.txt").write_text("CURRENT", encoding="utf-8")
+                # Non-TTY with --force proceeds cleanly and preserves CURRENT in a safety backup
+                (srv / "level.txt").write_text("CURRENT_NEW_PROGRESS", encoding="utf-8")
                 with mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=False):
                     rc_force = cli_lifecycle.cmd_win_restore(cfg, [legacy_arc.name, "--force"])
                 self.assertEqual(rc_force, 0)
                 self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "LEGACY_RESTORE")
+                saved_arcs = sorted(p for p in bkp.glob("minecraft-server-*.tar.gz") if p != legacy_arc)
+                self.assertTrue(saved_arcs, "Expected pre-restore safety backup archive")
+                with tarfile.open(saved_arcs[-1], "r:gz") as tf:
+                    lvl_member = next(m for m in tf.getmembers() if m.name.lstrip("./") == "level.txt")
+                    self.assertEqual(tf.extractfile(lvl_member).read().decode("utf-8"), "CURRENT_NEW_PROGRESS")
+
+                # If pre-restore safety backup fails, restore must abort without modifying server_dir
+                (srv / "level.txt").write_text("KEEP_SAFE", encoding="utf-8")
+                with mock.patch.object(mc_cli.sys.stdin, "isatty", return_value=False), \
+                     mock.patch.object(cli_lifecycle._cli().backup_manager, "create_verified_tar_backup", side_effect=OSError("disk full")):
+                    rc_fail = cli_lifecycle.cmd_win_restore(cfg, [legacy_arc.name, "--force"])
+                self.assertEqual(rc_fail, 1)
+                self.assertEqual((srv / "level.txt").read_text(encoding="utf-8"), "KEEP_SAFE")
 
     @unittest.skipIf(os.name == "nt", "Linux bash updater tested on ubuntu-latest")
     def test_update_sh_stops_symlinked_agent_process(self):
