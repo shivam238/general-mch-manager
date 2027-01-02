@@ -54,10 +54,15 @@ class ServerControllerCoreCoverageTests(unittest.TestCase):
         self.assertIn("EULA is set to false", msg)
 
         (self.srv / "eula.txt").unlink()
+        ok_no_eula, msg_no_eula = sc.start(self.srv, "missing.jar", "-Xms512M")
+        self.assertFalse(ok_no_eula)
+        self.assertIn("missing eula.txt", msg_no_eula)
+        self.assertFalse((self.srv / "eula.txt").is_file())
+
+        (self.srv / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         ok_jar, msg_jar = sc.start(self.srv, "missing.jar", "-Xms512M")
         self.assertFalse(ok_jar)
         self.assertIn("Server jar not found", msg_jar)
-        self.assertTrue((self.srv / "eula.txt").is_file())
 
         (self.srv / "paper-1.21.jar").write_bytes(b"jar")
         with mock.patch("utils.server_controller.subprocess.Popen", side_effect=OSError("spawn failed")):
@@ -94,6 +99,7 @@ class ServerControllerCoreCoverageTests(unittest.TestCase):
             start_script = self.srv / "start.sh"
             start_script.write_text(f"#!/usr/bin/env bash\nexec {sys.executable} {py_script}\n", encoding="utf-8")
 
+        (self.srv / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         sc = ServerController()
         ok, msg = sc.start(self.srv, "server.jar", "-Xms1G", shared_dir=str(shared_dir))
         self.assertTrue(ok, msg)
@@ -145,6 +151,7 @@ class ServerControllerCoreCoverageTests(unittest.TestCase):
                 "sleep 10\n",
                 encoding="utf-8",
             )
+        (self.srv / "eula.txt").write_text("eula=true\n", encoding="utf-8")
         sc = ServerController()
         ok, msg = sc.start(self.srv, "bad.jar", "-Xms1G")
         self.assertFalse(ok)

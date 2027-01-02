@@ -1013,7 +1013,7 @@ export class ClusterLockDO extends DurableObject {
       }
 
       const sameRunningOwner = state.owner_id === reqId && state.mc_state === "running";
-      state.pre_start = sameRunningOwner ? (state.pre_start || null) : (state.epoch > 0 ? {
+      state.pre_start = sameRunningOwner ? null : (state.epoch > 0 ? {
         epoch: Number(state.epoch || 0),
         owner_id: String(state.owner_id || ""),
         owner_name: String(state.owner_name || ""),
