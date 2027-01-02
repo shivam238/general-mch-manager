@@ -42,9 +42,17 @@ mc_idle_watcher = IdleAutoStopWatcher(mc_agent_server)
 _shutdown_sync_lock = threading.Lock()
 
 
-def _run_shutdown_sync_once(*, wait: bool = False) -> None:
+def _run_shutdown_sync_once(*, wait: bool = False, stop_evt: threading.Event | None = None) -> None:
+    if stop_evt is not None:
+        stop_evt.set()
     if not _shutdown_sync_lock.acquire(blocking=wait):
         return
+    op_locked = False
+    try:
+        from utils.cluster_api import _local_op_lock
+        op_locked = _local_op_lock.acquire(timeout=5.0)
+    except Exception:
+        op_locked = False
     try:
         if mc_agent_server.is_running():
             graceful_stop_and_sync(mc_agent_server, providers_stop=win_providers.stop_all)
@@ -54,10 +62,16 @@ def _run_shutdown_sync_once(*, wait: bool = False) -> None:
                 own_sd = load_ownership(load_cluster_config())
                 preserve_paused = str(own_sd.get("mc_state") or "") == "paused"
             except Exception:
-                preserve_paused = False
+                preserve_paused = True
             if not preserve_paused:
                 win_providers.stop_all()
     finally:
+        if op_locked:
+            try:
+                from utils.cluster_api import _local_op_lock
+                _local_op_lock.release()
+            except Exception:
+                pass
         mc_shutdown_guard.release()
         _shutdown_sync_lock.release()
 
@@ -76,11 +90,24 @@ class AgentHTTPServer(ThreadingMixIn, HTTPServer):
         self._inflight_count = 0
         self._inflight_idle = threading.Event()
         self._inflight_idle.set()
+        self.stop_evt = threading.Event()
+        self.shutting_down = threading.Event()
 
-    def begin_request(self) -> None:
+    def request_shutdown(self) -> bool:
+        if self.shutting_down.is_set():
+            return False
+        self.shutting_down.set()
+        self.stop_evt.set()
+        threading.Thread(target=self.shutdown, name="pmw-agent-shutdown", daemon=True).start()
+        return True
+
+    def begin_request(self) -> bool:
         with self._inflight_lock:
+            if self.shutting_down.is_set():
+                return False
             self._inflight_count += 1
             self._inflight_idle.clear()
+            return True
 
     def end_request(self) -> None:
         with self._inflight_lock:
@@ -101,7 +128,9 @@ class AgentHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         srv_obj = getattr(self, "server", None)
         if srv_obj is not None and hasattr(srv_obj, "begin_request"):
-            srv_obj.begin_request()
+            if not srv_obj.begin_request():
+                _send_json(self, {"ok": False, "msg": "Agent is shutting down"}, code=503)
+                return
         try:
             if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
                 return
@@ -112,6 +141,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 srv_obj.end_request()
 
     def do_POST(self):
+        srv_obj = getattr(self, "server", None)
         if self.path.split("?", 1)[0] == "/v1/local/agent-shutdown":
             if not _require_local_auth(self):
                 return
@@ -123,22 +153,38 @@ class AgentHandler(BaseHTTPRequestHandler):
             except InvalidContentLengthError as exc:
                 _send_json(self, {"ok": False, "msg": str(exc)}, code=400)
                 return
-            if mc_agent_server.is_running():
-                _send_json(self, {"ok": False, "msg": "Minecraft is still running"}, code=409)
+            from utils.cluster_api import _local_op_lock
+            if not _local_op_lock.acquire(blocking=False):
+                _send_json(self, {"ok": False, "msg": "Another local operation is in progress"}, code=409)
                 return
             try:
-                own_chk = load_ownership(load_cluster_config())
-                if str(own_chk.get("mc_state") or "") == "paused":
-                    _send_json(self, {"ok": False, "msg": "Server is paused with providers active. Run 'mcserver off' first."}, code=409)
+                _sd_evt = getattr(srv_obj, "shutting_down", None)
+                if isinstance(_sd_evt, threading.Event) and _sd_evt.is_set():
+                    _send_json(self, {"ok": False, "msg": "Agent is already shutting down"}, code=503)
                     return
-            except Exception:
-                pass
-            _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
+                if mc_agent_server.is_running():
+                    _send_json(self, {"ok": False, "msg": "Minecraft is still running"}, code=409)
+                    return
+                try:
+                    own_chk = load_ownership(load_cluster_config())
+                    if str(own_chk.get("mc_state") or "") == "paused":
+                        _send_json(self, {"ok": False, "msg": "Server is paused with providers active. Run 'mcserver off' first."}, code=409)
+                        return
+                except Exception:
+                    pass
+                if isinstance(srv_obj, AgentHTTPServer):
+                    _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
+                    srv_obj.request_shutdown()
+                else:
+                    _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+            finally:
+                _local_op_lock.release()
             return
-        srv_obj = getattr(self, "server", None)
         if srv_obj is not None and hasattr(srv_obj, "begin_request"):
-            srv_obj.begin_request()
+            if not srv_obj.begin_request():
+                _send_json(self, {"ok": False, "msg": "Agent is shutting down"}, code=503)
+                return
         try:
             if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
                 return
@@ -176,19 +222,16 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
         listen_port = 7842
     srv = AgentHTTPServer((host, listen_port), AgentHandler)
 
-    shutting_down = threading.Event()
+    shutting_down = srv.shutting_down
+    stop_evt = srv.stop_evt
 
     def _shutdown(_signum, _frame):
         # Avoid calling lock-acquiring stop() directly inside the signal handler (deadlock risk).
-        if not shutting_down.is_set():
-            shutting_down.set()
-            threading.Thread(target=srv.shutdown, name="pmw-agent-shutdown", daemon=True).start()
+        srv.request_shutdown()
 
     for sig in ("SIGINT", "SIGTERM"):
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _shutdown)
-
-    stop_evt = threading.Event()
     try:
         poll_s = max(0.2, float(os.environ.get("MC_AUTO_SYNC_INTERVAL") or 30.0))
     except (TypeError, ValueError):
@@ -218,7 +261,8 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
                     break
                 cur_cfg = load_cluster_config()
                 guard_on = bool(cur_cfg.get("shutdown_guard_enabled", True))
-                mc_shutdown_guard.sync(guard_on and mc_agent_server.is_running())
+                if not stop_evt.is_set():
+                    mc_shutdown_guard.sync(guard_on and mc_agent_server.is_running())
             except Exception:
                 pass
             if stop_evt.wait(wake_poll_s):
@@ -248,12 +292,13 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        shutting_down.set()
         stop_evt.set()
-        srv.wait_inflight(timeout=3.0)
+        srv.wait_inflight(timeout=10.0)
         for bg_th in (wake_thread, sync_thread, idle_thread):
-            bg_th.join(timeout=1.5)
+            bg_th.join(timeout=2.5)
         mc_wake_proxy.stop()
-        _run_shutdown_sync_once(wait=True)
+        _run_shutdown_sync_once(wait=True, stop_evt=stop_evt)
         srv.server_close()
 
 

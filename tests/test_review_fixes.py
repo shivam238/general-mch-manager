@@ -278,7 +278,8 @@ class RuntimeAndWorkerCompatTests(unittest.TestCase):
         }
         seen_headers = {}
 
-        def fake_req(_method, _url, data=None, headers=None, timeout=10.0):
+        def fake_req(_method, _url, data=None, headers=None, timeout=10.0, **kwargs):
+            assert kwargs.get("allow_redirects") is False
             seen_headers.update(headers or {})
             r = mock.Mock(status_code=200)
             r.json.return_value = {"ok": True}
@@ -1646,6 +1647,8 @@ class SharmaAuditAndDuckDNSTests(unittest.TestCase):
                 class FakeMC:
                     def is_running(self): return False
 
+                from utils.cluster_state import save_ownership
+                save_ownership({"cluster_id": "test", "epoch": 1, "owner_id": "host-a", "mc_state": "stopped", "transfer_state": "preparing", "pending_new_owner": "host-b"})
                 body_good = json.dumps({"path": "world/region.mca"}).encode("utf-8")
                 hdrs_good = sign_cluster_headers(secret, "POST", "/v1/cluster/sync/file", body_good, sender_id="host-b")
                 h_good = DummyHandler(body_good, hdrs_good)
@@ -4703,7 +4706,12 @@ assert.equal((await hit('/v1/cluster/test-smp/reserve', {json.dumps(h2c)}, {json
                     urllib.request.urlopen(req2, timeout=3)
                 self.assertEqual(ctx2.exception.code, 400)
 
-                # File transfer (including POSIX trailing-space filename) returns 200 (not 404)
+                # File transfer (including POSIX trailing-space filename) returns 200 (not 404) during active handover
+                cluster_state.save_ownership({
+                    "cluster_id": cluster_state.load_cluster_config().get("cluster_id") or "my-smp",
+                    "epoch": 1, "owner_id": "host-a", "mc_state": "stopped",
+                    "transfer_state": "preparing", "pending_new_owner": "host-b",
+                })
                 b_sf = json.dumps({"path": mod_rel}).encode("utf-8")
                 h_sf = cluster_state.sign_cluster_headers(sec, "POST", "/v1/cluster/sync/file", b_sf, sender_id="host-b")
                 req3 = urllib.request.Request(f"http://127.0.0.1:{ag_port}/v1/cluster/sync/file", data=b_sf, headers=h_sf, method="POST")

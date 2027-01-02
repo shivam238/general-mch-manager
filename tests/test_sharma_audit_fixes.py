@@ -542,7 +542,8 @@ class SharmaAuditFixesTests(unittest.TestCase):
                     def __exit__(self, *args):
                         return False
 
-                def fake_get(url, headers=None, stream=False, timeout=30.0):
+                def fake_get(url, headers=None, stream=False, timeout=30.0, **kwargs):
+                    assert kwargs.get("allow_redirects") is False
                     if "manifests/" in url:
                         return _FakeResp(200, json_data=manifest)
                     calls["obj"] += 1

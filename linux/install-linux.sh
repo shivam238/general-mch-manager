@@ -216,20 +216,44 @@ SERVER_DIR="$SMP_ROOT/server"
 BACKUPS_DIR="$SMP_ROOT/backups"
 mkdir -p "$SERVER_DIR" "$BACKUPS_DIR"
 
-# 5. Copy portable repo & install mcserver wrapper
+# 5. Copy portable repo atomically & install mcserver wrapper
 echo "[SETUP] Installing portable mcserver CLI to '$LOCAL_BIN/mcserver'..."
+if command -v systemctl >/dev/null 2>&1 && [[ -f "$SYSTEMD_USER_DIR/mc-host-agent.service" ]]; then
+    systemctl --user stop mc-host-agent.service >/dev/null 2>&1 || true
+fi
 pkill -f "$REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
 RESOLVED_REPO_ROOT="$(realpath -m "$REPO_ROOT" 2>/dev/null || readlink -f "$REPO_ROOT" 2>/dev/null || printf '%s' "$REPO_ROOT")"
 RESOLVED_REPO_INSTALL="$(realpath -m "$REPO_INSTALL" 2>/dev/null || readlink -f "$REPO_INSTALL" 2>/dev/null || printf '%s' "$REPO_INSTALL")"
 if [[ -n "$RESOLVED_REPO_INSTALL" && "$RESOLVED_REPO_INSTALL" != "$REPO_INSTALL" ]]; then
     pkill -f "$RESOLVED_REPO_INSTALL/mc_agent\.py" 2>/dev/null || true
 fi
+for _wait_ag in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -f "$REPO_INSTALL/mc_agent\.py" >/dev/null 2>&1 || break
+    sleep 0.2
+done
 if [[ "$RESOLVED_REPO_ROOT" == "$RESOLVED_REPO_INSTALL" || "$REPO_ROOT" == "$REPO_INSTALL" ]]; then
     echo "[INFO ] Running installer from existing installed location ($REPO_INSTALL); preserving repo files."
 else
-    rm -rf "$REPO_INSTALL"
-    mkdir -p "$REPO_INSTALL"
-    cp -a "$REPO_ROOT/." "$REPO_INSTALL/"
+    REPO_NEW="${REPO_INSTALL}.new"
+    REPO_BAK="${REPO_INSTALL}.bak"
+    rm -rf "$REPO_NEW" "$REPO_BAK"
+    mkdir -p "$REPO_NEW"
+    cp -a "$REPO_ROOT/." "$REPO_NEW/"
+    if [[ ! -f "$REPO_NEW/mc_cli.py" || ! -f "$REPO_NEW/mc_agent.py" || ! -f "$REPO_NEW/utils/cluster_state.py" ]]; then
+        rm -rf "$REPO_NEW"
+        echo "[FAIL] Staged copy verification failed; existing install untouched." >&2
+        exit 1
+    fi
+    if [[ -d "$REPO_INSTALL" ]]; then
+        mv "$REPO_INSTALL" "$REPO_BAK"
+    fi
+    if ! mv "$REPO_NEW" "$REPO_INSTALL"; then
+        [[ -d "$REPO_BAK" && ! -e "$REPO_INSTALL" ]] && mv "$REPO_BAK" "$REPO_INSTALL" || true
+        rm -rf "$REPO_NEW" 2>/dev/null || true
+        echo "[FAIL] Atomic repo install failed; restored previous install." >&2
+        exit 1
+    fi
+    rm -rf "$REPO_BAK" 2>/dev/null || true
 fi
 install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver"
 if [[ -f "$REPO_INSTALL/linux/passmyworld-launch.sh" ]]; then
@@ -264,7 +288,6 @@ Categories=Game;
 Keywords=Minecraft;Server;PassMyWorld;Hosting;
 DESKEOF
     chmod 644 "$tmp_desk"
-    rm -f "$APPS_DST_DIR/passmyworld.desktop"
     mv -f "$tmp_desk" "$APPS_DST_DIR/passmyworld.desktop"
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$XDG_DATA_DIR/icons/hicolor" 2>/dev/null || true
     command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$XDG_DATA_DIR/icons/hicolor" 2>/dev/null || true

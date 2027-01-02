@@ -674,6 +674,7 @@ def load_cluster_config() -> dict[str, Any]:
         "admins": normalize_admins_list(raw.get("admins")),
         "member_permissions": normalize_member_permissions(raw.get("member_permissions")),
         "revoked_peers": [str(x) for x in (raw.get("revoked_peers") or []) if str(x).strip()] if isinstance(raw.get("revoked_peers"), list) else [],
+        "pending_revocations": [str(x) for x in (raw.get("pending_revocations") or []) if str(x).strip()] if isinstance(raw.get("pending_revocations"), list) else [],
         "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {},
     }
     if not cfg["public_key"]:
@@ -849,6 +850,7 @@ def _apply_peer_merge(
             old_s = str(old_ep or "").strip()
             if old_s and old_s not in merged_eps:
                 merged_eps.append(old_s)
+        merged_eps = merged_eps[:16]
         pin_pk = not str(existing.get("public_key") or "").strip() and bool(in_pk)
         if (
             existing.get("name") != name
@@ -1116,8 +1118,10 @@ def sign_worker_headers(
     body_bytes: bytes = b"",
     *,
     ed25519_seed: bytes | None = None,
+    cluster_id: str = "",
+    sig_version: int = 1,
 ) -> dict[str, str]:
-    """Create Ed25519 auth headers for Cloudflare Worker actions."""
+    """Create Ed25519 auth headers for Cloudflare Worker actions (v1 legacy or v2 cluster-bound)."""
     from utils import ed25519
 
     nid = str(node_id or "").strip()
@@ -1136,15 +1140,25 @@ def sign_worker_headers(
     ts = str(int(time.time()))
     nonce = secrets.token_hex(8)
     body_hash = hashlib.sha256(body_bytes).hexdigest()
-    canonical = f"{ts}\n{nonce}\n{nid}\nPOST\n{action}\n{body_hash}".encode("utf-8")
+    ver = int(sig_version or 1)
+    cid = str(cluster_id or "").strip()
+    if ver == 2 and cid:
+        canonical = f"{ts}\n{nonce}\n{cid}\n{nid}\nPOST\n{action}\n{body_hash}".encode("utf-8")
+    elif ver == 1:
+        canonical = f"{ts}\n{nonce}\n{nid}\nPOST\n{action}\n{body_hash}".encode("utf-8")
+    else:
+        raise ValueError(f"Unsupported Ed25519 signing version '{sig_version}' (cluster_id required for v2)")
     sig_b64 = ed25519.b64u_encode(ed25519.sign(kp_seed, canonical))
-    return {
+    hdrs = {
         NODE_ID_HEADER: nid,
         NODE_TS_HEADER: ts,
         NODE_NONCE_HEADER: nonce,
         NODE_PUBKEY_HEADER: kp_pub_b64,
         NODE_SIG_HEADER: sig_b64,
     }
+    if ver == 2 and cid:
+        hdrs["X-MC-Ed-Sig-Ver"] = "2"
+    return hdrs
 
 
 def _policy_canonical_bytes(policy_body: dict[str, Any]) -> bytes:

@@ -2,6 +2,20 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.3.1 — Phase 22 Security Hardening & Contract Parity Fixes (2027-01-02)
+
+### Security
+- **Worker request body & state hardening (`ZBH-025`, `ZBH-026`, `ZBH-028`):** Reject non-GET/POST (`405`), malformed `Content-Length` (`400`), expired timestamps & bad hex sigs pre-stream (`401`), >2 MiB streams (`413`), and bound DO state fields & admin-supplied Ed25519 keys. Normalized `trusted_manifests` once before presign delete loop.
+- **Cluster-bound Ed25519 v2 client signing (`ZBH-018`):** Added `sig_version=2` (`X-MC-Ed-Sig-Ver: 2`) to `sign_worker_headers()` and eager `GET capabilities` negotiation before the first mutating POST in a new process. (`REQUIRE_CLUSTER_BOUND_ED25519` remains unset/off by default until all peers upgrade.)
+- **Cloud & P2P redirect/auth guards (`ZBH-094`, `ZBH-019`):** Enforced `allow_redirects=False` across all direct Azure/presign calls in `utils/cloud_sync.py`; dropped out-of-prefix keys in `_presign_list_objects()`; blocked Cluster Owner `peer-leave` (`403`); required active handover for `/v1/cluster/sync/file` (`403`); preserved monotonic `last_policy_revision` on `perms-sync`; validated `new_secret` max length.
+- **Worker handover & reserve strictness (`ZBH-022`, `ZBH-024`):** Allowlisted reserve phases (including `pulling_cloud`), capped `handover` lease TTL to `300s`, enforced non-empty `manifest_sha256` & `transfer_grant` on dirty `commit-transfer`, and prevented self-transfer from marking `synced`.
+
+### Fixed
+- **Client/Worker contract parity:** Added `pulling_cloud` to Worker `allowedPhases` and replaced erroneous `can_kick` with `can_backup` in Worker `allowedPermKeys` and P2P `cluster_api.py` (now sourced directly from `DEFAULT_MEMBER_PERMS`).
+- **Offline `kick` revocation persistence (`pending_revocations`):** Both admin `cmd_kick` and peer `rotate-secret` now record `pending_revocations` so failed Cloud `remove-peer` calls survive subsequent Cloud syncs until confirmed, while still allowing Cloud-confirmed re-invites to un-revoke cleanly.
+- **Agent shutdown & partial fixes (`ZBH-015`, `ZBH-033`, `ZBH-035`, `ZBH-036`, `ZBH-037`):** Safe `AgentHTTPServer` drain & `503` guard; `sync_manifest` manifest cross-checks & parent/leaf symlink checks; `backup_manager` numeric `_10 > _2` sort, ZIP symlink rejection & path hardening; `process_guard` symlink/`cwd`/CSV fixes; `mc_cli` local API path/port/`trust_env=False` & `_wait_for_agent_stop`.
+- **Handover, Cloud & Scripts:** Fail-closed Cloud check & error handling on `handle_handover_commit`; `abort_stuck_handover` checks `pending_handover_commit`; break-glass recover avoids marking un-uploaded manifests `synced`; `cmd_pre_resume` rollback; `voicechat_port: 0` in non-TUI `_print_addresses`; `secrets.randbelow` DNS txid; `linux/install-linux.sh` systemd stop + atomic swap; `windows/install-windows.ps1`, `windows/mcserver.ps1`, `update.bat`, and `update.sh` hardening; removed duplicate `.lower()` in `utils/handover.py`.
+
 ## v1.3.0 — Extreme QA & Adversarial Audit Remediation Wave (2027-01-02)
 
 ### Security

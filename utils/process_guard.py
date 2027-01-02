@@ -121,7 +121,11 @@ def pid_alive(pid: int | None) -> bool:
                 check=False,
                 **_win_subprocess_kwargs(),
             )
-            return f'"{pid}"' in r.stdout
+            import csv as _csv
+            for row in _csv.reader(r.stdout.splitlines()):
+                if len(row) >= 2 and str(row[1]).strip() == str(pid):
+                    return True
+            return False
         except Exception:
             return False
     try:
@@ -256,7 +260,10 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
     """Detect any live Java processes associated with server_dir or server_jar."""
     if not str(server_dir or "").strip():
         return []
-    server_str = str(Path(server_dir).expanduser().resolve()).lower()
+    raw_server_str = str(Path(server_dir).expanduser().resolve())
+    if os.name == "nt":
+        raw_server_str = _win_long_path(raw_server_str)
+    server_str = raw_server_str.lower().replace("\\", "/").rstrip("/")
     jar_low = str(server_jar or "").lower()
     other_servers = _other_profile_server_strs(server_str)
     pids: list[int] = []
@@ -268,7 +275,10 @@ def find_minecraft_java_pids(server_dir: str | Path, server_jar: str = "fabric-s
                 name = str(proc.info.get("name") or "").lower()
                 if "java" not in name:
                     continue
-                cwd = str(proc.cwd() or "").lower()
+                raw_cwd = str(proc.cwd() or "")
+                if os.name == "nt" and raw_cwd:
+                    raw_cwd = _win_long_path(raw_cwd)
+                cwd = raw_cwd.lower().replace("\\", "/").rstrip("/")
                 cmd = " ".join(proc.cmdline() or []).lower()
                 if server_str and (cwd == server_str or _cmdline_matches_server_dir(cmd, server_str)):
                     pids.append(int(proc.info["pid"]))
@@ -365,7 +375,7 @@ def read_runner_pid(server_dir: str | Path) -> int | None:
     if not str(server_dir or "").strip():
         return None
     p = Path(server_dir).expanduser() / ".mc-runner.pid"
-    if not p.is_file():
+    if not p.is_file() or p.is_symlink():
         return None
     try:
         val = int(p.read_text(encoding="utf-8", errors="replace").strip())
@@ -378,20 +388,27 @@ def _runner_pid_matches_server(pid: int | None, server_dir: str | Path, server_j
     """Verify a runner PID actually belongs to a Java/Minecraft process for this server (guards PID recycling)."""
     if not pid or not pid_alive(pid):
         return False
-    srv_str = str(Path(server_dir).expanduser().resolve()).lower() if str(server_dir or "").strip() else ""
+    srv_str = ""
+    if str(server_dir or "").strip():
+        raw_srv = str(Path(server_dir).expanduser().resolve())
+        if os.name == "nt":
+            raw_srv = _win_long_path(raw_srv)
+        srv_str = raw_srv.lower().replace("\\", "/").rstrip("/")
     jar_low = str(server_jar or "").strip().lower()
     if platform.system() == "Linux":
         try:
             cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
             try:
-                cwd = os.readlink(f"/proc/{pid}/cwd").lower()
+                cwd = os.readlink(f"/proc/{pid}/cwd").lower().rstrip("/")
+                if cwd.endswith(" (deleted)"):
+                    cwd = cwd[:-10].rstrip("/")
             except OSError:
                 cwd = ""
             runner_markers = ("java", "mc_agent", "mc_cli", "mcserver", "minecraft", "start.sh", "run.sh")
             if any(m in cmdline for m in runner_markers) or (jar_low and jar_low in cmdline):
                 if srv_str and (cwd == srv_str or _cmdline_matches_server_dir(cmdline, srv_str)):
                     return True
-                if jar_low and _cmdline_matches_jar(cmdline, jar_low):
+                if not cwd and jar_low and _cmdline_matches_jar(cmdline, jar_low):
                     return True
             return False
         except OSError:
@@ -401,11 +418,14 @@ def _runner_pid_matches_server(pid: int | None, server_dir: str | Path, server_j
         proc = psutil.Process(pid)
         name = str(proc.name() or "").lower()
         cmd = " ".join(proc.cmdline() or []).lower()
-        cwd = str(proc.cwd() or "").lower()
+        raw_cwd = str(proc.cwd() or "")
+        if os.name == "nt" and raw_cwd:
+            raw_cwd = _win_long_path(raw_cwd)
+        cwd = raw_cwd.lower().replace("\\", "/").rstrip("/")
         if "java" in name or "java" in cmd or (jar_low and jar_low in cmd):
             return bool(
                 (srv_str and (cwd == srv_str or _cmdline_matches_server_dir(cmd, srv_str)))
-                or (jar_low and _cmdline_matches_jar(cmd, jar_low))
+                or (not cwd and jar_low and _cmdline_matches_jar(cmd, jar_low))
             )
         return False
     except Exception:

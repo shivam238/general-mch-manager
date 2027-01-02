@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -24,7 +25,17 @@ DIFF_MANIFEST_NAME = ".mc-diff-manifest.json"
 DELTA_MANIFEST_NAME = ".mc-delta-manifest.json"
 TAR_BACKUP_SUFFIX = ".tar.gz"
 TAR_EXCLUDE_TOP = {"cache", "logs", "libraries", "versions", ".paper", ".fabric", "crash-reports", "backups", ".pmw-server.json"}
-TAR_EXCLUDE_PREFIXES = (".mc-sync-staging", ".mc-sync-rollback", ".mc-backup-", ".mcserver-backup-", ".mcserver-restore-", ".mc-host-shared")
+TAR_EXCLUDE_PREFIXES = (
+    ".mc-sync-staging",
+    ".mc-sync-rollback",
+    ".mc-backup-",
+    ".mcserver-backup-",
+    ".mcserver-restore-",
+    ".mc-host-shared",
+    ".zip-restore-",
+    ".copy-stage-",
+    ".copy-bak-",
+)
 BACKUP_METADATA_FILES = {BACKUP_MANIFEST_NAME, DIFF_MANIFEST_NAME, DELTA_MANIFEST_NAME}
 
 DEFAULT_MAX_ARCHIVE_FILES = 100_000
@@ -160,7 +171,15 @@ def _safe_extract_zip_members(
 
     written_total = 0
     for info in infos:
-        dest = (stage_root / info.filename).resolve()
+        raw_name = str(info.filename or "")
+        if not raw_name or "\x00" in raw_name or raw_name.startswith("/") or "\\" in raw_name or ":" in raw_name:
+            raise ValueError(f"Unsafe ZIP member path: {info.filename}")
+        parts_chk = raw_name.split("/")
+        if any(seg == ".." for seg in parts_chk):
+            raise ValueError(f"ZIP path traversal rejected: {info.filename}")
+        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+            raise ValueError(f"Refusing symlink inside ZIP archive: {info.filename}")
+        dest = (stage_root / raw_name).resolve()
         if dest != stage_root and stage_root not in dest.parents:
             raise ValueError(f"Unsafe ZIP target path: {info.filename}")
         if info.is_dir():
@@ -229,7 +248,7 @@ def _resolve_delta_target(server_path: Path, rel_p: Path, *, world_names: set[st
 
 
 def _strip_dot_slash(rel_posix: str) -> str:
-    norm = str(rel_posix).replace("\\", "/").strip()
+    norm = str(rel_posix)
     while norm.startswith("./"):
         norm = norm[2:]
     return norm
@@ -245,11 +264,12 @@ _WIN_FORBIDDEN_CHARS = frozenset('<>:"\\|?*')
 
 def _validate_rel_posix(rel_posix: str) -> Path:
     norm = _strip_dot_slash(rel_posix)
-    if not norm or "\x00" in norm or norm.startswith("/"):
+    if not norm or norm == "." or "\x00" in norm or norm.startswith("/") or "\\" in norm:
         raise ValueError(f"Unsafe relative path: {rel_posix}")
-    if os.name == "nt" and "\\" in norm:
-        raise ValueError(f"Cross-platform incompatible path on Windows: {rel_posix}")
-    p = PurePosixPath(norm)
+    raw_parts = norm.split("/")
+    if any(seg in ("", ".", "..") for seg in raw_parts):
+        raise ValueError(f"Unsafe path traversal: {rel_posix}")
+    p = PurePosixPath(*raw_parts)
     if p.is_absolute() or ".." in p.parts:
         raise ValueError(f"Unsafe path traversal: {rel_posix}")
     if os.name == "nt":
@@ -368,12 +388,12 @@ def verify_tar_backup(archive_path: str | Path, *, deep: bool = True) -> tuple[b
     """Verify .tar.gz backup using its .sha256 sidecar (and full tar stream when `deep=True`)."""
     archive = Path(archive_path)
     checksum_file = Path(f"{archive}.sha256")
+    if archive.is_symlink() or checksum_file.is_symlink():
+        return False, "Refusing symlinked backup archive or checksum"
     if not archive.is_file() or archive.stat().st_size <= 0:
         return False, f"Backup archive missing or empty: {archive}"
     if not checksum_file.is_file() or checksum_file.stat().st_size <= 0:
         return False, f"Checksum sidecar missing or empty: {checksum_file}"
-    if archive.is_symlink() or checksum_file.is_symlink():
-        return False, "Refusing symlinked backup archive or checksum"
 
     try:
         raw = checksum_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -902,7 +922,17 @@ def _prune_verified_archives(
     if not backup_path.is_dir():
         return
     keep = max(1, int(keep))
-    archives = sorted(backup_path.glob(f"{prefix}*{TAR_BACKUP_SUFFIX}"))
+
+    def _archive_sort_key(a: Path) -> tuple[str, int, str]:
+        stem = a.name
+        if stem.endswith(TAR_BACKUP_SUFFIX):
+            stem = stem[: -len(TAR_BACKUP_SUFFIX)]
+        m_num = re.match(r"^(.*)_(\d+)$", stem)
+        if m_num:
+            return (m_num.group(1), int(m_num.group(2)), a.name)
+        return (stem, 0, a.name)
+
+    archives = sorted(backup_path.glob(f"{prefix}*{TAR_BACKUP_SUFFIX}"), key=_archive_sort_key)
     if len(archives) <= keep:
         return
     resolved_srv = Path(os.path.realpath(server_path)) if server_path is not None else None
@@ -1422,7 +1452,8 @@ def list_tar_backups(backup_dir: str | Path, *, include_delta: bool = False) -> 
         }
         if kind == "diff":
             meta = _read_tar_manifest(a, DIFF_MANIFEST_NAME) or {}
-            base_name = str(meta.get("base_archive") or "").strip()
+            base_name_raw = str(meta.get("base_archive") or "").strip()
+            base_name = Path(base_name_raw).name if base_name_raw else ""
             row["base_archive"] = base_name
             b_ok = verified_cache.setdefault(base_name, verify_tar_backup(p / base_name, deep=False))[0] if base_name else False
             row["base_verified"] = bool(b_ok)
@@ -1921,7 +1952,11 @@ def restore_tar_backup(
             except ValueError:
                 continue
             if not _tar_exclude_filter(ed_p.parts):
-                (stage_dir / ed_p).mkdir(parents=True, exist_ok=True)
+                ed_target = (stage_dir / ed_p).resolve()
+                if ed_target != stage_dir and stage_dir not in ed_target.parents:
+                    raise ValueError(f"Unsafe empty_dir path in backup manifest: {ed_raw}")
+                if not ed_target.is_file() and not ed_target.is_symlink():
+                    ed_target.mkdir(parents=True, exist_ok=True)
 
         if progress_cb is not None:
             progress_cb(70, "Swapping staged server state...")
@@ -1964,7 +1999,7 @@ def create_timestamped_backup(
     for d in world_dirs:
         src = server_path / d
         if src.exists():
-            files_to_zip.extend([p for p in src.rglob("*") if p.is_file()])
+            files_to_zip.extend([p for p in src.rglob("*") if p.is_file() and not p.is_symlink()])
 
     if not files_to_zip:
         return None
@@ -2043,7 +2078,7 @@ def safe_rmtree(path: Path) -> None:
         except Exception:
             time.sleep(0.15)
     if path.exists() or path.is_symlink():
-        shutil.rmtree(str(path))
+        shutil.rmtree(str(path), onerror=handle_remove_readonly)
 
 
 def copy_world(

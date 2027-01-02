@@ -482,12 +482,18 @@ def cmd_pre_resume(cfg: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                 print(f"[FAIL] Cloud lock rejected resume: {msg_acq}", file=sys.stderr)
                 return 1, {}
             acquired_cloud = True
-            with c.cluster_mutex(timeout_seconds=10.0):
-                own2 = c.load_ownership(cfg)
-                own2["epoch"] = int(new_cstate.get("epoch") or own2.get("epoch") or 1)
-                own2["owner_id"] = my_id
-                own2["owner_name"] = cfg["node_name"]
-                c.save_ownership(own2)
+            try:
+                with c.cluster_mutex(timeout_seconds=10.0):
+                    own2 = c.load_ownership(cfg)
+                    own2["epoch"] = int(new_cstate.get("epoch") or own2.get("epoch") or 1)
+                    own2["owner_id"] = my_id
+                    own2["owner_name"] = cfg["node_name"]
+                    c.save_ownership(own2)
+            except Exception as exc:
+                from utils.cli_lifecycle import _rollback_failed_cloud_start
+                _rollback_failed_cloud_start(cfg, target_mc_state="paused")
+                print(f"[FAIL] Failed to persist local ownership after Cloud resume acquire: {exc}", file=sys.stderr)
+                return 1, {}
     else:
         safety = c.evaluate_local_start_safety(cfg, own, rt)
         if not safety["can_start"]:
@@ -584,9 +590,11 @@ def cmd_post_stop(cfg: dict[str, Any]) -> int:
                 if not ok_push:
                     with c.cluster_mutex(timeout_seconds=10.0):
                         own_pf = c.load_ownership(cfg)
-                        own_pf["pending_cloud_sync"] = True
-                        own_pf["last_cloud_sync_error"] = c.redact_cloud_secrets(msg_push or "Cloud push failed")[:200]
-                        c.save_ownership(own_pf)
+                        own_owner_pf = str(own_pf.get("owner_id") or "")
+                        if not own_owner_pf or own_owner_pf == str(cfg.get("node_id") or ""):
+                            own_pf["pending_cloud_sync"] = True
+                            own_pf["last_cloud_sync_error"] = c.redact_cloud_secrets(msg_push or "Cloud push failed")[:200]
+                            c.save_ownership(own_pf)
                     print(f"[WARN] Cloud sync upload incomplete: {msg_push}", file=sys.stderr)
                     print("[WARN] Re-run 'mcserver sync-push' before shutting down your PC.", file=sys.stderr)
                     return 1
