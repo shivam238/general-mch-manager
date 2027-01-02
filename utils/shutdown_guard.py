@@ -373,9 +373,14 @@ def graceful_stop_and_sync(
         if cloud_push is not None:
             ok_p, msg_p = cloud_push(cfg)
             return True, f"Stopped & synced: {msg_p}" if ok_p else f"Stopped (sync deferred: {msg_p})"
-        from utils.cloud_sync import cloud_configured, push_server_to_cloud
+        from utils.cloud_sync import cloud_configured, mark_cloud_stopped, push_server_to_cloud
         if cloud_configured(cfg):
-            ok_p, msg_p = push_server_to_cloud(cfg)
+            ok_ms, msg_ms, cs = mark_cloud_stopped(cfg)
+            if not ok_ms or cs.get("epoch") is None:
+                return True, f"Stopped (sync deferred: {msg_ms})"
+            if str(cs.get("owner_id") or "") and str(cs.get("owner_id")) != str(cfg.get("node_id") or ""):
+                return True, f"Stopped (sync deferred: cloud owner is {cs.get('owner_id')})"
+            ok_p, msg_p, _ = push_server_to_cloud(cfg, expected_epoch=int(cs["epoch"]))
             return True, f"Stopped & synced: {msg_p}" if ok_p else f"Stopped (sync deferred: {msg_p})"
     except Exception as exc:
         return True, f"Stopped (sync deferred: {exc})"

@@ -203,6 +203,50 @@ class ShutdownGuardTests(unittest.TestCase):
             os.environ.update(orig)
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_cloud_shutdown_sync_checks_cloud_owner_and_passes_expected_epoch(self):
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_sdg_ep_"))
+        orig = dict(os.environ)
+        try:
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(tmp)
+            os.environ["MC_BASE_STATE_DIR"] = str(tmp / "base")
+            cfg = load_cluster_config()
+            cfg.update({"enabled": True, "node_id": "alex", "cluster_id": "c1"})
+            own = load_ownership(cfg)
+            own.update({"owner_id": "alex", "mc_state": "running"})
+            save_ownership(own)
+
+            # Case 1: Friend B recovered ownership in Cloud while A was offline -> MUST NOT push!
+            with mock.patch("utils.cloud_sync.cloud_configured", return_value=True), \
+                 mock.patch("utils.cloud_sync.mark_cloud_stopped", return_value=(False, "Owner is bob", {"owner_id": "bob", "epoch": 12})), \
+                 mock.patch("utils.cloud_sync.push_server_to_cloud") as m_push:
+                ok, msg = graceful_stop_and_sync(_FakeMc(running=True, stop_ok=True), cfg_loader=lambda: dict(cfg))
+            self.assertTrue(ok)
+            self.assertIn("sync deferred", msg)
+            m_push.assert_not_called()
+
+            # Case 2: mark_cloud_stopped returned ok with a different owner -> MUST NOT push!
+            with mock.patch("utils.cloud_sync.cloud_configured", return_value=True), \
+                 mock.patch("utils.cloud_sync.mark_cloud_stopped", return_value=(True, "ok", {"owner_id": "bob", "epoch": 12})), \
+                 mock.patch("utils.cloud_sync.push_server_to_cloud") as m_push:
+                ok, msg = graceful_stop_and_sync(_FakeMc(running=True, stop_ok=True), cfg_loader=lambda: dict(cfg))
+            self.assertTrue(ok)
+            self.assertIn("bob", msg)
+            m_push.assert_not_called()
+
+            # Case 3: A is still cloud owner -> passes expected_epoch and unpacks 3-tuple cleanly!
+            with mock.patch("utils.cloud_sync.cloud_configured", return_value=True), \
+                 mock.patch("utils.cloud_sync.mark_cloud_stopped", return_value=(True, "ok", {"owner_id": "alex", "epoch": 42})), \
+                 mock.patch("utils.cloud_sync.push_server_to_cloud", return_value=(True, "uploaded", {"manifest_sha256": "abc"})) as m_push:
+                ok, msg = graceful_stop_and_sync(_FakeMc(running=True, stop_ok=True), cfg_loader=lambda: dict(cfg))
+            self.assertTrue(ok)
+            self.assertIn("uploaded", msg)
+            m_push.assert_called_once()
+            self.assertEqual(m_push.call_args.kwargs.get("expected_epoch"), 42)
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
