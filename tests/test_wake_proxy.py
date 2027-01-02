@@ -778,6 +778,7 @@ class SmartWakeUxTests(unittest.TestCase):
             self.assertIn("mc_agent\\.py", text, rel)
         upd_bat = (repo / "update.bat").read_text(encoding="utf-8")
         self.assertIn("MCH_UPDATE_SOURCE", upd_bat)
+        self.assertIn("Resolve-Path -LiteralPath", upd_bat)
 
     def test_java_pgrep_double_dash_matches_java_jar_only(self):
         if os.name == "nt" or not shutil.which("pgrep"):

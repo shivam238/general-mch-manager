@@ -1613,22 +1613,37 @@ def push_server_to_cloud(
             bname = f"{obj_prefix}{sha}"
             try:
                 if storage_kind == "presign":
-                    if presign_backend == "azure":
-                        if bname in presign_put_map:
-                            u_put, req_hdrs = presign_put_map[bname]
-                        else:
-                            pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
-                            u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
-                        _upload_blob_file("", bname, fp, sz, expected_sha256=sha, direct_url=u_put, extra_headers=req_hdrs)
-                    elif sz <= BLOCK_THRESHOLD_BYTES:
-                        if bname in presign_put_map:
-                            u_put, req_hdrs = presign_put_map[bname]
-                        else:
-                            pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
-                            u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
-                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, presigned_url=u_put, extra_headers=req_hdrs)
-                    else:
-                        s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, sign_fn=_make_presign_s3_signer(cfg))
+                    for up_attempt in range(2):
+                        try:
+                            if presign_backend == "azure":
+                                with lock:
+                                    cached_put = presign_put_map.get(bname)
+                                if cached_put is not None:
+                                    u_put, req_hdrs = cached_put
+                                else:
+                                    pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
+                                    u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
+                                _upload_blob_file("", bname, fp, sz, expected_sha256=sha, direct_url=u_put, extra_headers=req_hdrs)
+                            elif sz <= BLOCK_THRESHOLD_BYTES:
+                                with lock:
+                                    cached_put = presign_put_map.get(bname)
+                                if cached_put is not None:
+                                    u_put, req_hdrs = cached_put
+                                else:
+                                    pu_res = request_presigned_urls(cfg, [{"op": "put", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]
+                                    u_put, req_hdrs = pu_res["url"], dict(pu_res.get("required_headers") or {})
+                                s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, presigned_url=u_put, extra_headers=req_hdrs)
+                            else:
+                                s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, sign_fn=_make_presign_s3_signer(cfg))
+                            break
+                        except Exception as up_exc:
+                            msg_l = str(up_exc).lower()
+                            is_expired_403 = ("http 403" in msg_l or " 403" in msg_l or "(403)" in msg_l or "status 403" in msg_l or "403 " in msg_l)
+                            if is_expired_403 and up_attempt == 0 and (presign_backend == "azure" or sz <= BLOCK_THRESHOLD_BYTES):
+                                with lock:
+                                    presign_put_map.pop(bname, None)
+                                continue
+                            raise
                 elif storage_kind == "s3":
                     s3_client.upload_file(_http_session(), cfg, bname, fp, sz, expected_sha256=sha, extra_headers={"If-None-Match": "*"})
                 else:
@@ -1814,7 +1829,8 @@ def pull_server_from_cloud(
             for attempt in range(3):
                 try:
                     if storage_kind == "presign":
-                        dl_u = presign_dl_urls.get(obj_key)
+                        with lock:
+                            dl_u = presign_dl_urls.get(obj_key)
                         if not dl_u:
                             dl_u = request_presigned_urls(cfg, [{"op": "get", "key": obj_key}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
                         cm = sess.get(dl_u, stream=True, timeout=300.0)
@@ -1825,6 +1841,11 @@ def pull_server_from_cloud(
                         cm = sess.get(b_url, headers={"x-ms-version": AZURE_API_VERSION}, stream=True, timeout=300.0)
                     with cm as r:
                         if r.status_code != 200:
+                            if r.status_code == 403 and storage_kind == "presign" and attempt < 2:
+                                with lock:
+                                    presign_dl_urls.pop(obj_key, None)
+                                time.sleep(0.2 * (attempt + 1))
+                                continue
                             if r.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
                                 raise RuntimeError(f"Failed downloading {rel_posix} (HTTP {r.status_code})")
                         else:

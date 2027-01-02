@@ -100,7 +100,14 @@ if (-not $alreadyInstalled -and -not $isAdmin -and -not $noElevate -and [Environ
             if ($forceInstall) { $safeElevArgs.Add('--install') }
             if ($env:MCH_UPDATE_NOPAUSE -eq '1') { $safeElevArgs.Add('--no-pause') }
             foreach ($ia in $installArgs) { if ($ia -match '^[-A-Za-z0-9._]+$') { $safeElevArgs.Add($ia) } }
-            $srcEsc = $sourceOverride.Replace("'", "''")
+            $resolvedSource = $sourceOverride
+            if (-not [string]::IsNullOrWhiteSpace($resolvedSource)) {
+                try {
+                    $rp = Resolve-Path -LiteralPath $resolvedSource -ErrorAction Stop
+                    if ($rp -and $rp.ProviderPath) { $resolvedSource = $rp.ProviderPath }
+                } catch {}
+            }
+            $srcEsc = $resolvedSource.Replace("'", "''")
             $psCmd = "& { `$env:SELF = '$($env:SELF.Replace("'", "''"))'; `$env:MCH_UPDATE_ARGS = '$((($safeElevArgs -join ' ')).Replace("'", "''"))'; `$env:MCH_UPDATE_SOURCE = '$srcEsc'; `$t = Get-Content -Raw -Encoding UTF8 -LiteralPath `$env:SELF; `$c = (`$t -split ('#PS' + '_START'), 2)[1]; & ([scriptblock]::Create(`$c)) }"
             $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($psCmd))
             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $enc) -Verb RunAs -Wait -PassThru

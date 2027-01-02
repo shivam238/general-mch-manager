@@ -770,3 +770,135 @@ def test_archive_traversal_symlink_escape_and_invalid_server_start_failure_injec
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=4)
+
+
+def test_presign_pull_and_push_refresh_expired_403_urls(monkeypatch, tmp_path):
+    """Expired 300s presigned URLs returning HTTP 403 must refresh cleanly and succeed on retry."""
+    import hashlib
+    from utils import cloud_sync
+    from utils.sync_manifest import build_manifest
+
+    srv_dir = tmp_path / "srv"
+    region_dir = srv_dir / "world" / "region"
+    region_dir.mkdir(parents=True)
+    file_bytes = b"WORLD_CHUNK_DATA_V1"
+    jar_bytes = b"JAR_STUB"
+    lvl_bytes = b"LVL_STUB"
+    (region_dir / "r.0.0.mca").write_bytes(file_bytes)
+    (srv_dir / "server.jar").write_bytes(jar_bytes)
+    (srv_dir / "world" / "level.dat").write_bytes(lvl_bytes)
+    sha = hashlib.sha256(file_bytes).hexdigest()
+    blobs_by_sha = {
+        hashlib.sha256(b).hexdigest(): b
+        for b in (file_bytes, jar_bytes, lvl_bytes)
+    }
+    manifest_obj = build_manifest(srv_dir)
+    manifest_sha = manifest_obj["manifest_sha256"]
+
+    # Clean destination dir for pull test
+    dst_dir = tmp_path / "dst"
+    dst_dir.mkdir()
+    bkp_dir = tmp_path / "backups"
+    bkp_dir.mkdir()
+    cfg_pull = {
+        "enabled": True,
+        "cluster_id": "c-exp",
+        "node_id": "n1",
+        "node_name": "Node 1",
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "cluster_secret": "s" * 32,
+        "server_dir": str(dst_dir),
+        "backups_dir": str(bkp_dir),
+        "pre_sync_backup": "off",
+    }
+
+    # --- 1. Pull refreshes expired GET URL on HTTP 403 ---
+    obj_get_attempts = []
+    presign_get_reqs = []
+
+    class _FakeResp:
+        def __init__(self, code: int, body: bytes = b"", json_obj=None):
+            self.status_code = code
+            self._body = body
+            self._json = json_obj
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def json(self):
+            return self._json
+
+        def iter_content(self, chunk_size=1024):
+            yield self._body
+
+    class _FakeSess:
+        def get(self, url, stream=True, timeout=300.0):
+            if "manifests/" in url:
+                return _FakeResp(200, json_obj=manifest_obj)
+            obj_get_attempts.append(url)
+            if "expired-get" in url:
+                return _FakeResp(403, b"Expired")
+            obj_sha = url.rsplit("/", 1)[-1]
+            return _FakeResp(200, blobs_by_sha[obj_sha])
+
+    def _fake_presign_get(_cfg, items, expires_s=300):
+        keys = [it["key"] for it in items]
+        presign_get_reqs.append(keys)
+        if any("manifests/" in k for k in keys):
+            return {"storage_type": "r2", "prefix": "", "urls": [{"url": f"https://r2.example/ok/{it['key']}"} for it in items]}
+        # First object batch returns expired URLs; subsequent refresh returns fresh URLs.
+        tag = "expired-get" if sum(1 for req in presign_get_reqs if any("objects/" in k for k in req)) == 1 else "fresh-get"
+        return {"storage_type": "r2", "prefix": "", "urls": [{"url": f"https://r2.example/{tag}/{it['key']}"} for it in items]}
+
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: _FakeSess())
+    monkeypatch.setattr(cloud_sync, "request_presigned_urls", _fake_presign_get)
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_capabilities", lambda _cfg: {"cloud_presign": True, "storage_type": "r2"})
+    ok_pull, msg_pull = cloud_sync.pull_server_from_cloud(cfg_pull, manifest_sha256=manifest_sha)
+    assert ok_pull, msg_pull
+    assert any("expired-get" in u for u in obj_get_attempts)
+    assert any("fresh-get" in u for u in obj_get_attempts)
+    assert (dst_dir / "world" / "region" / "r.0.0.mca").read_bytes() == file_bytes
+
+    # --- 2. Push refreshes expired PUT URL on HTTP 403 ---
+    cfg_push = dict(cfg_pull, server_dir=str(srv_dir))
+    put_refresh = []
+    upload_urls = []
+
+    class _DummyLease:
+        lost_error = ""
+
+        def acquire(self):
+            return True, "", {"epoch": 1, "owner_id": "n1"}
+
+        def close(self):
+            pass
+
+    def _fake_presign_put(_cfg, items, expires_s=300):
+        keys = [it["key"] for it in items]
+        put_refresh.append(keys)
+        obj_calls = sum(1 for req in put_refresh if any("objects/" in k for k in req))
+        tag = "expired-put" if obj_calls == 1 and any("objects/" in k for k in keys) else "fresh-put"
+        return {"storage_type": "r2", "prefix": "", "urls": [{"url": f"https://r2.example/{tag}/{it['key']}", "required_headers": {}} for it in items]}
+
+    def _fake_s3_upload(_sess, _cfg, bname, fp, sz, **kw):
+        u = kw.get("presigned_url", "")
+        upload_urls.append(u)
+        if "expired-put" in u:
+            raise RuntimeError("S3 upload failed (HTTP 403): Request has expired")
+        return bname
+
+    monkeypatch.setattr(cloud_sync, "request_presigned_urls", _fake_presign_put)
+    monkeypatch.setattr(cloud_sync, "_presign_list_objects", lambda *_a, **_kw: ("r2", {}))
+    monkeypatch.setattr(cloud_sync, "_CloudLeaseHeartbeat", lambda *_a, **_kw: _DummyLease())
+    monkeypatch.setattr(cloud_sync.s3_client, "upload_file", _fake_s3_upload)
+    monkeypatch.setattr(cloud_sync.s3_client, "upload_bytes", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cloud_sync, "_do_request", lambda *_a, **_kw: (True, 200, {"ok": True, "state": {"epoch": 1, "owner_id": "n1", "sync_state": "synced"}}))
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_capabilities", lambda _cfg: {"cloud_presign": True, "storage_type": "r2"})
+    ok_push, msg_push, _ = cloud_sync.push_server_to_cloud(cfg_push, expected_epoch=1)
+    assert ok_push, msg_push
+    assert any("expired-put" in u and sha in u for u in upload_urls)
+    assert any("fresh-put" in u and sha in u for u in upload_urls)
