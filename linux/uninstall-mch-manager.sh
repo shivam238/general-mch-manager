@@ -144,7 +144,7 @@ PY
     [[ -n "$extra_jars" ]] && pat_list="${pat_list}|${extra_jars}"
     local jar_regex="-jar[[:space:]]+.*(${pat_list})|unix_args\.txt"
 
-    if pgrep -f "$jar_regex" >/dev/null 2>&1; then
+    if pgrep -f -- "$jar_regex" >/dev/null 2>&1; then
         return 1
     fi
 

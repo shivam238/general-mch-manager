@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -766,6 +767,7 @@ class SmartWakeUxTests(unittest.TestCase):
         repo = Path(__file__).resolve().parent.parent
         for rel in ("update.sh", "linux/uninstall-mch-manager.sh"):
             text = (repo / rel).read_text(encoding="utf-8")
+            self.assertIn("pgrep -f -- \"$jar_regex\"", text, rel)
             self.assertIn("ss -tulnp", text, rel)
             self.assertIn("pid=${apid},", text, rel)
             self.assertIn(".mc-wake-proxy.json", text, rel)
@@ -773,6 +775,25 @@ class SmartWakeUxTests(unittest.TestCase):
             text = (repo / rel).read_text(encoding="utf-8")
             self.assertIn("OwningProcess", text, rel)
             self.assertIn("mc_agent\\.py", text, rel)
+        upd_bat = (repo / "update.bat").read_text(encoding="utf-8")
+        self.assertIn("MCH_UPDATE_SOURCE", upd_bat)
+
+    def test_pgrep_double_dash_matches_jar_pattern_without_option_error(self):
+        if os.name == "nt" or not shutil.which("pgrep"):
+            self.skipTest("Linux pgrep test")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(10)", "-jar", "pmw-test-server-unique.jar"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            pat = "-jar[[:space:]]+.*(pmw-test-server-unique\\.jar)|unix_args\\.txt"
+            r = subprocess.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
+            self.assertIn(str(proc.pid), r.stdout.split())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
 
 
 if __name__ == "__main__":
