@@ -1380,11 +1380,19 @@ def cleanup_cloud_storage(
                 del_url_map = {k: p_del["urls"][i]["url"] for i, k in enumerate(del_targets)}
 
             def _do_delete(bname: str) -> None:
-                u = del_url_map.get(bname) or request_presigned_urls(cfg, [{"op": "delete", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
-                if presign_backend == "azure":
-                    _delete_blob("", bname, direct_url=u)
-                else:
-                    s3_client.delete_object(sess, cfg, bname, presigned_url=u)
+                u = del_url_map.get(bname)
+                for attempt in range(2):
+                    u = u or request_presigned_urls(cfg, [{"op": "delete", "key": bname}], expires_s=_MAX_PRESIGN_EXPIRES_S)["urls"][0]["url"]
+                    try:
+                        if presign_backend == "azure":
+                            _delete_blob("", bname, direct_url=u)
+                        else:
+                            s3_client.delete_object(sess, cfg, bname, presigned_url=u)
+                        return
+                    except RuntimeError as exc:
+                        if attempt or "HTTP 403" not in str(exc):
+                            raise
+                        u = None
         elif storage_kind == "s3":
             adm_k = str(admin_s3_access_key or os.environ.get("MC_S3_ADMIN_KEY") or "").strip()
             adm_s = str(admin_s3_secret_key or os.environ.get("MC_S3_ADMIN_SECRET") or "").strip()
@@ -1416,10 +1424,13 @@ def cleanup_cloud_storage(
         if lease.lost_error:
             return False, f"Cleanup aborted: lost Cloud lease ({lease.lost_error}).", summary
         progress(65, f"Deleting {len(stale_manifests)} stale manifest(s)...")
-        for bname in stale_manifests:
-            if lease.lost_error:
-                return False, f"Cleanup aborted: lost Cloud lease ({lease.lost_error}).", summary
-            _do_delete(bname)
+        try:
+            for bname in stale_manifests:
+                if lease.lost_error:
+                    return False, f"Cleanup aborted: lost Cloud lease ({lease.lost_error}).", summary
+                _do_delete(bname)
+        except Exception as exc:
+            return False, f"Cloud cleanup failed while deleting stale manifests ({redact_cloud_secrets(exc)}). Safe to retry 'mcserver cloud-cleanup'.", summary
 
         progress(75, f"Deleting {len(orphaned_objects)} orphaned object(s) (~{summary['freed_mb']} MB)...")
         if orphaned_objects:
@@ -1440,10 +1451,13 @@ def cleanup_cloud_storage(
                         last_pct = pct
                         progress(pct, f"Deleted {done_del}/{total_del} orphaned object(s)...")
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                futs = [pool.submit(_del_one, it) for it in orphaned_objects]
-                for fut in concurrent.futures.as_completed(futs):
-                    fut.result()
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                    futs = [pool.submit(_del_one, it) for it in orphaned_objects]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+            except Exception as exc:
+                return False, f"Cloud cleanup failed while deleting orphaned objects ({redact_cloud_secrets(exc)}). Safe to retry 'mcserver cloud-cleanup'.", summary
 
         progress(100, f"Cloud cleanup complete: pruned {len(stale_manifests)} manifest(s), {len(orphaned_objects)} object(s) ({summary['freed_mb']} MB freed).")
         return True, (

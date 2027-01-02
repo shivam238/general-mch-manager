@@ -902,3 +902,100 @@ def test_presign_pull_and_push_refresh_expired_403_urls(monkeypatch, tmp_path):
     assert ok_push, msg_push
     assert any("expired-put" in u and sha in u for u in upload_urls)
     assert any("fresh-put" in u and sha in u for u in upload_urls)
+
+
+def test_presign_cleanup_refreshes_expired_403_delete_urls(monkeypatch, tmp_path):
+    """Expired 300s presigned DELETE URLs returning HTTP 403 must refresh cleanly during cleanup."""
+    import hashlib
+    from utils import cloud_sync
+    from utils.sync_manifest import build_manifest
+
+    srv_dir = tmp_path / "srv"
+    (srv_dir / "world").mkdir(parents=True)
+    (srv_dir / "server.jar").write_bytes(b"JAR_STUB")
+    (srv_dir / "world" / "level.dat").write_bytes(b"LVL_STUB")
+    active_manifest = build_manifest(srv_dir)
+    active_sha = active_manifest["manifest_sha256"]
+    active_blob_sha = hashlib.sha256(b"JAR_STUB").hexdigest()
+    stale_manifest_sha = "a" * 64
+    orphan_obj_sha = "b" * 64
+
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c-clean",
+        "node_id": "n1",
+        "node_name": "Node 1",
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "cluster_secret": "s" * 32,
+        "server_dir": str(srv_dir),
+    }
+
+    class _DummyLease:
+        lost_error = ""
+
+        def acquire(self):
+            return True, "", {"epoch": 1, "owner_id": "n1"}
+
+        def close(self):
+            pass
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return active_manifest
+
+    class _FakeSess:
+        def get(self, _url, timeout=30.0):
+            return _FakeResp()
+
+    del_url_batches = []
+    del_attempts = []
+
+    def _fake_presign(_cfg, items, expires_s=300):
+        ops = [it["op"] for it in items]
+        if all(op == "get" for op in ops):
+            return {"storage_type": "r2", "prefix": "", "urls": [{"url": f"https://r2.example/get/{it['key']}"} for it in items]}
+        del_url_batches.append([it["key"] for it in items])
+        tag = "expired-del" if len(del_url_batches) == 1 else "fresh-del"
+        return {"storage_type": "r2", "prefix": "", "urls": [{"url": f"https://r2.example/{tag}/{it['key']}"} for it in items]}
+
+    def _fake_list(_cfg, prefix=""):
+        if prefix == "manifests/":
+            return "r2", {
+                f"manifests/{active_sha}.json": {"size": 100, "last_modified_ts": 200.0},
+                f"manifests/{stale_manifest_sha}.json": {"size": 100, "last_modified_ts": 100.0},
+            }
+        return "r2", {
+            f"objects/{active_blob_sha}": {"size": 8},
+            f"objects/{orphan_obj_sha}": {"size": 64},
+        }
+
+    def _fake_delete(_sess, _cfg, bname, presigned_url=""):
+        del_attempts.append((bname, presigned_url))
+        if "expired-del" in presigned_url:
+            raise RuntimeError(f"S3 delete failed for {bname} (HTTP 403): Request has expired")
+
+    monkeypatch.setattr(cloud_sync, "_CloudLeaseHeartbeat", lambda *_a, **_kw: _DummyLease())
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_state", lambda _cfg: (True, "", {"mc_state": "stopped", "sync_state": "synced", "manifest_sha256": active_sha, "trusted_manifests": []}))
+    monkeypatch.setattr(cloud_sync, "_presign_list_objects", _fake_list)
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: _FakeSess())
+    monkeypatch.setattr(cloud_sync, "request_presigned_urls", _fake_presign)
+    monkeypatch.setattr(cloud_sync.s3_client, "delete_object", _fake_delete)
+
+    ok, msg, summary = cloud_sync.cleanup_cloud_storage(cfg, keep_manifests=1)
+    assert ok, msg
+    assert summary["deleted_manifests"] == 1
+    assert summary["deleted_objects"] == 1
+    assert any(b == f"manifests/{stale_manifest_sha}.json" and "expired-del" in u for b, u in del_attempts)
+    assert any(b == f"manifests/{stale_manifest_sha}.json" and "fresh-del" in u for b, u in del_attempts)
+    assert any(b == f"objects/{orphan_obj_sha}" and "expired-del" in u for b, u in del_attempts)
+    assert any(b == f"objects/{orphan_obj_sha}" and "fresh-del" in u for b, u in del_attempts)
+
+    # Non-403 failure returns (False, msg, summary) cleanly instead of crashing with a traceback
+    monkeypatch.setattr(cloud_sync.s3_client, "delete_object", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("S3 delete failed (HTTP 500): boom")))
+    ok_fail, msg_fail, _ = cloud_sync.cleanup_cloud_storage(cfg, keep_manifests=1)
+    assert not ok_fail
+    assert "stale manifests" in msg_fail.lower()
+    assert "500" in msg_fail
