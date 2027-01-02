@@ -116,9 +116,20 @@ def _prompt_yes_no(label: str, default_yes: bool = False) -> bool:
 
 def _validate_ram_spec(raw: str) -> str:
     s = str(raw or "").strip().upper()
-    if re.fullmatch(r"\d+[GMK]?", s):
+    if re.fullmatch(r"\d+[GMK]", s):
         return s
     return ""
+
+
+def _ram_to_kb(spec: str) -> int:
+    s = str(spec or "").strip().upper()
+    if s.endswith("G") and s[:-1].isdigit():
+        return int(s[:-1]) * 1024 * 1024
+    if s.endswith("M") and s[:-1].isdigit():
+        return int(s[:-1]) * 1024
+    if s.endswith("K") and s[:-1].isdigit():
+        return int(s[:-1])
+    return 0
 
 
 def _prompt_ram(label: str, default: str) -> str:
@@ -690,6 +701,9 @@ def _run_setup_wizard_impl(
                 return 1
         else:
             chosen_max = _prompt_ram("Maximum RAM (-Xmx)", str(cfg.get("max_ram") or "4G"))
+        if _ram_to_kb(chosen_min) > _ram_to_kb(chosen_max):
+            print(f"[FAIL] min_ram ({chosen_min}) cannot exceed max_ram ({chosen_max}).", file=sys.stderr)
+            return 1
 
         if allow_console_friends is not None:
             allow_con = bool(allow_console_friends)
@@ -981,14 +995,7 @@ def _run_setup_wizard_impl(
             return 1
     else:
         chosen_max = _prompt_ram("Maximum RAM (-Xmx)", def_max)
-    def _ram_to_mb(spec: str) -> int:
-        s = str(spec).strip().upper()
-        if s.endswith("G"):
-            return int(s[:-1]) * 1024
-        if s.endswith("M"):
-            return int(s[:-1])
-        return 0
-    if _ram_to_mb(chosen_min) > _ram_to_mb(chosen_max):
+    if _ram_to_kb(chosen_min) > _ram_to_kb(chosen_max):
         print(f"[FAIL] min_ram ({chosen_min}) cannot exceed max_ram ({chosen_max}).", file=sys.stderr)
         return 1
     sync_local_server_port_files(server_dir, chosen_mc_port, chosen_vc_port)

@@ -1006,3 +1006,46 @@ console.log("ZBH_058_OK");
     rc = cli_pairing.cmd_pair_join(cfg_init, args)
     assert rc == 1
     assert not (st2 / "cluster_config.json").exists()
+
+
+def test_zbh_059_remove_peer_warning_and_ram_suffix(tmp_path: Path, monkeypatch, capsys):
+    import base64
+    import json
+    import setup_wizard
+    from utils import cloud_sync
+
+    # 1. remove_cloud_peer surfaces Worker warning on stderr
+    monkeypatch.setattr(
+        cloud_sync,
+        "_do_request",
+        lambda *_a, **_kw: (True, 200, {"ok": True, "warning": "Removed 'bob' while actively hosting", "state": {}}),
+    )
+    ok, _msg, _st = cloud_sync.remove_cloud_peer({"node_id": "owner"}, "bob")
+    assert ok is True
+    assert "actively hosting" in capsys.readouterr().err
+
+    # 2. _validate_ram_spec requires explicit G/M/K suffix & _ram_to_kb handles K/M/G accurately
+    assert setup_wizard._validate_ram_spec("4") == ""
+    assert setup_wizard._validate_ram_spec("1024") == ""
+    assert setup_wizard._validate_ram_spec("4G") == "4G"
+    assert setup_wizard._validate_ram_spec("1536m") == "1536M"
+    assert setup_wizard._validate_ram_spec("512k") == "512K"
+    assert setup_wizard._ram_to_kb("512K") == 512
+    assert setup_wizard._ram_to_kb("1M") == 1024
+    assert setup_wizard._ram_to_kb("2G") == 2 * 1024 * 1024
+    assert setup_wizard._ram_to_kb("512K") < setup_wizard._ram_to_kb("1M")
+
+    # 3. Join wizard rejects min_ram > max_ram and bare digit RAM
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(tmp_path / "wiz-j"))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    tok_raw = base64.urlsafe_b64encode(json.dumps({
+        "v": 2,
+        "cluster_id": "j1",
+        "cluster_secret": "s" * 32,
+        "initial_owner_id": "host-a",
+        "peer": {"node_id": "host-a", "endpoints": ["100.1.1.1:7842"]},
+    }).encode("utf-8")).decode("ascii")
+    tok = f"MCHOST-PAIR-v1:{tok_raw}"
+    assert setup_wizard.run_setup_wizard(role="join", invite_token=tok, server_path=str(tmp_path / "jsrv"), min_ram="8G", max_ram="4G", non_interactive=True) == 1
+    assert setup_wizard.run_setup_wizard(role="join", invite_token=tok, server_path=str(tmp_path / "jsrv"), min_ram="4", max_ram="4G", non_interactive=True) == 1
