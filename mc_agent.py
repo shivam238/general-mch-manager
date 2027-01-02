@@ -9,6 +9,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 
+_REPO_ROOT_STR = str(Path(__file__).resolve().parent)
+if _REPO_ROOT_STR not in sys.path:
+    sys.path.insert(0, _REPO_ROOT_STR)
+
 from utils.cluster_api import (
     InvalidContentLengthError,
     OfflineAutoSyncWatcher,
@@ -66,6 +70,27 @@ class AgentHTTPServer(ThreadingMixIn, HTTPServer):
     # Windows SO_REUSEADDR allows two processes to bind the same active port simultaneously.
     allow_reuse_address = (os.name != "nt")
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._inflight_lock = threading.Lock()
+        self._inflight_count = 0
+        self._inflight_idle = threading.Event()
+        self._inflight_idle.set()
+
+    def begin_request(self) -> None:
+        with self._inflight_lock:
+            self._inflight_count += 1
+            self._inflight_idle.clear()
+
+    def end_request(self) -> None:
+        with self._inflight_lock:
+            self._inflight_count = max(0, self._inflight_count - 1)
+            if self._inflight_count == 0:
+                self._inflight_idle.set()
+
+    def wait_inflight(self, timeout: float = 3.0) -> bool:
+        return self._inflight_idle.wait(timeout=max(0.1, float(timeout)))
+
 
 class AgentHandler(BaseHTTPRequestHandler):
     timeout = 30
@@ -74,10 +99,17 @@ class AgentHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
-        if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
-            return
-        self.send_response(404)
-        self.end_headers()
+        srv_obj = getattr(self, "server", None)
+        if srv_obj is not None and hasattr(srv_obj, "begin_request"):
+            srv_obj.begin_request()
+        try:
+            if handle_cluster_get(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
+                return
+            self.send_response(404)
+            self.end_headers()
+        finally:
+            if srv_obj is not None and hasattr(srv_obj, "end_request"):
+                srv_obj.end_request()
 
     def do_POST(self):
         if self.path.split("?", 1)[0] == "/v1/local/agent-shutdown":
@@ -104,10 +136,17 @@ class AgentHandler(BaseHTTPRequestHandler):
             _send_json(self, {"ok": True, "msg": "Shutting down idle agent"})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
-        if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
-            return
-        self.send_response(404)
-        self.end_headers()
+        srv_obj = getattr(self, "server", None)
+        if srv_obj is not None and hasattr(srv_obj, "begin_request"):
+            srv_obj.begin_request()
+        try:
+            if handle_cluster_post(self, self.path, mc_agent_server, wake_proxy=mc_wake_proxy, idle_watcher=mc_idle_watcher):
+                return
+            self.send_response(404)
+            self.end_headers()
+        finally:
+            if srv_obj is not None and hasattr(srv_obj, "end_request"):
+                srv_obj.end_request()
 
 
 def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
@@ -210,6 +249,7 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
         pass
     finally:
         stop_evt.set()
+        srv.wait_inflight(timeout=3.0)
         for bg_th in (wake_thread, sync_thread, idle_thread):
             bg_th.join(timeout=1.5)
         mc_wake_proxy.stop()

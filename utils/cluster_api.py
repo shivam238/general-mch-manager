@@ -1015,11 +1015,16 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
             sender = str(handler.headers.get("X-MC-Cluster-Sender") or "").strip()
             target_id = str(body.get("target_id") or "").strip()
             raw_perms = body.get("permissions")
-            if not target_id or not isinstance(raw_perms, dict):
-                _send_json(handler, {"ok": False, "msg": "target_id and permissions object required"}, code=400)
+            _reserved_ids = {"__proto__", "constructor", "prototype", "tostring", "valueof", "hasownproperty"}
+            if not target_id or target_id.lower() in _reserved_ids or not isinstance(raw_perms, dict):
+                _send_json(handler, {"ok": False, "msg": "Valid target_id and permissions object required"}, code=400)
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
+                revoked_ps = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
+                if target_id in revoked_ps:
+                    _send_json(handler, {"ok": False, "msg": "Cannot modify permissions of a revoked peer"}, code=403)
+                    return True
                 cur_admins = [str(x).strip() for x in (cur_cfg.get("admins") or []) if str(x).strip()]
                 cur_owner = str(cur_cfg.get("cluster_owner") or "").strip() or (cur_admins[0] if cur_admins else "")
                 ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, sender, require_pinned=bool(cur_owner or cur_admins))
@@ -1038,6 +1043,7 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 cur_all = cur_cfg.get("member_permissions") if isinstance(cur_cfg.get("member_permissions"), dict) else {}
                 cur_all[target_id] = {str(k): bool(v) for k, v in raw_perms.items()}
                 cur_cfg["member_permissions"] = cur_all
+                cur_cfg["signed_policy"] = {}
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "target_id": target_id})
             return True
@@ -1065,7 +1071,8 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
             if not (1 <= joining_port <= 65535):
                 _send_json(handler, {"ok": False, "msg": "Out-of-range port"}, code=400)
                 return True
-            if not joining_id or joining_id == cfg["node_id"]:
+            _reserved_pj = {"__proto__", "constructor", "prototype", "tostring", "valueof", "hasownproperty"}
+            if not joining_id or joining_id.lower() in _reserved_pj or joining_id == cfg["node_id"]:
                 _send_json(handler, {"ok": False, "msg": "Invalid joining node_id"}, code=400)
                 return True
             if not eps_list:
@@ -1104,6 +1111,7 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                     cur_cfg,
                     {joining_id: peer_meta},
                     persist=True,
+                    _locked=True,
                 )
                 cur_cfg = load_cluster_config()
             _send_json(handler, {"ok": True, "node_id": cfg["node_id"], "peers": cur_cfg.get("peers") or {}})
@@ -1133,6 +1141,9 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
             return True
 
         if path == "/v1/cluster/sync/file":
+            ok_hc, _ = _verify_handover_caller(handler, path, body_bytes, body)
+            if not ok_hc:
+                return True
             rel_posix = str(body.get("path") or "")
             try:
                 rel_p = validate_rel_posix(rel_posix)
@@ -1232,7 +1243,14 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
 
         if path == "/v1/local/start":
             with _local_op_lock:
-                providers = list(body.get("providers") or [])
+                raw_provs = body.get("providers")
+                if raw_provs is None:
+                    providers = []
+                elif isinstance(raw_provs, list):
+                    providers = [str(x).strip() for x in raw_provs if str(x).strip()]
+                else:
+                    _send_json(handler, {"ok": False, "msg": "providers must be a list"}, code=400)
+                    return True
                 req_mode = str(body.get("mode") or ("crossplay" if providers else "local")).strip().lower()
                 preserve_paused_on_fail = bool(body.get("preserve_paused_on_fail"))
                 with cluster_mutex(timeout_seconds=15.0):

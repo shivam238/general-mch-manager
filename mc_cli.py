@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent)) if str(Path(__file__).resolve().parent) not in sys.path else None
+
 # Ensure command modules resolve `mc_cli` even when invoked directly as `__main__`.
 sys.modules.setdefault("mc_cli", sys.modules[__name__])
 
@@ -300,7 +302,11 @@ def _local_get(cfg: dict[str, Any], path: str, timeout: float = 5.0, token: str 
     if requests is None:
         raise RuntimeError("Python 'requests' library is required")
     r = requests.get(f"{_agent_base_url(cfg)}{path}", headers=_local_headers(token), timeout=timeout)
-    return r.status_code, r.json()
+    try:
+        data = r.json()
+    except Exception:
+        data = {"ok": False, "msg": (r.text or "")[:200]}
+    return r.status_code, (data if isinstance(data, dict) else {"ok": False, "msg": "Malformed JSON response"})
 
 
 def _local_post(
@@ -313,7 +319,11 @@ def _local_post(
     if requests is None:
         raise RuntimeError("Python 'requests' library is required")
     r = requests.post(f"{_agent_base_url(cfg)}{path}", json=(body or {}), headers=_local_headers(token), timeout=timeout)
-    return r.status_code, r.json()
+    try:
+        data = r.json()
+    except Exception:
+        data = {"ok": False, "msg": (r.text or "")[:200]}
+    return r.status_code, (data if isinstance(data, dict) else {"ok": False, "msg": "Malformed JSON response"})
 
 
 def print_win_help(cfg: dict[str, Any] | None = None) -> None:
@@ -761,9 +771,15 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             save_cluster_config(cfg)
             msg_extra = ""
             if _agent_alive(cfg):
-                code_w, data_w = _local_post(cfg, "/v1/local/wake/sync", {}, timeout=5.0)
-                if code_w == 200 and data_w.get("ok"):
-                    msg_extra = f" | agent listening={data_w.get('listening')}"
+                try:
+                    code_w, data_w = _local_post(cfg, "/v1/local/wake/sync", {}, timeout=5.0)
+                except Exception as exc:
+                    print(f"[FAIL] Saved wake settings, but failed to sync local agent: {exc}", file=sys.stderr)
+                    return 1
+                if code_w != 200 or not data_w.get("ok"):
+                    print(f"[FAIL] Saved wake settings, but agent wake sync failed: {data_w.get('msg') or f'HTTP {code_w}'}", file=sys.stderr)
+                    return 1
+                msg_extra = f" | agent listening={data_w.get('listening')}"
             else:
                 msg_extra = " | start agent ('mcserver agent start') to listen"
             print(
@@ -776,15 +792,21 @@ def _dispatch_main(args: list[str], *, server_override: str = "") -> int:
             cfg["wake_on_join"] = False
             save_cluster_config(cfg)
             if _agent_alive(cfg):
-                _local_post(cfg, "/v1/local/wake/sync", {}, timeout=5.0)
+                try:
+                    _local_post(cfg, "/v1/local/wake/sync", {}, timeout=5.0)
+                except Exception as exc:
+                    print(f"[WARN] Saved wake=off, but failed to notify agent: {exc}", file=sys.stderr)
             print("[ OK ] Wake-on-Join DISABLED")
             return 0
         if sub == "status":
             live_st = None
             if _agent_alive(cfg):
-                code_w, data_w = _local_get(cfg, "/v1/local/wake/status", timeout=4.0)
-                if code_w == 200 and data_w.get("ok"):
-                    live_st = data_w
+                try:
+                    code_w, data_w = _local_get(cfg, "/v1/local/wake/status", timeout=4.0)
+                    if code_w == 200 and data_w.get("ok"):
+                        live_st = data_w
+                except Exception:
+                    live_st = None
             en = bool(cfg.get("wake_on_join", False))
             mode_w = normalize_wake_mode(cfg.get("wake_mode"))
             cd_w = clamp_wake_cooldown(cfg.get("wake_cooldown_seconds"))

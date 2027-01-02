@@ -232,6 +232,7 @@ def handle_handover_prepare(
                             cur_cfg,
                             {requester_id: {"name": requester_name, "endpoints": clean_req_eps, "port": req_port_int}},
                             persist=True,
+                            _locked=True,
                         )
                 except Exception:
                     pass

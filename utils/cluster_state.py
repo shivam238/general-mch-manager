@@ -12,7 +12,7 @@ import socket
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -485,7 +485,12 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     raw = json.dumps(data, ensure_ascii=False, indent=2)
     try:
         with _STATE_WRITE_LOCK:
-            with open(tmp, "w", encoding="utf-8") as fh:
+            if os.name != "nt":
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fh_ctx = os.fdopen(fd, "w", encoding="utf-8")
+            else:
+                fh_ctx = open(tmp, "w", encoding="utf-8")
+            with fh_ctx as fh:
                 fh.write(raw)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -867,6 +872,7 @@ def merge_remote_peers(
     remote_peers: dict[str, Any] | None,
     *,
     persist: bool = True,
+    _locked: bool = False,
 ) -> bool:
     """Merge discovered peer endpoints from Cloudflare DO or multi-host tokens into cfg['peers']."""
     if not isinstance(remote_peers, dict) or not remote_peers:
@@ -874,13 +880,15 @@ def merge_remote_peers(
     cfg_revoked = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
     if persist and cluster_config_path().is_file():
         with _CONFIG_MERGE_LOCK:
-            disk_cfg = load_cluster_config()
-            disk_revoked = {str(x).strip() for x in (disk_cfg.get("revoked_peers") or []) if str(x).strip()}
-            changed_disk = _apply_peer_merge(disk_cfg, remote_peers, extra_revoked=cfg_revoked)
-            _apply_peer_merge(cfg, remote_peers, extra_revoked=disk_revoked)
-            if changed_disk:
-                save_cluster_config(disk_cfg)
-            return changed_disk
+            cm = nullcontext() if _locked else cluster_mutex(timeout_seconds=10.0)
+            with cm:
+                disk_cfg = load_cluster_config()
+                disk_revoked = {str(x).strip() for x in (disk_cfg.get("revoked_peers") or []) if str(x).strip()}
+                changed_disk = _apply_peer_merge(disk_cfg, remote_peers, extra_revoked=cfg_revoked)
+                _apply_peer_merge(cfg, remote_peers, extra_revoked=disk_revoked)
+                if changed_disk:
+                    save_cluster_config(disk_cfg)
+                return changed_disk
     return _apply_peer_merge(cfg, remote_peers)
 
 
@@ -1377,11 +1385,19 @@ def get_or_create_local_token(state_dir: Path | None = None) -> str:
                 except OSError:
                     pass
 
-        tmp = tok_path.with_suffix(".tmp")
-        tmp.write_text(token + "\n", encoding="utf-8")
-        if os.name != "nt":
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, tok_path)
+        tmp = tok_path.with_name(f".{tok_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            if os.name != "nt":
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(token + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            else:
+                tmp.write_text(token + "\n", encoding="utf-8")
+            os.replace(tmp, tok_path)
+        finally:
+            tmp.unlink(missing_ok=True)
         return token
 
 

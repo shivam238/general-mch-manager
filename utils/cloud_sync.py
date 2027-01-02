@@ -493,7 +493,9 @@ class _CloudLeaseHeartbeat:
     def close(self) -> None:
         self._stop.set()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+            # Wait beyond reserve_cloud_start's 8s HTTP timeout so an in-flight renewal
+            # cannot arrive after release-reserve and re-lock the cluster for 15 minutes.
+            self._thread.join(timeout=9.0)
         if self.acquired:
             self._call_release()
             self.acquired = False
@@ -946,8 +948,7 @@ def _upload_blob_file(
 
 
 def _parse_azure_blobs_xml(xml_bytes: bytes) -> tuple[dict[str, dict[str, Any]], str]:
-    import xml.etree.ElementTree as ET
-    root = ET.fromstring(xml_bytes)
+    root = s3_client.safe_xml_fromstring(xml_bytes)
     existing: dict[str, dict[str, Any]] = {}
     for blob in root.findall("./Blobs/Blob"):
         name_el = blob.find("Name")
@@ -976,9 +977,13 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
     sess = _http_session() or requests
     existing: dict[str, dict[str, Any]] = {}
     marker = ""
+    seen_markers: set[str] = set()
     while True:
         q = f"restype=container&comp=list&prefix={requests.utils.quote(prefix, safe='')}"
         if marker:
+            if marker in seen_markers:
+                raise RuntimeError(f"Azure Blob list ({prefix}) returned repeated marker; aborting pagination.")
+            seen_markers.add(marker)
             q += f"&marker={requests.utils.quote(marker, safe='')}"
         parsed = urlparse(str(sas_url).strip())
         url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", f"{parsed.query}&{q}" if parsed.query else q, ""))
@@ -996,7 +1001,10 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
                 if attempt == 2:
                     raise RuntimeError(f"Azure Blob list ({prefix}) failed: {_short_network_error(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
-        page_blobs, marker = _parse_azure_blobs_xml(r.content)
+        try:
+            page_blobs, marker = _parse_azure_blobs_xml(r.content)
+        except Exception as exc:
+            raise RuntimeError(f"Azure Blob list ({prefix}) returned invalid XML: {exc}") from exc
         existing.update(page_blobs)
         if not marker:
             break
@@ -1005,16 +1013,19 @@ def _list_container_blobs(sas_url: str, prefix: str = "objects/") -> dict[str, d
 
 def _presign_list_objects(cfg: dict[str, Any], prefix: str = "objects/") -> tuple[str, dict[str, dict[str, Any]]]:
     """List manifests/ or objects/ via short-lived Worker presigned URLs, normalizing keys relative to Worker prefix."""
-    import xml.etree.ElementTree as ET
     sess = _http_session() or requests
     if sess is None:
         raise RuntimeError("requests missing")
     existing: dict[str, dict[str, Any]] = {}
     cursor = ""
+    seen_cursors: set[str] = set()
     storage_type = ""
     while True:
         req_item: dict[str, Any] = {"op": "list", "prefix": prefix}
         if cursor:
+            if cursor in seen_cursors:
+                raise RuntimeError(f"Presigned cloud list ({prefix}) returned repeated cursor; aborting pagination.")
+            seen_cursors.add(cursor)
             if storage_type == "azure":
                 req_item["marker"] = cursor
             else:
@@ -1042,9 +1053,18 @@ def _presign_list_objects(cfg: dict[str, Any], prefix: str = "objects/") -> tupl
             time.sleep(0.4 * (attempt + 1))
 
         if storage_type == "azure":
-            raw_page, cursor = _parse_azure_blobs_xml(r.content)
+            try:
+                raw_page, cursor = _parse_azure_blobs_xml(r.content)
+            except Exception as exc:
+                raise RuntimeError(f"Presigned cloud list ({prefix}) returned invalid XML: {exc}") from exc
         else:
-            root = ET.fromstring(r.content)
+            try:
+                root = s3_client.safe_xml_fromstring(r.content)
+            except Exception as exc:
+                raise RuntimeError(f"Presigned cloud list ({prefix}) returned invalid XML: {exc}") from exc
+            root_tag = root.tag.split("}", 1)[-1]
+            if root_tag != "ListBucketResult":
+                raise RuntimeError(f"Presigned cloud list ({prefix}) returned unexpected XML root '{root_tag}'")
             raw_page = {}
             is_trunc = False
             next_tok = ""
@@ -1387,7 +1407,7 @@ def cleanup_cloud_storage(
                         if presign_backend == "azure":
                             _delete_blob("", bname, direct_url=u)
                         else:
-                            s3_client.delete_object(sess, cfg, bname, presigned_url=u)
+                            s3_client.delete_object(_http_session(), cfg, bname, presigned_url=u)
                         return
                     except RuntimeError as exc:
                         if attempt or "HTTP 403" not in str(exc):
@@ -1403,7 +1423,7 @@ def cleanup_cloud_storage(
 
             def _do_delete(bname: str) -> None:
                 try:
-                    s3_client.delete_object(sess, del_cfg, bname)
+                    s3_client.delete_object(_http_session(), del_cfg, bname)
                 except RuntimeError as exc:
                     msg_e = str(exc)
                     if "HTTP 403" in msg_e or "AccessDenied" in msg_e:
@@ -1892,12 +1912,12 @@ def pull_server_from_cloud(
     if to_dl:
         try:
             if storage_kind == "presign":
-                for start in range(0, len(to_dl), _PRESIGN_BATCH_SIZE):
-                    batch = to_dl[start : start + _PRESIGN_BATCH_SIZE]
-                    batch_keys = list(dict.fromkeys(f"objects/{str(it['sha256']).lower()}" for it in batch))
-                    p_dl = request_presigned_urls(cfg, [{"op": "get", "key": k} for k in batch_keys], expires_s=_MAX_PRESIGN_EXPIRES_S)
-                    presign_dl_urls.update({batch_keys[i]: p_dl["urls"][i]["url"] for i in range(len(batch_keys))})
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                    for start in range(0, len(to_dl), _PRESIGN_BATCH_SIZE):
+                        batch = to_dl[start : start + _PRESIGN_BATCH_SIZE]
+                        batch_keys = list(dict.fromkeys(f"objects/{str(it['sha256']).lower()}" for it in batch))
+                        p_dl = request_presigned_urls(cfg, [{"op": "get", "key": k} for k in batch_keys], expires_s=_MAX_PRESIGN_EXPIRES_S)
+                        presign_dl_urls.update({batch_keys[i]: p_dl["urls"][i]["url"] for i in range(len(batch_keys))})
                         futs = [pool.submit(_dl_one, it) for it in batch]
                         for fut in concurrent.futures.as_completed(futs):
                             fut.result()

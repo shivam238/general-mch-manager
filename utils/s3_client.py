@@ -8,6 +8,32 @@ import hmac
 import re
 import time
 import xml.etree.ElementTree as ET
+
+
+def safe_xml_fromstring(data: bytes | str) -> ET.Element:
+    """Parse XML safely with DTD and entity declarations forbidden (blocks XXE & billion laughs)."""
+    import xml.parsers.expat as expat
+
+    raw = data.encode("utf-8", errors="strict") if isinstance(data, str) else bytes(data)
+    tb = ET.TreeBuilder()
+    p = expat.ParserCreate(namespace_separator="}")
+    p.buffer_text = True
+
+    def _reject_dtd(*_args: Any) -> None:
+        raise ET.ParseError("DTD/entity declarations are forbidden in XML responses")
+
+    p.StartDoctypeDeclHandler = _reject_dtd
+    p.EntityDeclHandler = _reject_dtd
+    p.UnparsedEntityDeclHandler = _reject_dtd
+    p.NotationDeclHandler = _reject_dtd
+    p.StartElementHandler = lambda tag, attrs: tb.start(f"{{{tag}" if "}" in tag else tag, attrs)
+    p.EndElementHandler = lambda tag: tb.end(f"{{{tag}" if "}" in tag else tag)
+    p.CharacterDataHandler = tb.data
+    try:
+        p.Parse(raw, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
+    return tb.close()
 from xml.sax.saxutils import escape as _xml_escape
 from pathlib import Path
 from typing import Any
@@ -215,7 +241,7 @@ def list_objects(
                     raise RuntimeError(f"S3 list ({prefix}) failed: {redact_cloud_secrets(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
         try:
-            root = ET.fromstring(r.content)
+            root = safe_xml_fromstring(r.content)
         except ET.ParseError as exc:
             raise RuntimeError(f"S3 list ({prefix}) returned invalid XML: {exc}") from exc
         root_name = _strip_ns(root.tag)
@@ -374,7 +400,7 @@ def upload_file(
                 raise RuntimeError(f"S3 multipart init failed for {key}: {redact_cloud_secrets(exc)}") from exc
         time.sleep(0.4 * (attempt + 1))
     try:
-        init_root = ET.fromstring(r_init.content)
+        init_root = safe_xml_fromstring(r_init.content)
     except ET.ParseError as exc:
         raise RuntimeError(f"S3 multipart init returned invalid XML for {key}: {exc}") from exc
     if _strip_ns(init_root.tag) == "Error":
@@ -470,7 +496,7 @@ def upload_file(
                     raise RuntimeError(f"S3 multipart complete failed for {key}: {redact_cloud_secrets(exc)}") from exc
             time.sleep(0.4 * (attempt + 1))
         try:
-            comp_root = ET.fromstring(r_comp.content)
+            comp_root = safe_xml_fromstring(r_comp.content)
         except ET.ParseError as exc:
             raise RuntimeError(f"S3 multipart complete returned invalid XML for {key}: {exc}") from exc
         if _strip_ns(comp_root.tag) != "CompleteMultipartUploadResult":

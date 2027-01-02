@@ -102,7 +102,7 @@ flowchart LR
 | `mcserver off` / `stop` / `shutdown` | Gracefully stop server (or clean up a paused session), stop providers, optional backup prompt, and push delta to Cloud. |
 | `mcserver restart` | Stop and restart Minecraft preserving current providers. |
 | `mcserver full restart` | Full stop + clean restart preserving current providers (skips backup prompt). |
-| `mcserver update [--force]` / `uninstall` | Update `passmyworld-cli` cleanly from GitHub (refusing when local MC is running/paused) or cleanly uninstall services/CLI while keeping worlds safe. |
+| `mcserver update [--branch <name>] [--source <path>] [--no-restart]` / `uninstall` | Update `passmyworld-cli` cleanly from GitHub (refusing when local MC is running/paused) or cleanly uninstall services/CLI while keeping worlds safe. |
 
 > Flag aliases: `--no-backup` and `--skip-backup` both skip creating a pre-sync backup during `on` / `pre-start`.
 >
@@ -122,7 +122,12 @@ flowchart LR
 | `mcserver restore [archive\|index]` | List and restore any verified **`[Full]`** (`minecraft-server-*.tar.gz`), **`[Diff]`** (`diff-backup-*.tar.gz` + base), or **`[Delta Pre-Sync]`** (`pre-sync-delta-*.tar.gz`) backup safely via atomic staging + rollback protection. |
 | `mcserver handover` | Explicitly transfer ownership and sync latest state from the current host to this PC (`mcserver on` does this automatically too). |
 | `mcserver sync-push [--force-seed]` | Push stopped local server manifest/delta to Cloud and mark `synced`. Use `--force-seed` only when intentionally seeding/overwriting another host's older Cloud state. |
-| `mcserver cloud-cleanup [--keep 5] [--dry-run]` | Prune old Azure Blob snapshots and unreferenced objects beyond the latest `N` manifests (`--dry-run` previews freed space without deleting). |
+| `mcserver cloud-cleanup [--keep 5] [--dry-run]` | Prune old S3/R2/B2 or Azure Blob snapshots and unreferenced objects beyond the latest `N` manifests (`--dry-run` previews freed space; supports presign mode or `--admin-key`/`--admin-secret`). |
+| `mcserver cloud-pin [list\|add <sha>\|remove <sha>]` | Owner-only: pin or unpin trusted recovery manifests so `cloud-cleanup` never deletes their objects. |
+| `mcserver admin [list\|add <id>\|remove <id>]` | Manage Cluster Admins (Ed25519-verified; owner controls admin membership). |
+| `mcserver owner [show\|transfer <id>]` | View or transfer Cluster Ownership to another pinned member. |
+| `mcserver perms [show\|set <id> ...]` | View or configure per-member RBAC flags (`can_host`, `can_backup`, `can_cleanup`, `can_invite`, `can_recover`). |
+| `mcserver history` | Inspect recent cluster audit history entries. |
 
 ### D. Multi-Host Cluster & Background Agent
 | Command | Description |
@@ -195,8 +200,8 @@ You can manage **multiple independent Minecraft servers** from the same PC witho
 - **Worker-Issued Presigned Cloud Credentials (`cloud_auth_mode: "presign"`):** When storage secrets reside on the Cloudflare Worker (`POST /v1/cluster/:id/presign`), the Worker verifies HMAC + replay + pinned Ed25519 identity + cluster namespace + active DO lease (`pushing` for `PUT`/multipart, `cloud_cleanup` for `DELETE`), enforces `<= 300s` URL expiry, and omits S3/Azure secrets from `MCHOST-PAIR-v1:` invites. In `"presign"` mode there is **no silent downgrade** to legacy credentials on authorization failures. Remaining risk: an already-minted presigned URL stays valid until its `<= 300s` expiry, and `"legacy"` mode still shares long-lived credentials across hosts until migrated and rotated on the storage provider. Error messages and `last_cloud_sync_error` redact SAS signatures, `X-Amz-*` tokens, and XML key leaks.
 - **Console Lockout Policy (`allow_console`):** By default on Linux creator setups `allow_console` is `true`, while friend joins / Windows default to `false` (blocking `mcserver console` and `/v1/local/console/*` with HTTP `403`). Creators can override per invite with `--allow-friends-console`.
 - **What Trusted Peers vs. Storage Owner Control:**
-  - **All paired members:** share the cluster secret so any friend can run `on`, `off`, `status`, `handover`, `backup`, `restore`, `leave`, `pair-init`, or `recover --confirm-peer-offline`. Note that `recover` **actively probes the current owner first and refuses** if that host is still online.
-  - **Cloud deletion (`mcserver cloud-cleanup`):** Any host can run `--dry-run` to preview stale snapshots, while actually deleting Azure blobs requires `az` CLI credentials (or a delete-capable SAS) typically held only by the Azure storage owner.
+  - **Role-Based Permissions (`admins`, `cluster_owner`, `member_permissions`):** Actions are gated by per-member permissions (`can_host`, `can_backup`, `can_cleanup`, `can_invite`, `can_recover`) verified by pinned Ed25519 keys on both the Cloudflare Worker and P2P peers. Note that `recover` **actively probes the current owner (and Cloud state/reachable peers) first and refuses** if a host is still online or running without `--confirm-peer-offline`.
+  - **Cloud deletion (`mcserver cloud-cleanup`):** Requires `can_cleanup` permission in Worker presign mode (and owner-pinned manifests are always protected from deletion). In legacy mode, deleting blobs requires admin credentials (`MC_S3_ADMIN_KEY`/`MC_S3_ADMIN_SECRET`, `--admin-key`/`--admin-secret`, or Azure CLI) typically held only by the storage owner.
   - **Master Cloud & Network Control:** Only the Cloudflare/Azure/Tailscale account owner can rotate `CLUSTER_SECRET` on the Worker, replace the Azure container SAS URL, or unshare a machine in Tailscale Admin (`mcserver kick <node_id>` automates local peer removal + online secret rotation and prints the exact Worker/Azure steps if Cloud Mode is active).
 
 ### Upgrading an Existing Cluster (Ed25519 Key Pinning)

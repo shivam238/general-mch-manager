@@ -14,7 +14,7 @@
 - **Linux:** `bash setup.sh`
 - **Windows 10 / 11:** Right-click **`setup.bat`** -> **Run as administrator** (or double-click to install without modifying system firewall).
 
-At the end of installation, a **`PassMyWorld` Desktop / App Menu icon** is added (opens the interactive **`mcserver menu`** dashboard with built-in update check) and **`mcserver wizard`** launches automatically:
+At the end of installation, a **`PassMyWorld` App Menu / Start Menu Programs shortcut** is added (opens the interactive **`mcserver menu`** dashboard with built-in update check) and **`mcserver wizard`** launches automatically:
 1. Choose **`[1] Create a NEW shared Minecraft server cluster`**.
 2. Enter your SMP/cluster name, display name, and point to your existing Minecraft server folder (or a new folder path). The wizard detects `.jar` files (`server.jar`, `paper.jar`, `fabric-server-launch.jar`, `forge`, etc.), `server.properties` ports, updates PassMyWorld-managed `start.sh`/`start.bat` with your RAM/JAR choice, and asks to accept the Mojang EULA (`eula.txt`).
 3. Choose whether invited friends can access `mcserver console` (`y/N`).
@@ -58,15 +58,21 @@ If you want friends to host even while your PC is shut down:
      # S3 / R2 / Backblaze B2 (keep keys off friends' PCs):
      npx wrangler secret put S3_ENDPOINT
      npx wrangler secret put S3_BUCKET
+     npx wrangler secret put S3_REGION
      npx wrangler secret put S3_ACCESS_KEY
      npx wrangler secret put S3_SECRET_KEY
      # Optional separate delete key for cloud-cleanup:
      npx wrangler secret put S3_ADMIN_ACCESS_KEY
      npx wrangler secret put S3_ADMIN_SECRET_KEY
+     # Or for Azure Blob presign mode:
+     # npx wrangler secret put AZURE_STORAGE_ACCOUNT
+     # npx wrangler secret put AZURE_STORAGE_CONTAINER
+     # npx wrangler secret put AZURE_STORAGE_KEY
+     # Optional: CLOUD_PREFIX, CLOUD_STORAGE_SECRETS (JSON map), CLUSTER_SECRETS (JSON map)
      ```
      Then choose **`[3] Worker-Issued Presigned URLs`** in `mcserver wizard` (or set `"cloud_auth_mode": "presign"` and clear client storage keys in `cluster_config.json`).
      - **Migrating an existing legacy cluster:** Deploy the updated `worker.js` with the storage secrets above, set `"cloud_auth_mode": "presign"`, remove `cloud_s3_access_key`/`cloud_s3_secret_key`/`cloud_blob_sas_url` from `cluster_config.json`, rotate your old shared storage keys on B2/R2/Azure, and re-run `mcserver pair-init --invite` for new members.
-     - **Local isolated Worker testing (`wrangler dev`):** See `cloudflare_worker/wrangler.dev.example.jsonc` for an isolated local dev config (never put real credentials in committed files).
+     - **Local isolated Worker testing (`wrangler dev`):** See `cloudflare_worker/wrangler.dev.example.jsonc` for an isolated local dev config. Put secrets in `.dev.vars` (git-ignored) and never commit real credentials.
    - **Legacy Shared-Key Mode — Backblaze B2 / Cloudflare R2 / Azure Blob:**
      1. Create a private bucket (e.g. `my-smp`) and note the S3 Endpoint URL (e.g. `https://s3.us-west-004.backblazeb2.com` for B2, or `https://<account_id>.r2.cloudflarestorage.com` for R2).
      2. **Backblaze B2 Lifecycle Rule (Recovery vs Space):**
@@ -81,7 +87,7 @@ If you want friends to host even while your PC is shut down:
      - Create a StorageV2 `Standard_LRS` account and a private container (e.g. `my-smp`).
      - Generate a container SAS URL with permissions **`rcwl`** (Read, Create, Write, List — omit `d`/Delete from shared friend tokens so friends cannot delete cloud history).
 3. **Seed World & Cleanup:**
-   - Choose S3 (`[2]`) or Azure Blob (`[1]`) during `mcserver wizard`, then run `mcserver sync-push` to upload the initial server state.
+   - Choose Worker-Issued Presigned URLs (`[3]`, recommended), S3 (`[2]`), or Azure Blob (`[1]`) during `mcserver wizard`, then run `mcserver sync-push` to upload the initial server state.
    - Periodically prune old overwritten chunk blobs while keeping the latest 5 snapshots intact:
      - **S3 (B2 / R2):** `mcserver cloud-cleanup --keep 5` (or set `MC_S3_ADMIN_KEY` / `MC_S3_ADMIN_SECRET` env vars — `--admin-key` / `--admin-secret` flags also work)
      - **Azure Blob:** `mcserver cloud-cleanup --keep 5` on the storage owner's machine (with Azure CLI logged in)

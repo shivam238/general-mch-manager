@@ -505,7 +505,26 @@ export class ClusterLockDO extends DurableObject {
     state.peers[id] = peerObj;
   }
 
-  async _verifyEd25519Actor(state, action, rawText, headers, expectedActorId, overridePubKey = "") {
+  _migrateTrustedManifestObjects(state) {
+    if (state.trusted_manifest_objects && typeof state.trusted_manifest_objects === "object" && !Array.isArray(state.trusted_manifest_objects)) {
+      for (const [mSha, list] of Object.entries(state.trusted_manifest_objects)) {
+        const cleanM = String(mSha || "").toLowerCase().trim();
+        if (/^[0-9a-f]{64}$/.test(cleanM) && Array.isArray(list)) {
+          for (const o of list) {
+            const cleanO = String(o || "").toLowerCase().trim();
+            if (/^[0-9a-f]{64}$/.test(cleanO)) {
+              this.ctx.storage.sql.exec("INSERT OR IGNORE INTO pinned_objects (manifest_sha, obj_sha) VALUES (?, ?)", cleanM, cleanO);
+            }
+          }
+        }
+      }
+      delete state.trusted_manifest_objects;
+      return true;
+    }
+    return false;
+  }
+
+  async _verifyEd25519Actor(state, action, rawText, headers, expectedActorId, overridePubKey = "", clusterId = "") {
     const actor = String(expectedActorId || "").trim();
     const pinnedPk = overridePubKey || (state.public_keys && Object.prototype.hasOwnProperty.call(state.public_keys, actor) ? state.public_keys[actor] : "");
     if (!pinnedPk) {
@@ -539,7 +558,16 @@ export class ClusterLockDO extends DurableObject {
       return { ok: false, msg: "Replay detected: duplicate Ed25519 nonce" };
     }
     const bodyHash = await sha256Hex(new TextEncoder().encode(rawText || ""));
-    const canonical = `${hdrTs}\n${hdrNonce}\n${actor}\nPOST\n${action}\n${bodyHash}`;
+    const sigVer = String(headers.get("X-MC-Ed-Sig-Ver") || "").trim();
+    const requireV2 = String((this.env && this.env.REQUIRE_CLUSTER_BOUND_ED25519) || "").trim() === "1";
+    let canonical;
+    if (sigVer === "2") {
+      canonical = `${hdrTs}\n${hdrNonce}\n${clusterId}\n${actor}\nPOST\n${action}\n${bodyHash}`;
+    } else if (!sigVer && !requireV2) {
+      canonical = `${hdrTs}\n${hdrNonce}\n${actor}\nPOST\n${action}\n${bodyHash}`;
+    } else {
+      return { ok: false, msg: sigVer ? `Unsupported Ed25519 signature version '${sigVer}'` : "Cluster-bound Ed25519 signature (X-MC-Ed-Sig-Ver: 2) required" };
+    }
     const valid = await verifyEd25519(pinnedPk, hdrSig, canonical);
     if (!valid) {
       return { ok: false, msg: `Invalid Ed25519 signature for '${actor}'` };
@@ -656,7 +684,7 @@ export class ClusterLockDO extends DurableObject {
       return jsonResp({ ok: false, msg: "Invalid or reserved member identity" }, 400);
     }
     if (edActor) {
-      const edAuth = await this._verifyEd25519Actor(state, action, rawText, request.headers, edActor);
+      const edAuth = await this._verifyEd25519Actor(state, action, rawText, request.headers, edActor, "", clusterId);
       if (!edAuth.ok) {
         return jsonResp({ ok: false, msg: edAuth.msg }, 403);
       }
@@ -693,20 +721,7 @@ export class ClusterLockDO extends DurableObject {
         ? state.trusted_manifests.map((x) => String(x || "").toLowerCase().trim()).filter((x) => /^[0-9a-f]{64}$/.test(x))
         : [];
       // Migrate any legacy inline trusted_manifest_objects map into the pinned_objects SQLite table
-      if (state.trusted_manifest_objects && typeof state.trusted_manifest_objects === "object" && !Array.isArray(state.trusted_manifest_objects)) {
-        for (const [mSha, list] of Object.entries(state.trusted_manifest_objects)) {
-          const cleanM = String(mSha || "").toLowerCase().trim();
-          if (/^[0-9a-f]{64}$/.test(cleanM) && Array.isArray(list)) {
-            for (const o of list) {
-              const cleanO = String(o || "").toLowerCase().trim();
-              if (/^[0-9a-f]{64}$/.test(cleanO)) {
-                this.ctx.storage.sql.exec("INSERT OR IGNORE INTO pinned_objects (manifest_sha, obj_sha) VALUES (?, ?)", cleanM, cleanO);
-              }
-            }
-          }
-        }
-        delete state.trusted_manifest_objects;
-      }
+      this._migrateTrustedManifestObjects(state);
       let nextPinned = curPinned;
       if (unpin) {
         nextPinned = curPinned.filter((x) => x !== sha);
@@ -882,6 +897,9 @@ export class ClusterLockDO extends DurableObject {
               return jsonResp({ ok: false, msg: `Refused delete presign for owner-pinned trusted manifest '${relRaw}'` }, 409);
             }
             if (relRaw.toLowerCase().startsWith("objects/")) {
+              if (this._migrateTrustedManifestObjects(state)) {
+                this._saveState(state, "", "");
+              }
               const targetObjSha = relRaw.toLowerCase().slice("objects/".length);
               const hitRows = this.ctx.storage.sql.exec("SELECT manifest_sha FROM pinned_objects WHERE obj_sha = ?", targetObjSha).toArray();
               for (const row of hitRows) {
@@ -1339,7 +1357,7 @@ export class ClusterLockDO extends DurableObject {
           if (!hdrSig) {
             return jsonResp({ ok: false, msg: `Ed25519 signature required to register '${nodeId}' key` }, 403);
           }
-          const selfReg = await this._verifyEd25519Actor(state, action, rawText, request.headers, nodeId, reqPk);
+          const selfReg = await this._verifyEd25519Actor(state, action, rawText, request.headers, nodeId, reqPk, clusterId);
           if (!selfReg.ok) {
             return jsonResp({ ok: false, msg: selfReg.msg }, 403);
           }
@@ -1670,15 +1688,46 @@ export default {
       return jsonResp({ ok: false, msg: "Payload too large" }, 413);
     }
 
-    const bodyBytes = request.method === "GET" ? new ArrayBuffer(0) : await request.arrayBuffer();
-    if (bodyBytes.byteLength > MAX_REQUEST_BODY_BYTES) {
-      return jsonResp({ ok: false, msg: "Payload too large" }, 413);
-    }
     const clusterId = m[1];
     const action = m[2];
     const resolved = resolveClusterSecret(env, clusterId);
     if (!resolved.secret) {
       return jsonResp({ ok: false, msg: resolved.msg }, 401);
+    }
+    if (!request.headers.get("X-MC-Cluster-TS") || !request.headers.get("X-MC-Cluster-Nonce") || !request.headers.get("X-MC-Cluster-Sig")) {
+      return jsonResp({ ok: false, msg: "Missing cluster auth headers" }, 401);
+    }
+
+    let bodyBytes = new ArrayBuffer(0);
+    if (request.method !== "GET") {
+      if (request.body && typeof request.body.getReader === "function") {
+        const reader = request.body.getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > MAX_REQUEST_BODY_BYTES) {
+            try { await reader.cancel(); } catch {}
+            return jsonResp({ ok: false, msg: "Payload too large" }, 413);
+          }
+          chunks.push(value);
+        }
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (const ch of chunks) {
+          merged.set(ch, off);
+          off += ch.byteLength;
+        }
+        bodyBytes = merged.buffer;
+      } else {
+        bodyBytes = await request.arrayBuffer();
+        if (bodyBytes.byteLength > MAX_REQUEST_BODY_BYTES) {
+          return jsonResp({ ok: false, msg: "Payload too large" }, 413);
+        }
+      }
     }
     const auth = await verifyHmac(resolved.secret, request.method, url.pathname, request.headers, bodyBytes);
     if (!auth.ok) {
@@ -1697,6 +1746,7 @@ export default {
         "X-MC-Node-Nonce": request.headers.get("X-MC-Node-Nonce") || "",
         "X-MC-Node-PubKey": request.headers.get("X-MC-Node-PubKey") || "",
         "X-MC-Node-Sig": request.headers.get("X-MC-Node-Sig") || "",
+        "X-MC-Ed-Sig-Ver": request.headers.get("X-MC-Ed-Sig-Ver") || "",
       },
       body: request.method === "GET" ? undefined : bodyBytes,
     });

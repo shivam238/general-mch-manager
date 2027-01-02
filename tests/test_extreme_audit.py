@@ -362,7 +362,7 @@ class ExtremeAuditBatch1Tests(unittest.TestCase):
                 }).encode("utf-8")).decode("ascii")
 
                 with mock.patch("setup_wizard.collect_tailscale_info", return_value={"ipv4": "100.64.0.22"}), \
-                     mock.patch("setup_wizard.register_cloud_peer") as m_reg, \
+                     mock.patch("setup_wizard.register_cloud_peer", return_value=(True, "OK", {})) as m_reg, \
                      mock.patch("utils.cli_pairing.announce_self_to_peers", return_value=[]):
                     rc_join = run_setup_wizard(
                         role="join",

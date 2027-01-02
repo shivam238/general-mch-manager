@@ -534,3 +534,173 @@ console.log("WORKER_ZBH_OK");
 """
     res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
     assert res.returncode == 0 and "WORKER_ZBH_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_zbh_039_safe_xml_blocks_billion_laughs_and_xxe():
+    import xml.etree.ElementTree as ET
+    bl = b'<!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;">]><ListBucketResult><Contents><Key>&lol2;</Key><Size>1</Size></Contents></ListBucketResult>'
+    xxe = b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><ListBucketResult><Contents><Key>&xxe;</Key><Size>1</Size></Contents></ListBucketResult>'
+    for bad in (bl, xxe):
+        with pytest.raises(ET.ParseError):
+            s3_client.safe_xml_fromstring(bad)
+    ok_root = s3_client.safe_xml_fromstring(b"<ListBucketResult><Contents><Key>a</Key></Contents></ListBucketResult>")
+    assert ok_root.tag == "ListBucketResult"
+
+
+def test_zbh_040_041_043_wake_proxy_cloud_p2p_and_paused(tmp_path: Path, monkeypatch):
+    from utils import cloud_sync, cluster_state, wake_proxy
+
+    prof = tmp_path / "wp"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "bob",
+        "node_name": "Bob",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "wake_on_join": True,
+        "mc_port": 0,
+        "peers": {"alice": {"name": "Alice", "endpoints": ["100.1.2.3:7842"]}},
+    }
+    cluster_state.save_cluster_config(cfg)
+
+    # ZBH-040: Cloud owner detected via fetch_cloud_state (was broken get_cloud_state ImportError)
+    monkeypatch.setattr(
+        cloud_sync,
+        "fetch_cloud_state",
+        lambda _c: (True, "OK", {"owner_id": "alice", "owner_name": "Alice", "mc_state": "running", "joining_addresses": {"tailscale": "100.1.2.3:25565"}}),
+    )
+    info = wake_proxy.resolve_active_remote_host(cfg)
+    assert info is not None and info["node_id"] == "alice" and info["host"] == "100.1.2.3"
+
+    # ZBH-041: P2P fallback unpacks (ok, msg, data) properly
+    cfg_p2p = dict(cfg, cloud_coordinator_url="", cloud_auth_mode="")
+    monkeypatch.setattr(
+        cluster_state,
+        "query_peer_status",
+        lambda *_a, **_kw: (True, "OK", {"runtime": {"running": True}, "ownership": {"owner_name": "Alice", "joining_addresses": {"tailscale": "100.1.2.3:25565"}}}),
+    )
+    info_p2p = wake_proxy.resolve_active_remote_host(cfg_p2p)
+    assert info_p2p is not None and info_p2p["node_id"] == "alice" and info_p2p["host"] == "100.1.2.3"
+
+    # ZBH-043: WakeProxyManager.sync() refuses to listen while mc_state == "paused"
+    cluster_state.save_ownership({"owner_id": "bob", "mc_state": "paused"})
+    class _IdleMC:
+        def is_running(self): return False
+    mgr = wake_proxy.WakeProxyManager(_IdleMC(), cfg_loader=lambda: dict(cfg_p2p, mc_port=25599))
+    st = mgr.sync()
+    assert st["listening"] is False
+    mgr.stop()
+
+
+def test_zbh_wizard_invite_grant_and_presign_secret_clear(tmp_path: Path, monkeypatch):
+    import setup_wizard
+    from utils import cluster_state
+
+    prof = tmp_path / "wiz"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "alice",
+        "node_name": "Alice",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://coord.example",
+        "cloud_auth_mode": "presign",
+        "cloud_storage_type": "presign",
+    }
+    cluster_state.save_cluster_config(cfg)
+    tok = setup_wizard.build_invite_token(cfg, {"owner_id": "alice", "owner_name": "Alice", "epoch": 1})
+    payload = setup_wizard.decode_invite_token(tok)
+    assert isinstance(payload.get("invite_grant"), dict)
+    assert payload["invite_grant"]["issuer_id"] == "alice"
+    assert payload["invite_grant"]["cluster_id"] == "c1"
+
+
+def test_zbh_018_025_026_worker_v2_sig_and_streaming_body():
+    import json
+    import shutil
+    import time
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    sk_a, pk_a = ed25519.generate_keypair()
+    pk_a_b64 = ed25519.b64u_encode(pk_a)
+    ts = str(int(time.time()))
+    body_b = json.dumps({"node_id": "alice", "node_name": "Alice", "public_key": pk_a_b64, "admins": ["alice"]}).encode("utf-8")
+    bhash = hashlib.sha256(body_b).hexdigest()
+    # v2 canonical includes clusterId
+    canon_c1 = f"{ts}\nn-v2-1\nc1\nalice\nPOST\nregister-peer\n{bhash}".encode("utf-8")
+    sig_c1 = ed25519.b64u_encode(ed25519.sign(sk_a, canon_c1))
+
+    hdrs = {
+        "Content-Type": "application/json",
+        "X-MC-Node-Id": "alice",
+        "X-MC-Node-Ts": ts,
+        "X-MC-Node-Nonce": "n-v2-1",
+        "X-MC-Node-PubKey": pk_a_b64,
+        "X-MC-Node-Sig": sig_c1,
+        "X-MC-Ed-Sig-Ver": "2",
+    }
+    tc = json.dumps({"body": body_b.decode(), "hdrs": hdrs})
+    js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const mod = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+const {{ ClusterLockDO }} = mod;
+const workerEntry = mod.default;
+
+// ZBH-026: missing HMAC headers rejected BEFORE reading body stream
+const bigResp = await workerEntry.fetch(
+  new Request("https://w.example/v1/cluster/c1/state", {{ method: "POST", body: "{{}}" }}),
+  {{ CLUSTER_SECRET: "secret123", CLUSTER_DO: {{ getByName: () => ({{ fetch: () => {{ throw new Error("should not reach DO"); }} }}) }} }}
+);
+if (bigResp.status !== 401) throw new Error("ZBH-026 expected 401 got " + bigResp.status);
+
+// ZBH-018: v2 signature binds clusterId — valid for c1, rejected for c2
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{
+    sql: {{
+      exec: (sql, ...args) => {{
+        if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+        if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+        if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+        if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+        return {{ toArray: () => [] }};
+      }}
+    }}
+  }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+const rWrong = await doObj.fetch(new Request("https://do.internal/c2/register-peer", {{ method: "POST", body: tc.body, headers: tc.hdrs }}));
+if (rWrong.status !== 403) throw new Error("ZBH-018 expected 403 on wrong clusterId got " + rWrong.status);
+const rRight = await doObj.fetch(new Request("https://do.internal/c1/register-peer", {{ method: "POST", body: tc.body, headers: tc.hdrs }}));
+if (rRight.status !== 200) throw new Error("ZBH-018 expected 200 on right clusterId got " + rRight.status);
+console.log("WORKER_V2_OK");
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "WORKER_V2_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_zbh_048_atomic_write_json_mode_0600(tmp_path: Path):
+    import stat
+    from utils import cluster_state
+    p = tmp_path / "secret.json"
+    cluster_state._atomic_write_json(p, {"secret": "hidden"})
+    mode = stat.S_IMODE(p.stat().st_mode)
+    assert mode == 0o600, oct(mode)
