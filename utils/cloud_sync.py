@@ -1295,20 +1295,24 @@ def cleanup_cloud_storage(
         if active_blob not in manifest_blobs:
             return False, f"Fail-closed: active manifest {active_blob} missing from cloud storage.", {}
 
-        # Sort newest first; always preserve active_blob + owner-pinned trusted_manifests + newest keep_n overall
+        # Sort newest first; always preserve active_blob + owner-pinned trusted_manifests + newest keep_n non-pinned (counting active_blob)
         parsed_manifests.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        kept_blobs: set[str] = {active_blob}
+        pinned_blobs: set[str] = set()
         for p_sha in (cstate.get("trusted_manifests") or []):
             p_clean = str(p_sha or "").lower().strip()
             if _HEX64_RE.match(p_clean):
                 p_blob = f"{manifest_prefix}{p_clean}.json"
                 if p_blob in manifest_blobs:
-                    kept_blobs.add(p_blob)
-        non_pinned_slots = max(keep_n, len(kept_blobs))
+                    pinned_blobs.add(p_blob)
+        kept_blobs: set[str] = {active_blob} | pinned_blobs
+        recent_kept = 1
         for _, _, bname in parsed_manifests:
-            if len(kept_blobs) >= non_pinned_slots:
+            if recent_kept >= keep_n:
                 break
+            if bname == active_blob or bname in pinned_blobs:
+                continue
             kept_blobs.add(bname)
+            recent_kept += 1
 
         stale_manifests = [bname for _, _, bname in parsed_manifests if bname not in kept_blobs]
 

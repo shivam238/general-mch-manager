@@ -1638,3 +1638,205 @@ def test_zbh_074_to_077_forge_sync_start_restore_eula_and_token(tmp_path: Path, 
     assert rc_off == 0
     assert pull_called == [], "Full Cloud Restore must NOT run when world dir exists even if server_jar is missing!"
     assert (srv_off / "mods" / "new_offline_mod.jar").read_bytes() == b"MOD"
+
+
+def test_zbh_078_to_081_worker_uninit_jar_pins_and_admin_leave(tmp_path: Path, monkeypatch):
+    import json
+    import platform
+    import shutil
+    import time
+    from unittest import mock
+
+    import mc_cli
+    from utils import cli_pairing, cloud_sync
+    from utils.server_controller import ServerController
+
+    # ZBH-079: Existing explicit server_jar (e.g. paper.jar) beats leftover Forge/NeoForge libraries/ args
+    srv_p = tmp_path / "paper_over_nf"
+    nf_dir = srv_p / "libraries" / "net" / "neoforged" / "neoforge" / "26.3.0.122"
+    nf_dir.mkdir(parents=True)
+    (nf_dir / "unix_args.txt").write_text("-cp old\n", encoding="utf-8")
+    (srv_p / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (srv_p / "paper.jar").write_bytes(b"PAPER")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    with mock.patch("utils.server_controller.subprocess.Popen") as mock_popen:
+        mock_popen.return_value = mock.MagicMock(poll=mock.MagicMock(return_value=None), stdout=iter(()))
+        ok_p, msg_p = ServerController().start(srv_p, "paper.jar", "-Xms512M")
+        assert ok_p is True, msg_p
+        cmd_p = mock_popen.call_args[0][0]
+        assert "-jar" in cmd_p and "paper.jar" in cmd_p and not any("unix_args.txt" in x for x in cmd_p)
+
+    # ZBH-080: Pinned manifests do NOT consume keep_n recent retention slots in cleanup_cloud_storage
+    active_sha = "a" * 64
+    pinned_shas = [f"{i}" * 64 for i in range(1, 6)]  # 5 pinned older manifests
+    recent_sha = "f" * 64  # newest unpinned snapshot (must survive!)
+    older_unpinned_sha = "e" * 64  # older unpinned snapshot (keep_n=2 keeps active + recent)
+    blobs = {
+        f"manifests/{active_sha}.json": {"last_modified_ts": 500.0},
+        f"manifests/{recent_sha}.json": {"last_modified_ts": 600.0},
+        f"manifests/{older_unpinned_sha}.json": {"last_modified_ts": 400.0},
+    }
+    for idx, psha in enumerate(pinned_shas, 1):
+        blobs[f"manifests/{psha}.json"] = {"last_modified_ts": float(idx)}
+    deleted_blobs: list[str] = []
+    cfg_cl = {
+        "enabled": True,
+        "cluster_id": "cl80",
+        "node_id": "owner",
+        "cluster_secret": "s" * 32,
+        "cloud_coordinator_url": "https://w.example",
+        "cloud_auth_mode": "legacy",
+        "cloud_blob_sas_url": "https://acct.blob.core.windows.net/c?sv=2026-04-06&sig=fake",
+        "server_dir": str(tmp_path / "srv80"),
+        "backups_dir": str(tmp_path / "bkp80"),
+    }
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_state", lambda _c: (True, "OK", {
+        "owner_id": "owner",
+        "mc_state": "stopped",
+        "sync_state": "synced",
+        "manifest_sha256": active_sha,
+        "trusted_manifests": pinned_shas,
+        "epoch": 9,
+    }))
+    monkeypatch.setattr(cloud_sync, "reserve_cloud_start", lambda *_a, **_kw: (True, "OK", {"epoch": 9}))
+    monkeypatch.setattr(cloud_sync, "release_cloud_reservation", lambda *_a, **_kw: (True, "OK", {}))
+    monkeypatch.setattr(cloud_sync, "_list_container_blobs", lambda *_a, **_kw: dict(blobs))
+    monkeypatch.setattr(cloud_sync, "_delete_blob", lambda _sas, bname, **_kw: deleted_blobs.append(bname))
+
+    valid_manifests = {}
+    for bkey in blobs:
+        sha_k = bkey.split("/", 1)[1][:-5]
+        valid_manifests[bkey] = {
+            "files": {"world/level.dat": {"sha256": sha_k, "size": 1}},
+            "empty_dirs": [],
+            "digest_version": 2,
+            "manifest_sha256": sha_k,
+        }
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _FakeSess:
+        def get(self, url, *_a, **_kw):
+            for bkey, pl in valid_manifests.items():
+                if bkey in str(url):
+                    return _FakeResp(pl)
+            return _FakeResp({"files": {}, "empty_dirs": []})
+
+    monkeypatch.setattr(cloud_sync, "verify_manifest_digest", lambda _m: True)
+    monkeypatch.setattr(cloud_sync, "_http_session", lambda: _FakeSess())
+    ok_cl, msg_cl, _ = cloud_sync.cleanup_cloud_storage(
+        cfg_cl,
+        keep_manifests=2,
+        dry_run=False,
+        admin_sas_url=cfg_cl["cloud_blob_sas_url"],
+    )
+    assert ok_cl is True, msg_cl
+    assert f"manifests/{recent_sha}.json" not in deleted_blobs, f"recent unpinned manifest wrongly deleted: {deleted_blobs}"
+    assert f"manifests/{older_unpinned_sha}.json" in deleted_blobs
+
+    # ZBH-081: cmd_peer_remove removes target from admins and member_permissions
+    saved_rm: list[dict] = []
+    cfg_rm = {
+        "enabled": True,
+        "cluster_id": "c81",
+        "node_id": "owner",
+        "node_name": "Owner",
+        "cluster_owner": "owner",
+        "admins": ["owner", "bob"],
+        "member_permissions": {"bob": {"can_kick": True}},
+        "peers": {"bob": {"name": "Bob", "endpoints": ["100.1.1.2:7842"]}},
+        "server_dir": str(tmp_path / "srv81"),
+        "backups_dir": str(tmp_path / "bkp81"),
+    }
+    monkeypatch.setattr(mc_cli, "cloud_configured", lambda _c: False)
+    monkeypatch.setattr(mc_cli, "ensure_node_keypair", lambda: (b"\x01" * 32, b"\x02" * 32, "PUB"))
+    monkeypatch.setattr(mc_cli, "save_cluster_config", lambda c: saved_rm.append(dict(c)) or dict(c))
+    assert cli_pairing.cmd_peer_remove(dict(cfg_rm), "bob") == 0
+    assert "bob" not in saved_rm[-1]["peers"]
+    assert "bob" not in saved_rm[-1]["admins"]
+    assert "bob" not in saved_rm[-1]["member_permissions"]
+
+    # ZBH-078: worker.js uninitialized cluster crash + re-acquire + abort-start keeps owner dirty (Bob gets 409)
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    sk_a, pk_a = ed25519.generate_keypair()
+    sk_b, pk_b = ed25519.generate_keypair()
+    pk_a_b64 = ed25519.b64u_encode(pk_a)
+    pk_b_b64 = ed25519.b64u_encode(pk_b)
+
+    def _sign_hdr(node_id: str, seed: bytes, pub_b64: str, action: str, body_bytes: bytes, nonce: str) -> dict[str, str]:
+        ts = str(int(time.time()))
+        bhash = hashlib.sha256(body_bytes).hexdigest()
+        canon = f"{ts}\n{nonce}\n{node_id}\nPOST\n{action}\n{bhash}".encode("utf-8")
+        sig = ed25519.b64u_encode(ed25519.sign(seed, canon))
+        return {
+            "Content-Type": "application/json",
+            "X-MC-Node-Id": node_id,
+            "X-MC-Node-Ts": ts,
+            "X-MC-Node-Nonce": nonce,
+            "X-MC-Node-PubKey": pub_b64,
+            "X-MC-Node-Sig": sig,
+        }
+
+    b_reg_a = json.dumps({"node_id": "alice", "node_name": "Alice", "endpoints": ["100.1.1.1:7842"], "public_key": pk_a_b64, "admins": ["alice"]}).encode()
+    b_reg_b = json.dumps({"node_id": "bob", "node_name": "Bob", "endpoints": ["100.1.1.2:7842"], "public_key": pk_b_b64}).encode()
+    b_acq_a = json.dumps({"requester_id": "alice", "requester_name": "Alice"}).encode()
+    b_abort_a = json.dumps({"node_id": "alice"}).encode()
+    b_acq_b = json.dumps({"requester_id": "bob", "requester_name": "Bob"}).encode()
+
+    tc = json.dumps({
+        "b_reg_a": b_reg_a.decode(), "h_reg_a": _sign_hdr("alice", sk_a, pk_a_b64, "register-peer", b_reg_a, "n78-1"),
+        "b_reg_b": b_reg_b.decode(), "h_reg_b": _sign_hdr("alice", sk_a, pk_a_b64, "register-peer", b_reg_b, "n78-2"),
+        "b_acq_a1": b_acq_a.decode(), "h_acq_a1": _sign_hdr("alice", sk_a, pk_a_b64, "acquire", b_acq_a, "n78-3"),
+        "b_acq_a2": b_acq_a.decode(), "h_acq_a2": _sign_hdr("alice", sk_a, pk_a_b64, "acquire", b_acq_a, "n78-4"),
+        "b_abort_a": b_abort_a.decode(), "h_abort_a": _sign_hdr("alice", sk_a, pk_a_b64, "abort-start", b_abort_a, "n78-5"),
+        "b_acq_b": b_acq_b.decode(), "h_acq_b": _sign_hdr("bob", sk_b, pk_b_b64, "acquire", b_acq_b, "n78-6"),
+    })
+    js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const {{ ClusterLockDO }} = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{ sql: {{ exec: (sql, ...args) => {{
+    if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+    if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+    if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+    if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+    return {{ toArray: () => [] }};
+  }} }} }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function post(action, body, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/c1/" + action, {{ method: "POST", body, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+let r;
+r = await post("register-peer", tc.b_reg_a, tc.h_reg_a); if (r.status !== 200) throw new Error("reg a");
+r = await post("register-peer", tc.b_reg_b, tc.h_reg_b); if (r.status !== 200) throw new Error("reg b");
+// Alice starts brand-new cluster (no manifest_sha256 yet!) and crashes
+r = await post("acquire", tc.b_acq_a1, tc.h_acq_a1); if (r.status !== 200) throw new Error("acq a1");
+// Alice reboots, re-acquires as same running owner, and start fails -> abort-start
+r = await post("acquire", tc.b_acq_a2, tc.h_acq_a2); if (r.status !== 200) throw new Error("acq a2");
+r = await post("abort-start", tc.b_abort_a, tc.h_abort_a); if (r.status !== 200) throw new Error("abort a");
+if (r.data.state.owner_id !== "alice" || r.data.state.sync_state !== "dirty") {{
+  throw new Error("ZBH-078 owner cleared on abort-start: " + JSON.stringify(r.data.state));
+}}
+// Bob MUST be blocked with 409!
+r = await post("acquire", tc.b_acq_b, tc.h_acq_b);
+if (r.status !== 409) throw new Error("ZBH-078 expected Bob 409, got " + JSON.stringify(r));
+console.log("ZBH_078_OK");
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "ZBH_078_OK" in res.stdout, res.stdout + "\n" + res.stderr
