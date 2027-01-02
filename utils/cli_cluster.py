@@ -357,16 +357,22 @@ def cmd_pre_start(cfg: dict[str, Any], *, no_handover: bool = False, skip_backup
                 print(f"[FAIL] Cloud lock rejected start: {msg_acq}", file=sys.stderr)
                 return 1
             lock_acquired = True
-            with c.cluster_mutex(timeout_seconds=10.0):
-                own = c.load_ownership(cfg)
-                own["epoch"] = int(new_cstate.get("epoch") or own.get("epoch") or 1)
-                own["owner_id"] = my_id
-                own["owner_name"] = cfg["node_name"]
-                own["mc_state"] = "running"
-                own["transfer_state"] = "idle"
-                if c_manifest:
-                    own["last_manifest_sha256"] = c_manifest
-                c.save_ownership(own)
+            try:
+                with c.cluster_mutex(timeout_seconds=10.0):
+                    own = c.load_ownership(cfg)
+                    own["epoch"] = int(new_cstate.get("epoch") or own.get("epoch") or 1)
+                    own["owner_id"] = my_id
+                    own["owner_name"] = cfg["node_name"]
+                    own["mc_state"] = "running"
+                    own["transfer_state"] = "idle"
+                    if c_manifest:
+                        own["last_manifest_sha256"] = c_manifest
+                    c.save_ownership(own)
+            except Exception as exc:
+                from utils.cli_lifecycle import _rollback_failed_cloud_start
+                _rollback_failed_cloud_start(cfg)
+                print(f"[FAIL] Failed to persist local ownership after Cloud lock acquire: {exc}", file=sys.stderr)
+                return 1
             return 0
         finally:
             if set_local_op:

@@ -229,7 +229,7 @@ def list_objects(
                 else _sign_s3_headers(s3, "GET", "", query_params=qp)
             )
             try:
-                r = sess.get(url, headers=hdrs, timeout=20.0)
+                r = sess.get(url, headers=hdrs, timeout=20.0, allow_redirects=False)
                 if r.status_code == 200:
                     break
                 if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
@@ -328,7 +328,7 @@ def upload_bytes(
                 extra_headers=hdrs_in,
             )
         try:
-            r = sess.put(url, data=data, headers=hdrs, timeout=120.0)
+            r = sess.put(url, data=data, headers=hdrs, timeout=120.0, allow_redirects=False)
             if r.status_code in (200, 201):
                 return
             if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
@@ -388,7 +388,7 @@ def upload_file(
             )
         )
         try:
-            r_init = sess.post(init_url, headers=init_hdrs, timeout=30.0)
+            r_init = sess.post(init_url, headers=init_hdrs, timeout=30.0, allow_redirects=False)
             if r_init.status_code in (200, 201):
                 break
             if r_init.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
@@ -441,7 +441,7 @@ def upload_file(
                         else _sign_s3_headers(s3, "PUT", key, query_params=qp, payload_sha256=c_sha)
                     )
                     try:
-                        r_p = sess.put(p_url, data=chunk, headers=p_hdrs, timeout=180.0)
+                        r_p = sess.put(p_url, data=chunk, headers=p_hdrs, timeout=180.0, allow_redirects=False)
                         if r_p.status_code in (200, 201):
                             etag = str(r_p.headers.get("ETag") or "").strip()
                             break
@@ -484,7 +484,7 @@ def upload_file(
                 )
             )
             try:
-                r_comp = sess.post(c_url, data=comp_body, headers=c_hdrs, timeout=60.0)
+                r_comp = sess.post(c_url, data=comp_body, headers=c_hdrs, timeout=60.0, allow_redirects=False)
                 if r_comp.status_code in (200, 201):
                     break
                 if r_comp.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:
@@ -517,7 +517,7 @@ def upload_file(
                 if sign_fn is not None
                 else _sign_s3_headers(s3, "DELETE", key, query_params={"uploadId": upload_id})
             )
-            sess.delete(ab_url, headers=ab_hdrs, timeout=15.0)
+            sess.delete(ab_url, headers=ab_hdrs, timeout=15.0, allow_redirects=False)
         except Exception:
             pass
         raise
@@ -526,7 +526,7 @@ def upload_file(
 def get_object_response(sess: Any, cfg: dict[str, Any], key: str, *, stream: bool = False, timeout: float = 30.0):
     s3 = normalize_s3_config(cfg)
     url, hdrs = _sign_s3_headers(s3, "GET", key)
-    return sess.get(url, headers=hdrs, stream=stream, timeout=timeout)
+    return sess.get(url, headers=hdrs, stream=stream, timeout=timeout, allow_redirects=False)
 
 
 def delete_object(sess: Any, cfg: dict[str, Any], key: str, *, presigned_url: str = "") -> None:
@@ -534,7 +534,7 @@ def delete_object(sess: Any, cfg: dict[str, Any], key: str, *, presigned_url: st
     for attempt in range(3):
         url, hdrs = (presigned_url, {}) if presigned_url else _sign_s3_headers(s3, "DELETE", key)
         try:
-            r = sess.delete(url, headers=hdrs, timeout=30.0)
+            r = sess.delete(url, headers=hdrs, timeout=30.0, allow_redirects=False)
             if r.status_code in (200, 202, 204, 404):
                 return
             if r.status_code not in _TRANSIENT_S3_STATUSES or attempt == 2:

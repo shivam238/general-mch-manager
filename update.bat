@@ -65,6 +65,10 @@ for ($i = 0; $i -lt $rawArgs.Count; $i++) {
         default          { $installArgs.Add($tok) }
     }
 }
+if ($branch -notmatch '^[A-Za-z0-9._/-]+$' -or $branch.Contains('..') -or $branch.StartsWith('-')) {
+    Write-Err "Invalid branch name: $branch"
+    exit 1
+}
 
 $installBase = Join-Path $env:LOCALAPPDATA 'mc-host-manager'
 $repoLink    = Join-Path $installBase 'repo'
@@ -249,7 +253,7 @@ try {
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            & git -C $scriptDir pull --ff-only origin $branch 2>$null
+            & git -C $scriptDir pull --ff-only -- origin $branch 2>$null
             $pullRc = $LASTEXITCODE
             if ($pullRc -eq 0) {
                 $revOut = & git -C $scriptDir rev-parse --short HEAD 2>$null
@@ -330,7 +334,7 @@ try {
         try {
             $scopedBase = [System.IO.Path]::GetFullPath($installBase).TrimEnd('\')
             Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -and $_.CommandLine -like '*mc_agent.py*' -and $_.CommandLine -like "*$scopedBase*" } |
+                Where-Object { $_.CommandLine -and ($_.CommandLine.IndexOf('mc_agent.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($_.CommandLine.IndexOf($scopedBase, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } |
                 ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         } catch {}
         Start-Sleep -Milliseconds 400
@@ -368,7 +372,7 @@ for t in targets:
         if (Test-Path -LiteralPath $repoBak) { Remove-Item -LiteralPath $repoBak -Force -Recurse -ErrorAction SilentlyContinue }
         New-Item -ItemType Directory -Force -Path $repoNew | Out-Null
         Get-ChildItem -LiteralPath $srcPath -Force | Where-Object { $_.Name -ne '.git' } | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination $repoNew -Recurse -Force
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $repoNew $_.Name) -Recurse -Force
         }
         if (-not (Test-Path -LiteralPath (Join-Path $repoNew 'mc_cli.py')) -or -not (Test-Path -LiteralPath (Join-Path $repoNew 'utils\cluster_state.py'))) {
             Remove-Item -LiteralPath $repoNew -Force -Recurse -ErrorAction SilentlyContinue
@@ -423,13 +427,19 @@ for t in targets:
             if (-not (Test-StagedPython $repoLink)) {
                 throw 'Updated files failed Python verification after git pull; rolling back...'
             }
-            $revFull = & git -C $repoLink rev-parse HEAD 2>$null
-            if ($LASTEXITCODE -eq 0 -and $revFull) {
-                [System.IO.File]::WriteAllText((Join-Path $repoLink '.pmw_commit'), "$revFull".Trim(), (New-Object System.Text.UTF8Encoding($false)))
-            }
-            if (-not $commitLabel) {
-                $revOut = & git -C $repoLink rev-parse --short HEAD 2>$null
-                if ($LASTEXITCODE -eq 0 -and $revOut) { $commitLabel = "$revOut".Trim() }
+            $prevPrefRev = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $revFull = & git -C $repoLink rev-parse HEAD 2>$null
+                if ($LASTEXITCODE -eq 0 -and $revFull) {
+                    [System.IO.File]::WriteAllText((Join-Path $repoLink '.pmw_commit'), "$revFull".Trim(), (New-Object System.Text.UTF8Encoding($false)))
+                }
+                if (-not $commitLabel) {
+                    $revOut = & git -C $repoLink rev-parse --short HEAD 2>$null
+                    if ($LASTEXITCODE -eq 0 -and $revOut) { $commitLabel = "$revOut".Trim() }
+                }
+            } finally {
+                $ErrorActionPreference = $prevPrefRev
             }
         } else {
             Invoke-AtomicRepoSwap $stagedSrc

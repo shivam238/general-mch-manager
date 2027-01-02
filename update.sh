@@ -34,6 +34,11 @@ while (( $# > 0 )); do
     esac
 done
 
+if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ || "$BRANCH" == *".."* || "$BRANCH" == -* ]]; then
+    echo "[FAIL] Invalid branch name: $BRANCH" >&2
+    exit 2
+fi
+
 SCRIPT_DIR=""
 if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
     SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
@@ -276,6 +281,9 @@ cleanup() {
         if [[ -f "$REPO_INSTALL/linux/mcserver" ]]; then
             install -m 755 "$REPO_INSTALL/linux/mcserver" "$LOCAL_BIN/mcserver" 2>/dev/null || true
         fi
+        if [[ -f "$REPO_INSTALL/linux/passmyworld-launch.sh" ]]; then
+            install -m 755 "$REPO_INSTALL/linux/passmyworld-launch.sh" "$LOCAL_BIN/passmyworld-launch" 2>/dev/null || true
+        fi
     fi
     rm -rf "$TMP_STAGE" "${REPO_INSTALL}.new" 2>/dev/null || true
     if (( AGENT_STOPPED_FOR_UPDATE == 1 && NO_RESTART == 0 )) && [[ -f "$REPO_INSTALL/mc_cli.py" ]]; then
@@ -286,6 +294,8 @@ cleanup() {
     return "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 extract_archive_to() {
     local arc="$1"
@@ -480,7 +490,7 @@ if (( SAME_DIR == 0 )); then
         rm -rf "${REPO_INSTALL}.bak" 2>/dev/null || true
         cp -a "$REPO_INSTALL" "${REPO_INSTALL}.bak"
         SWAP_PENDING_BACKUP=1
-        if git -C "$REPO_INSTALL" pull --ff-only origin "$BRANCH" 2>/dev/null; then
+        if git -C "$REPO_INSTALL" pull --ff-only -- origin "$BRANCH" 2>/dev/null; then
             if [[ ! -f "$REPO_INSTALL/mc_cli.py" || ! -f "$REPO_INSTALL/mc_agent.py" || ! -f "$REPO_INSTALL/utils/cluster_state.py" ]] || ! verify_staged_python "$REPO_INSTALL"; then
                 echo "[FAIL] Updated files failed Python verification after git pull; rolling back..." >&2
                 exit 1
@@ -491,8 +501,7 @@ if (( SAME_DIR == 0 )); then
             echo "[FAIL] git pull --ff-only failed in $REPO_INSTALL (local changes, diverged commits, or network error)." >&2
             echo "       Refusing to overwrite your .git history or local commits with a GitHub archive." >&2
             echo "       Run 'git -C \"$REPO_INSTALL\" status' to inspect, then retry." >&2
-            rm -rf "$REPO_INSTALL" 2>/dev/null || true
-            mv "${REPO_INSTALL}.bak" "$REPO_INSTALL" 2>/dev/null || true
+            rm -rf "${REPO_INSTALL}.bak" 2>/dev/null || true
             SWAP_PENDING_BACKUP=0
             exit 1
         fi

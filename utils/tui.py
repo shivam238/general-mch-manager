@@ -759,7 +759,8 @@ def print_startup_summary(
             addr_rows.append(f"  {BOLD}Playit.gg:{RESET}         {YELLOW}Not running (start failed){RESET}")
     if "tailscale" in providers and ts_info.get("ipv4"):
         addr_rows.append(f"  {BOLD}Tailscale:{RESET}         {CYAN}{ts_info['ipv4']}:{mc_port}{RESET}")
-        addr_rows.append(f"  {BOLD}Voice Chat (TS):{RESET}   {CYAN}{ts_info['ipv4']}:{vc_port} (UDP){RESET}")
+        if vc_port > 0:
+            addr_rows.append(f"  {BOLD}Voice Chat (TS):{RESET}   {CYAN}{ts_info['ipv4']}:{vc_port} (UDP){RESET}")
     if addrs.get("duckdns"):
         addr_rows.append(f"  {BOLD}Domain (DDNS):{RESET}     {GREEN}{addrs['duckdns']}{RESET}")
     if "azure" in providers and addrs.get("azure"):

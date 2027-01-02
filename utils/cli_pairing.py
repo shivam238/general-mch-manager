@@ -1382,6 +1382,9 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
     if target_id != my_id and target_id not in peers:
         print(f"[FAIL] Unknown peer '{target_id}'. Add or pair them first.", file=sys.stderr)
         return 1
+    if target_id != my_id and not str((peers.get(target_id) or {}).get("public_key") or "").strip():
+        print(f"[FAIL] Cannot transfer ownership to '{target_id}' without a pinned Ed25519 key.", file=sys.stderr)
+        return 1
 
     prev_owner = str(cfg.get("cluster_owner") or "").strip()
     prev_admins = c.normalize_admins_list(cfg.get("admins"))

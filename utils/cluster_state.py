@@ -817,7 +817,7 @@ def _apply_peer_merge(
         pid_clean = str(pid or "").strip()
         if not pid_clean or pid_clean == my_id or pid_clean in revoked or not isinstance(meta, dict):
             continue
-        port = int(meta.get("port") or target_cfg.get("agent_port") or DEFAULT_AGENT_PORT)
+        port = _safe_int(meta.get("port"), _safe_int(target_cfg.get("agent_port"), DEFAULT_AGENT_PORT))
         name = str(meta.get("name") or pid_clean).strip() or pid_clean
         raw_eps = meta.get("endpoints") if isinstance(meta.get("endpoints"), list) else []
         eps: list[str] = []
@@ -853,7 +853,7 @@ def _apply_peer_merge(
         if (
             existing.get("name") != name
             or list(existing.get("endpoints") or []) != merged_eps
-            or int(existing.get("port") or port) != port
+            or _safe_int(existing.get("port"), port) != port
             or pin_pk
         ):
             existing["name"] = name

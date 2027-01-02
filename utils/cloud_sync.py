@@ -223,13 +223,18 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
     remote_owner = str(state.get("cluster_owner") or "").strip() or (remote_admins[0] if remote_admins else "")
     has_remote_perms = isinstance(state.get("member_permissions"), dict)
     remote_perms = normalize_member_permissions(state.get("member_permissions")) if has_remote_perms else {}
+    has_remote_revoked = isinstance(state.get("revoked_peers"), list)
+    remote_revoked = sorted({str(x).strip() for x in (state.get("revoked_peers") or []) if str(x).strip()}) if has_remote_revoked else []
     cur_admins = normalize_admins_list(cfg.get("admins"))
     cur_owner = str(cfg.get("cluster_owner") or "").strip()
     cur_perms = normalize_member_permissions(cfg.get("member_permissions"))
+    cur_revoked = sorted({str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()})
+    merged_revoked = sorted(set(cur_revoked) | set(remote_revoked))
     need_save = (
         (remote_admins and remote_admins != cur_admins)
         or (remote_owner and remote_owner != cur_owner)
         or (has_remote_perms and remote_perms != cur_perms)
+        or (has_remote_revoked and merged_revoked != cur_revoked)
     )
     if need_save:
         try:
@@ -244,6 +249,16 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
             if has_remote_perms and remote_perms != normalize_member_permissions(cur.get("member_permissions")):
                 cur["member_permissions"] = remote_perms
                 changed = True
+            disk_revoked = {str(x).strip() for x in (cur.get("revoked_peers") or []) if str(x).strip()}
+            new_revoked = sorted(disk_revoked | set(remote_revoked))
+            if has_remote_revoked and new_revoked != sorted(disk_revoked):
+                cur["revoked_peers"] = new_revoked
+                rev_set = set(new_revoked)
+                if isinstance(cur.get("peers"), dict):
+                    cur["peers"] = {k: v for k, v in cur["peers"].items() if str(k).strip() not in rev_set}
+                if isinstance(cur.get("admins"), list):
+                    cur["admins"] = [a for a in normalize_admins_list(cur.get("admins")) if a not in rev_set]
+                changed = True
             if changed:
                 save_cluster_config(cur)
             if remote_admins:
@@ -252,6 +267,13 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
                 cfg["cluster_owner"] = remote_owner
             if has_remote_perms:
                 cfg["member_permissions"] = remote_perms
+            if has_remote_revoked:
+                cfg["revoked_peers"] = new_revoked
+                rev_set = set(new_revoked)
+                if isinstance(cfg.get("peers"), dict):
+                    cfg["peers"] = {k: v for k, v in cfg["peers"].items() if str(k).strip() not in rev_set}
+                if isinstance(cfg.get("admins"), list):
+                    cfg["admins"] = [a for a in normalize_admins_list(cfg.get("admins")) if a not in rev_set]
         except Exception:
             pass
 

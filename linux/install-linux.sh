@@ -327,12 +327,16 @@ fi
 
 # 8. Install & start systemd --user service (with fallback)
 PY_BIN_SD="$(command -v python3)"
+REPO_WD_ESC="${REPO_INSTALL//\\/\\\\}"
+REPO_WD_ESC="${REPO_WD_ESC//%/%%}"
 REPO_SD_ESC="${REPO_INSTALL//\\/\\\\}"
 REPO_SD_ESC="${REPO_SD_ESC//\"/\\\"}"
 REPO_SD_ESC="${REPO_SD_ESC//%/%%}"
+REPO_SD_ESC="${REPO_SD_ESC//$/\$\$}"
 PY_SD_ESC="${PY_BIN_SD//\\/\\\\}"
 PY_SD_ESC="${PY_SD_ESC//\"/\\\"}"
 PY_SD_ESC="${PY_SD_ESC//%/%%}"
+PY_SD_ESC="${PY_SD_ESC//$/\$\$}"
 cat > "$SYSTEMD_USER_DIR/mc-host-agent.service" <<EOF
 [Unit]
 Description=passmyworld-cli Multi-Host Minecraft Peer & Sync Agent
@@ -340,7 +344,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${REPO_INSTALL//%/%%}
+WorkingDirectory=$REPO_WD_ESC
 Environment="PYTHONPATH=$REPO_SD_ESC"
 ExecStart="$PY_SD_ESC" "$REPO_SD_ESC/mc_agent.py"
 Restart=on-failure

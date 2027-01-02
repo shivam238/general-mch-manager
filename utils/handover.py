@@ -545,7 +545,7 @@ def handle_handover_commit(cfg: dict[str, Any], req_body: dict[str, Any]) -> tup
                 cluster_id=str(cfg.get("cluster_id") or ""),
                 from_owner_id=str(cfg["node_id"]),
                 to_owner_id=new_owner_id,
-                manifest_sha256=manifest_sha,
+                manifest_sha256=manifest_sha or str(own.get("last_manifest_sha256") or "").strip().lower(),
                 transfer_id=transfer_id,
             )
             next_own["last_transfer_grant"] = transfer_grant
@@ -1654,7 +1654,7 @@ def abort_stuck_handover(
                 return True, "No active or interrupted handover on this host.", own
             if not force:
                 if cloud_configured(cfg):
-                    ok_cs, msg_cs, cstate = fetch_cloud_state(cfg, timeout=5.0)
+                    ok_cs, msg_cs, cstate = fetch_cloud_state(cfg)
                     if not ok_cs:
                         return (
                             False,

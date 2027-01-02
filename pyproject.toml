@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "passmyworld-cli"
-version = "1.2.6"
+version = "1.3.0"
 description = "PassMyWorld CLI - Cross-platform multi-host Minecraft Java Edition hosting manager"
 dependencies = [
     "requests",

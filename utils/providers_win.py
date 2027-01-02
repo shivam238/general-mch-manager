@@ -870,9 +870,9 @@ class WindowsProviderManager:
             if ok:
                 active.append("tailscale")
                 mc_port = int(cfg.get("mc_port") or 25565)
-                vc_port = int(cfg.get("voicechat_port") or 24454)
+                vc_port = 0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)
                 addresses["tailscale"] = f"{ts['ipv4']}:{mc_port}"
-                if is_port_listening_udp(vc_port):
+                if vc_port > 0 and is_port_listening_udp(vc_port):
                     addresses["voicechat_tailscale"] = f"{ts['ipv4']}:{vc_port} (UDP)"
 
         if want_relay:
@@ -901,7 +901,7 @@ class WindowsProviderManager:
     def status_snapshot(self, cfg: dict[str, Any]) -> dict[str, Any]:
         ts = collect_tailscale_info()
         mc_port = int(cfg.get("mc_port") or 25565)
-        vc_port = int(cfg.get("voicechat_port") or 24454)
+        vc_port = 0 if str(cfg.get("voicechat_port")) == "0" else int(cfg.get("voicechat_port") or 24454)
         with self._lock:
             pl_proc = self.playit_proc
             pl_addr = self.playit_address
@@ -919,6 +919,6 @@ class WindowsProviderManager:
                 "tcp_mc": mc_port,
                 "tcp_listening": is_port_listening_tcp(mc_port, server_dir=cfg.get("server_dir")),
                 "udp_voicechat": vc_port,
-                "udp_listening": is_port_listening_udp(vc_port),
+                "udp_listening": (vc_port > 0 and is_port_listening_udp(vc_port)),
             },
         }

@@ -127,7 +127,7 @@ def _prompt_yes_no(label: str, default_yes: bool = False) -> bool:
 
 def _validate_ram_spec(raw: str) -> str:
     s = str(raw or "").strip().upper()
-    if re.fullmatch(r"\d+[GMK]", s):
+    if re.fullmatch(r"\d+[GMK]", s) and _ram_to_kb(s) > 0:
         return s
     return ""
 
@@ -456,6 +456,7 @@ def run_setup_wizard(
     ensure_agent_cb=None,
     profile: str = "",
     new_profile: bool = False,
+    _rollback_ctx: dict[str, Any] | None = None,
 ) -> int:
     global _PROMPT_COUNTER
     _PROMPT_COUNTER = 0
@@ -488,14 +489,15 @@ def run_setup_wizard(
     )
     prev_env_prof = os.environ.get("MC_SERVER_PROFILE")
     prev_active_prof = get_active_profile_name()
+    rollback_ctx: dict[str, Any] = {"prev_active_prof": prev_active_prof}
     rc = 1
     try:
-        rc = _run_setup_wizard_impl(**call_kwargs, non_interactive=non_interactive)
+        rc = _run_setup_wizard_impl(**call_kwargs, non_interactive=non_interactive, _rollback_ctx=rollback_ctx)
         return rc
     except EOFError:
         if not non_interactive and _PROMPT_COUNTER <= 1:
             print("[INFO] No interactive input available (EOF); running setup with non-interactive defaults.")
-            rc = _run_setup_wizard_impl(**call_kwargs, non_interactive=True)
+            rc = _run_setup_wizard_impl(**call_kwargs, non_interactive=True, _rollback_ctx=rollback_ctx)
             return rc
         print(
             "[FAIL] Setup aborted: stdin reached EOF (no interactive terminal attached). "
@@ -510,10 +512,11 @@ def run_setup_wizard(
             else:
                 os.environ["MC_SERVER_PROFILE"] = prev_env_prof
             try:
+                restore_prof = str(rollback_ctx.get("prev_active_prof") or "")
                 cur_active = get_active_profile_name()
-                if cur_active != prev_active_prof:
-                    if prev_active_prof:
-                        set_active_profile_name(prev_active_prof)
+                if cur_active != restore_prof:
+                    if restore_prof:
+                        set_active_profile_name(restore_prof)
                     else:
                         ap_path = get_base_state_dir() / "active_profile.txt"
                         if ap_path.is_file():
@@ -550,6 +553,7 @@ def _run_setup_wizard_impl(
     ensure_agent_cb=None,
     profile: str = "",
     new_profile: bool = False,
+    _rollback_ctx: dict[str, Any] | None = None,
 ) -> int:
     if not non_interactive:
         _print_env_banner()
@@ -567,13 +571,19 @@ def _run_setup_wizard_impl(
             idx += 1
         return cand
 
+    def _migrate_legacy_tracked() -> str | None:
+        mig_slug = migrate_legacy_root_profile()
+        if mig_slug and _rollback_ctx is not None and not _rollback_ctx.get("prev_active_prof"):
+            _rollback_ctx["prev_active_prof"] = mig_slug
+        return mig_slug
+
     if explicit_prof:
-        migrate_legacy_root_profile()
+        _migrate_legacy_tracked()
         is_new_profile = (find_profile(explicit_prof) is None)
         slug = set_active_profile_name(explicit_prof)
         os.environ["MC_SERVER_PROFILE"] = slug
     elif is_new_profile and existing_profiles:
-        migrate_legacy_root_profile()
+        _migrate_legacy_tracked()
         cand_name = cluster_name or ("new-smp" if non_interactive else _prompt("New server profile name (e.g. skyblock, modded)", "second-smp"))
         slug = set_active_profile_name(_unique_new_slug(cand_name))
         os.environ["MC_SERVER_PROFILE"] = slug
@@ -584,7 +594,7 @@ def _run_setup_wizard_impl(
         print("  [2] Add as a NEW server profile (keep existing server(s) untouched)")
         p_ch = _prompt("Select [1/2]", "1")
         if p_ch == "2":
-            migrate_legacy_root_profile()
+            _migrate_legacy_tracked()
             is_new_profile = True
             cand_name = cluster_name or _prompt("New profile name (e.g. skyblock, pixelmon)", "second-smp")
             slug = set_active_profile_name(_unique_new_slug(cand_name))
@@ -602,6 +612,7 @@ def _run_setup_wizard_impl(
         cfg["agent_port"] = allocate_next_agent_port()
         cfg["profile_name"] = get_active_profile_name() or _slugify_profile(cluster_name or "second-smp")
 
+    role = str(role or "").strip().lower()
     if not role:
         if non_interactive:
             role = "join" if invite_token else "host"
@@ -611,6 +622,9 @@ def _run_setup_wizard_impl(
             print("  [2] Join an EXISTING friend's cluster (Paste Invite Token)")
             ch = _prompt("Select [1/2]", "1")
             role = "join" if ch == "2" else "host"
+    elif role not in ("host", "join"):
+        print(f"[FAIL] Invalid --role '{role}'. Expected 'host' or 'join'.", file=sys.stderr)
+        return 1
 
     default_user = getpass.getuser() or socket.gethostname()
 
@@ -632,7 +646,7 @@ def _run_setup_wizard_impl(
         if (not explicit_prof) and (not is_new_profile) and existing_profiles:
             cur_cid = str(cfg.get("cluster_id") or "")
             if cfg.get("enabled") and cur_cid and cur_cid != cid:
-                migrate_legacy_root_profile()
+                _migrate_legacy_tracked()
                 new_slug = set_active_profile_name(_unique_new_slug(cid))
                 os.environ["MC_SERVER_PROFILE"] = new_slug
                 cfg = load_cluster_config()
@@ -912,7 +926,7 @@ def _run_setup_wizard_impl(
     if (not explicit_prof) and (not is_new_profile) and existing_profiles:
         cur_cid = str(cfg.get("cluster_id") or "")
         if cfg.get("enabled") and cur_cid and cur_cid != cid:
-            migrate_legacy_root_profile()
+            _migrate_legacy_tracked()
             new_slug = set_active_profile_name(_unique_new_slug(cid))
             os.environ["MC_SERVER_PROFILE"] = new_slug
             old_name, old_id = cfg.get("node_name"), cfg.get("node_id")

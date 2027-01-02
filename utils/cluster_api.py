@@ -1128,7 +1128,11 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 return True
             with cluster_mutex(timeout_seconds=10.0):
                 cur_cfg = load_cluster_config()
-                ok_ed, msg_ed = _verify_sender_identity_ed25519(handler, "POST", path, body_bytes, cur_cfg, leaving_id)
+                from utils.cluster_state import effective_cluster_owner, normalize_admins_list
+                req_pinned = bool(effective_cluster_owner(cur_cfg) or normalize_admins_list(cur_cfg.get("admins")))
+                ok_ed, msg_ed = _verify_sender_identity_ed25519(
+                    handler, "POST", path, body_bytes, cur_cfg, leaving_id, require_pinned=req_pinned
+                )
                 if not ok_ed:
                     _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
                     return True
@@ -1136,13 +1140,9 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 existed = leaving_id in peers
                 peers.pop(leaving_id, None)
                 cur_cfg["peers"] = peers
-                from utils.cluster_state import effective_cluster_owner, normalize_admins_list
                 if leaving_id != effective_cluster_owner(cur_cfg):
                     cur_admins = [a for a in normalize_admins_list(cur_cfg.get("admins")) if a != leaving_id]
                     cur_cfg["admins"] = cur_admins
-                    mp = dict(cur_cfg.get("member_permissions") or {})
-                    mp.pop(leaving_id, None)
-                    cur_cfg["member_permissions"] = mp
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "removed": leaving_id, "existed": existed})
             return True

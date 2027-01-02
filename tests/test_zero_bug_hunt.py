@@ -190,7 +190,8 @@ def test_zbh_007_008_034_s3_client_fixes(tmp_path: Path):
         text = ""
 
     class _FakeSess:
-        def put(self, _url, data=b"", headers=None, timeout=120.0):
+        def put(self, _url, data=b"", headers=None, timeout=120.0, **kwargs):
+            assert kwargs.get("allow_redirects") is False
             seen_put_hdrs.update(headers or {})
             return _FakeResp()
 
@@ -1840,3 +1841,302 @@ console.log("ZBH_078_OK");
 """
     res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
     assert res.returncode == 0 and "ZBH_078_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_zbh_082_to_095_extreme_qa_wave(tmp_path: Path, monkeypatch):
+    """Regression tests for Wave 1 Extreme QA findings (ZBH-082 through ZBH-095)."""
+    import hashlib
+    import inspect
+    import json
+    import shutil
+    import subprocess
+    import time
+    from pathlib import Path
+    from types import SimpleNamespace
+    import mc_cli
+    import setup_wizard
+    from utils import (
+        cli_cluster,
+        cli_lifecycle,
+        cli_pairing,
+        cloud_sync,
+        cluster_api,
+        cluster_state,
+        ed25519,
+        handover,
+        providers_win,
+        s3_client,
+        tui,
+        wake_proxy,
+    )
+
+    # ZBH-082: abort_stuck_handover calls fetch_cloud_state(cfg) without invalid timeout kwarg
+    state_dir_82 = tmp_path / "state82"
+    state_dir_82.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(state_dir_82))
+    cfg_82 = {
+        "enabled": True,
+        "cluster_id": "c82",
+        "node_id": "host-a",
+        "node_name": "Host A",
+        "server_dir": str(tmp_path / "srv82"),
+        "backups_dir": str(tmp_path / "bkp82"),
+        "cloud_coordinator_url": "https://worker.example.com",
+        "cloud_blob_sas_url": "https://acct.blob.core.windows.net/mc?sv=2023-11-03",
+        "cluster_secret": "s" * 32,
+        "peers": {},
+    }
+    cluster_state.save_cluster_config(cfg_82)
+    cluster_state.save_ownership({
+        "cluster_id": "c82",
+        "epoch": 2,
+        "owner_id": "host-a",
+        "owner_name": "Host A",
+        "mc_state": "stopped",
+        "transfer_state": "preparing",
+        "pending_new_owner": "",
+    })
+    called_82 = []
+    def _fake_fetch_82(c):
+        called_82.append(True)
+        return True, "OK", {"owner_id": "host-a", "epoch": 2, "mc_state": "stopped", "sync_state": "synced"}
+    monkeypatch.setattr(cloud_sync, "fetch_cloud_state", _fake_fetch_82)
+    ok_82, msg_82, own_82 = handover.abort_stuck_handover(cfg_82)
+    assert ok_82 is True and called_82 == [True], (ok_82, msg_82)
+    assert own_82["transfer_state"] == "idle"
+
+    # ZBH-083: Wake-on-Join & Idle Auto-Off spawn with MC_CLUSTER_STATE_DIR and clear MC_SERVER_PROFILE
+    captured_envs: list[dict] = []
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            self.pid = 12345
+    with monkeypatch.context() as mp:
+        mp.setenv("MC_SERVER_PROFILE", "wrong-prof")
+        mp.setenv("MC_BASE_STATE_DIR", str(tmp_path / "base83"))
+        mp.setenv("MC_AGENT_PINNED_PROFILE", "wrong-pinned")
+        expected_83 = str(cluster_state.get_cluster_state_dir().resolve())
+        mp.setattr(wake_proxy.subprocess, "Popen", _FakePopen)
+        ok_ws, _ = wake_proxy._default_spawn_wake_start({"profile_name": "p83"}, "crossplay")
+        ok_is, _ = wake_proxy._default_spawn_idle_stop({"profile_name": "p83"})
+    assert ok_ws and ok_is and len(captured_envs) == 2
+    for env_d in captured_envs:
+        assert env_d.get("MC_CLUSTER_STATE_DIR") == expected_83
+        assert "MC_SERVER_PROFILE" not in env_d
+        assert "MC_BASE_STATE_DIR" not in env_d
+        assert "MC_AGENT_PINNED_PROFILE" not in env_d
+
+    # ZBH-084: P2P peer-leave preserves member_permissions on self-leave & requires pinned Ed25519
+    import io
+    state_dir_84 = tmp_path / "state84"
+    state_dir_84.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(state_dir_84))
+    sk_bob, pk_bob = ed25519.generate_keypair()
+    pk_bob_b64 = ed25519.b64u_encode(pk_bob)
+    sec_84 = "s" * 40
+    cfg_84 = {
+        "enabled": True,
+        "cluster_id": "c84",
+        "node_id": "owner",
+        "node_name": "Owner",
+        "cluster_secret": sec_84,
+        "cluster_owner": "owner",
+        "admins": ["owner"],
+        "member_permissions": {"bob": {"can_host": False}},
+        "peers": {"bob": {"name": "Bob", "endpoints": ["100.1.1.2:7842"], "public_key": pk_bob_b64}},
+        "server_dir": str(tmp_path / "srv84"),
+        "backups_dir": str(tmp_path / "bkp84"),
+    }
+    cluster_state.save_cluster_config(cfg_84)
+    sent_84: list[tuple[int, dict]] = []
+    monkeypatch.setattr(cluster_api, "_send_json", lambda _h, obj, code=200: sent_84.append((code, obj)))
+    # 1) Unpinned member must be rejected when cluster roles are active
+    body_carol = json.dumps({"node_id": "carol"}).encode("utf-8")
+    hdr_carol = cluster_state.sign_cluster_headers(sec_84, "POST", "/v1/cluster/peer-leave", body_carol, sender_id="carol")
+    hdr_carol["Content-Length"] = str(len(body_carol))
+    h_unpinned = SimpleNamespace(headers=hdr_carol, rfile=io.BytesIO(body_carol))
+    cluster_api.handle_cluster_post(h_unpinned, "/v1/cluster/peer-leave", None)
+    assert sent_84[-1][0] == 403, sent_84[-1]
+    # 2) Valid signed self-leave by bob preserves member_permissions["bob"]
+    body_84 = json.dumps({"node_id": "bob"}).encode("utf-8")
+    hdr_bob = cluster_state.sign_cluster_headers(sec_84, "POST", "/v1/cluster/peer-leave", body_84, sender_id="bob", ed25519_seed=sk_bob)
+    hdr_bob["Content-Length"] = str(len(body_84))
+    h_bob = SimpleNamespace(headers=hdr_bob, rfile=io.BytesIO(body_84))
+    cluster_api.handle_cluster_post(h_bob, "/v1/cluster/peer-leave", None)
+    assert sent_84[-1][0] == 200 and sent_84[-1][1]["ok"] is True, sent_84[-1]
+    after_84 = cluster_state.load_cluster_config()
+    assert "bob" not in after_84["peers"]
+    assert after_84["member_permissions"].get("bob", {}).get("can_host") is False
+
+    # ZBH-085 & ZBH-094 (worker.js): commit-transfer rejects empty manifest_sha256 grant; transfer-owner rejects revoked; register-peer keeps admins when owner set
+    node = shutil.which("node")
+    if node:
+        sk_a, pk_a = ed25519.generate_keypair()
+        sk_b, pk_b = ed25519.generate_keypair()
+        pk_a_b64 = ed25519.b64u_encode(pk_a)
+        pk_b_b64 = ed25519.b64u_encode(pk_b)
+
+        def _sh(nid: str, seed: bytes, pub: str, action: str, bbytes: bytes, nonce: str) -> dict[str, str]:
+            ts = str(int(time.time()))
+            bh = hashlib.sha256(bbytes).hexdigest()
+            canon = f"{ts}\n{nonce}\n{nid}\nPOST\n{action}\n{bh}".encode("utf-8")
+            return {
+                "Content-Type": "application/json",
+                "X-MC-Node-Id": nid,
+                "X-MC-Node-Ts": ts,
+                "X-MC-Node-Nonce": nonce,
+                "X-MC-Node-PubKey": pub,
+                "X-MC-Node-Sig": ed25519.b64u_encode(ed25519.sign(seed, canon)),
+            }
+
+        tg_empty = ed25519.sign_transfer_grant(
+            sk_a, cluster_id="c85", from_owner_id="alice", to_owner_id="bob", manifest_sha256="", transfer_id="tid-85"
+        )
+        m_hex = "a" * 64
+        b_reg_a = json.dumps({"node_id": "alice", "node_name": "Alice", "endpoints": ["100.1.1.1:7842"], "public_key": pk_a_b64, "admins": ["alice"]}).encode()
+        b_reg_b = json.dumps({"node_id": "bob", "node_name": "Bob", "endpoints": ["100.1.1.2:7842"], "public_key": pk_b_b64}).encode()
+        b_acq_a = json.dumps({"requester_id": "alice", "requester_name": "Alice"}).encode()
+        b_stop_a = json.dumps({"node_id": "alice"}).encode()
+        b_ct_b = json.dumps({"new_owner_id": "bob", "new_owner_name": "Bob", "manifest_sha256": m_hex, "transfer_grant": tg_empty}).encode()
+        b_kick_b = json.dumps({"node_id": "bob", "requester_id": "alice"}).encode()
+        b_to_b = json.dumps({"requester_id": "alice", "new_owner": "bob"}).encode()
+        tc = json.dumps({
+            "b_reg_a": b_reg_a.decode(), "h_reg_a": _sh("alice", sk_a, pk_a_b64, "register-peer", b_reg_a, "n85-1"),
+            "b_reg_b": b_reg_b.decode(), "h_reg_b": _sh("alice", sk_a, pk_a_b64, "register-peer", b_reg_b, "n85-2"),
+            "b_acq_a": b_acq_a.decode(), "h_acq_a": _sh("alice", sk_a, pk_a_b64, "acquire", b_acq_a, "n85-3"),
+            "b_stop_a": b_stop_a.decode(), "h_stop_a": _sh("alice", sk_a, pk_a_b64, "mark-stopped", b_stop_a, "n85-4"),
+            "b_ct_b": b_ct_b.decode(), "h_ct_b": _sh("bob", sk_b, pk_b_b64, "commit-transfer", b_ct_b, "n85-5"),
+            "b_kick_b": b_kick_b.decode(), "h_kick_b": _sh("alice", sk_a, pk_a_b64, "remove-peer", b_kick_b, "n85-6"),
+            "b_to_b": b_to_b.decode(), "h_to_b": _sh("alice", sk_a, pk_a_b64, "transfer-owner", b_to_b, "n85-7"),
+        })
+        js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const {{ ClusterLockDO }} = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{ sql: {{ exec: (sql, ...args) => {{
+    if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+    if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+    if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+    if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+    return {{ toArray: () => [] }};
+  }} }} }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function post(action, body, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/c85/" + action, {{ method: "POST", body, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+let r;
+r = await post("register-peer", tc.b_reg_a, tc.h_reg_a); if (r.status !== 200) throw new Error("reg a");
+r = await post("register-peer", tc.b_reg_b, tc.h_reg_b); if (r.status !== 200) throw new Error("reg b");
+r = await post("acquire", tc.b_acq_a, tc.h_acq_a); if (r.status !== 200) throw new Error("acq a");
+r = await post("mark-stopped", tc.b_stop_a, tc.h_stop_a); if (r.status !== 200) throw new Error("stop a");
+r = await post("commit-transfer", tc.b_ct_b, tc.h_ct_b);
+if (r.status !== 403 || !String(r.data.msg).includes("mismatch")) throw new Error("ZBH-085 expected 403 mismatch, got " + JSON.stringify(r));
+r = await post("remove-peer", tc.b_kick_b, tc.h_kick_b); if (r.status !== 200) throw new Error("kick b");
+r = await post("transfer-owner", tc.b_to_b, tc.h_to_b);
+if (r.status !== 403 || !String(r.data.msg).includes("revoked")) throw new Error("ZBH-094 expected 403 revoked, got " + JSON.stringify(r));
+console.log("ZBH_085_094_OK");
+"""
+        res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        assert res.returncode == 0 and "ZBH_085_094_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+    # ZBH-086 & ZBH-087 & ZBH-089 & ZBH-095: script integrity & encoding checks
+    ps1_bytes = Path("windows/install-windows.ps1").read_bytes()
+    assert ps1_bytes.startswith(b"\xef\xbb\xbf") and b"\r\n" in ps1_bytes
+    ps1_txt = ps1_bytes.decode("utf-8-sig")
+    assert "function Write-Err(" in ps1_txt
+    assert "$localPlayitTmp" in ps1_txt
+
+    cmd_bytes = Path("windows/passmyworld-launch.cmd").read_bytes()
+    assert b"\r\n" in cmd_bytes and b"\n" not in cmd_bytes.replace(b"\r\n", b"")
+    cmd_txt = cmd_bytes.decode("utf-8")
+    assert 'tokens=3" %%V in' in cmd_txt and 'delims=\\""' not in cmd_txt
+
+    up_bat = Path("update.bat").read_bytes().decode("utf-8")
+    assert up_bat.index("Invalid branch name:") < up_bat.index("git -C $scriptDir pull")
+    assert "git -C $scriptDir pull --ff-only -- origin $branch" in up_bat
+    assert "Join-Path $repoNew $_.Name" in up_bat
+    assert "IndexOf('mc_agent.py'" in up_bat
+
+    up_sh = Path("update.sh").read_text(encoding="utf-8")
+    assert "Invalid branch name:" in up_sh
+    assert "pull --ff-only -- origin" in up_sh
+    assert "trap 'exit 130' INT" in up_sh
+    assert "passmyworld-launch.sh" in up_sh.split("cleanup()")[1].split("trap cleanup EXIT")[0]
+
+    inst_sh = Path("linux/install-linux.sh").read_text(encoding="utf-8")
+    assert 'REPO_SD_ESC="${REPO_SD_ESC//$/\\$\\$}"' in inst_sh
+    assert 'WorkingDirectory=$REPO_WD_ESC' in inst_sh
+
+    # ZBH-088: setup_wizard rejects 0G/0M/0K RAM, invalid --role, and preserves migrated active_profile.txt
+    assert setup_wizard._validate_ram_spec("0G") == ""
+    assert setup_wizard._validate_ram_spec("0M") == ""
+    assert setup_wizard._validate_ram_spec("0K") == ""
+    assert setup_wizard._validate_ram_spec("4G") == "4G"
+    assert setup_wizard._run_setup_wizard_impl(role="banana", non_interactive=True) == 1
+
+    base_88 = tmp_path / "base88"
+    base_88.mkdir()
+    monkeypatch.delenv("MC_CLUSTER_STATE_DIR", raising=False)
+    monkeypatch.setenv("MC_BASE_STATE_DIR", str(base_88))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    (base_88 / "cluster_config.json").write_text(json.dumps({
+        "enabled": True, "cluster_id": "legacy-smp", "node_id": "a", "node_name": "A"
+    }), encoding="utf-8")
+    assert setup_wizard.run_setup_wizard(role="join", invite_token="INVALID", profile="second", non_interactive=True) == 1
+    assert cluster_state.get_active_profile_name() == "legacy-smp"
+
+    # ZBH-090: cmd_win_on finally does not call release_cloud_reservation unconditionally
+    assert "release_cloud_reservation" not in inspect.getsource(cli_lifecycle.cmd_win_on).split("finally:")[-1]
+    assert "_rollback_failed_cloud_start" in inspect.getsource(cli_cluster.cmd_pre_start)
+
+    # ZBH-091: _sync_peers_from_cloud_state merges revoked_peers and prunes peers/admins
+    st_91 = tmp_path / "state91"
+    st_91.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_91))
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg_91 = {
+        "enabled": True,
+        "cluster_id": "c91",
+        "node_id": "owner",
+        "cluster_owner": "owner",
+        "admins": ["owner", "mallory"],
+        "peers": {"mallory": {"name": "Mallory", "endpoints": ["100.1.1.9:7842"]}},
+        "revoked_peers": [],
+    }
+    cluster_state.save_cluster_config(cfg_91)
+    cloud_sync._sync_peers_from_cloud_state(cfg_91, {"revoked_peers": ["mallory"]})
+    disk_91 = cluster_state.load_cluster_config()
+    assert "mallory" in disk_91["revoked_peers"]
+    assert "mallory" not in disk_91["peers"]
+    assert "mallory" not in disk_91["admins"]
+
+    # ZBH-092: voicechat_port: 0 respected as disabled
+    pm = providers_win.WindowsProviderManager()
+    monkeypatch.setattr(providers_win, "collect_tailscale_info", lambda: {"ipv4": "100.64.0.1"})
+    monkeypatch.setattr(providers_win, "is_port_listening_tcp", lambda *a, **k: False)
+    monkeypatch.setattr(providers_win, "is_port_listening_udp", lambda p: (_ for _ in ()).throw(AssertionError(f"should not probe UDP {p}")))
+    snap = pm.status_snapshot({"mc_port": 25565, "voicechat_port": 0})
+    assert snap["ports"]["udp_voicechat"] == 0 and snap["ports"]["udp_listening"] is False
+
+    # ZBH-093: merge_remote_peers uses _safe_int on malformed port
+    cfg_93 = {"node_id": "owner", "agent_port": 7842, "peers": {}}
+    assert cluster_state._apply_peer_merge(cfg_93, {"bob": {"name": "Bob", "port": "bad-port", "endpoints": ["100.1.1.2"]}}) is True
+    assert cfg_93["peers"]["bob"]["port"] == 7842
+
+    # ZBH-094: s3_client sets allow_redirects=False on every sess.* call & cmd_owner rejects unpinned target
+    s3_src = inspect.getsource(s3_client)
+    assert s3_src.count("allow_redirects=False") >= 8
+    cfg_94 = {
+        "enabled": True, "cluster_id": "c94", "node_id": "owner", "cluster_owner": "owner",
+        "admins": ["owner"], "peers": {"bob": {"name": "Bob", "endpoints": ["100.1.1.2:7842"]}},
+    }
+    monkeypatch.setattr(mc_cli, "cloud_configured", lambda _c: False)
+    assert cli_pairing.cmd_owner(cfg_94, ["transfer", "bob"]) == 1
