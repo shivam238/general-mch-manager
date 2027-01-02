@@ -1,12 +1,26 @@
 #!/usr/bin/env bash
-printf '\033]0;PassMyWorld\007' 2>/dev/null || true
 LOCAL_BIN="${MCH_LOCAL_BIN:-$HOME/.local/bin}"
 SHARE_BASE="${XDG_DATA_HOME:-$HOME/.local/share}/mc-host-manager"
 REPO_INSTALL="$SHARE_BASE/repo"
 MC="$LOCAL_BIN/mcserver"
 
+_pmw_get_title() {
+    local ver=""
+    if [[ -f "$REPO_INSTALL/pyproject.toml" ]]; then
+        ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([0-9A-Za-z._+-]*\)".*/\1/p' "$REPO_INSTALL/pyproject.toml" | head -n 1)"
+    fi
+    if [[ -n "$ver" ]]; then
+        printf 'PassMyWorld v%s' "$ver"
+    else
+        printf 'PassMyWorld'
+    fi
+}
+
+PMW_TITLE="$(_pmw_get_title)"
+printf '\033]0;%s\007' "$PMW_TITLE" 2>/dev/null || true
+
 if [[ -x "$MC" ]]; then
-    [[ -t 1 ]] && printf '\r\033[K\033[2mPassMyWorld: checking for updates...\033[0m'
+    [[ -t 1 ]] && printf '\r\033[K\033[2m%s: checking for updates...\033[0m' "$PMW_TITLE"
     set +e
     if command -v timeout >/dev/null 2>&1; then
         out="$(timeout 3 "$MC" launch-check 2>/dev/null)"
@@ -32,6 +46,8 @@ if [[ -x "$MC" ]]; then
                     if [[ -n "$remote_sha" ]]; then
                         "$MC" launch-check --record "$remote_sha" >/dev/null 2>&1 || true
                     fi
+                    PMW_TITLE="$(_pmw_get_title)"
+                    printf '\033]0;%s\007' "$PMW_TITLE" 2>/dev/null || true
                 fi
                 rm -f "$tmp_upd" 2>/dev/null || true
             fi
@@ -54,13 +70,13 @@ if [[ -n "$tmp_rc" ]]; then
 rm -f "${PMW_TMP_RC:-}" 2>/dev/null || true
 [[ -f /etc/bashrc ]] && source /etc/bashrc
 [[ -f "$HOME/.bashrc" ]] && source "$HOME/.bashrc"
-_pmw_title() { printf '\033]0;PassMyWorld\007'; }
+_pmw_title() { printf '\033]0;%s\007' "${PMW_TITLE:-PassMyWorld}"; }
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
     PROMPT_COMMAND+=(_pmw_title)
 else
     PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_pmw_title"
 fi
 PMWEOF
-    exec env PMW_TMP_RC="$tmp_rc" bash --rcfile "$tmp_rc" -i
+    exec env PMW_TMP_RC="$tmp_rc" PMW_TITLE="$PMW_TITLE" bash --rcfile "$tmp_rc" -i
 fi
 exec bash
