@@ -338,6 +338,9 @@ def _extract_server_override(args: list[str]) -> tuple[str, list[str], str]:
     i = 0
     while i < len(args):
         a = args[i]
+        if a == "--":
+            cleaned.extend(args[i:])
+            break
         if a in ("--server", "--profile", "-s"):
             if i + 1 >= len(args) or not args[i + 1].strip():
                 return "", [], f"Missing profile name after '{a}'."
@@ -436,7 +439,10 @@ def _maybe_resolve_moved_server_dir(cfg: dict[str, Any]) -> dict[str, Any]:
     if _agent_alive(updated):
         try:
             _local_post(updated, "/v1/local/agent-shutdown", timeout=5.0)
-            time.sleep(0.3)
+            for _ in range(50):
+                if not _agent_alive(updated):
+                    break
+                time.sleep(0.1)
             ensure_local_agent(updated)
         except Exception:
             pass

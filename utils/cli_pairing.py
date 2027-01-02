@@ -355,6 +355,17 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
 
     token_cid = str(payload.get("cluster_id") or cfg["cluster_id"])
     existing_profs = c.list_server_profiles()
+    from utils.cluster_state import cluster_config_path as _cfg_path_fn, cluster_ownership_path as _own_path_fn, get_base_state_dir as _base_dir_fn, get_cluster_state_dir as _state_dir_fn, _slugify_profile as _slug_prof_fn
+    prev_env_prof = os.environ.get("MC_SERVER_PROFILE")
+    prev_active_prof = c.get_active_profile_name()
+    prev_cfg_snapshot = dict(cfg)
+    prev_cfg_path = _cfg_path_fn()
+    prev_own_path = _own_path_fn()
+    prev_cfg_existed = prev_cfg_path.is_file()
+    prev_own_existed = prev_own_path.is_file()
+    prev_own_raw = prev_own_path.read_text(encoding="utf-8") if prev_own_existed else ""
+    switched_profile = False
+    new_prof_existed = False
     if (
         existing_profs
         and cfg.get("enabled")
@@ -363,8 +374,10 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
         and not os.environ.get("MC_SERVER_PROFILE", "").strip()
     ):
         c.migrate_legacy_root_profile()
+        new_prof_existed = (_base_dir_fn() / "profiles" / _slug_prof_fn(token_cid)).exists()
         new_slug = c.set_active_profile_name(token_cid)
         os.environ["MC_SERVER_PROFILE"] = new_slug
+        switched_profile = True
         old_name, old_id = cfg.get("node_name"), cfg.get("node_id")
         cfg = c.load_cluster_config()
         cfg["peers"] = {}
@@ -561,6 +574,30 @@ def cmd_pair_join(cfg: dict[str, Any], args) -> int:
             invite_grant=inv_grant,
         )
         if not ok_reg:
+            try:
+                if switched_profile:
+                    # Remove failed newly-created profile directory and restore previous active profile
+                    failed_prof_dir = _state_dir_fn()
+                    if prev_env_prof is None:
+                        os.environ.pop("MC_SERVER_PROFILE", None)
+                    else:
+                        os.environ["MC_SERVER_PROFILE"] = prev_env_prof
+                    if prev_active_prof:
+                        c.set_active_profile_name(prev_active_prof)
+                    if (not new_prof_existed) and failed_prof_dir.parent.name == "profiles" and failed_prof_dir.is_dir():
+                        import shutil as _sh_rb
+                        _sh_rb.rmtree(failed_prof_dir, ignore_errors=True)
+                else:
+                    if prev_cfg_existed:
+                        c.save_cluster_config(prev_cfg_snapshot)
+                    else:
+                        prev_cfg_path.unlink(missing_ok=True)
+                    if prev_own_existed:
+                        prev_own_path.write_text(prev_own_raw, encoding="utf-8")
+                    else:
+                        prev_own_path.unlink(missing_ok=True)
+            except Exception:
+                pass
             print(f"[FAIL] Cloud registration failed: {msg_reg}", file=sys.stderr)
             print("  Ask the Cluster Owner/Admin to generate a fresh invite with 'mcserver pair-init --invite'.", file=sys.stderr)
             return 1
