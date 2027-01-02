@@ -676,6 +676,35 @@ class SmartWakeUxTests(unittest.TestCase):
             os.environ.update(orig)
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_menu_wake_and_idle_toggles(self):
+        from utils.cli_lifecycle import _menu_run_wake_idle
+
+        tmp = Path(tempfile.mkdtemp(prefix="pmw_wk_ui_"))
+        orig = dict(os.environ)
+        try:
+            os.environ["MC_CLUSTER_STATE_DIR"] = str(tmp)
+            os.environ["MC_BASE_STATE_DIR"] = str(tmp / "base")
+            os.environ["MCSERVER_PLAIN_UI"] = "1"
+            cfg = load_cluster_config()
+            save_cluster_config(cfg)
+            picks = ["toggle_wake", "toggle_mode", "toggle_ac", "toggle_notify", "idle_cfg", "10", "idle_cfg", "off", "__back__"]
+            with mock.patch.object(mc_cli, "prompt_menu_tui", side_effect=picks), \
+                 mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
+                 mock.patch.object(mc_cli, "_local_post", return_value=(200, {"ok": True})) as m_post:
+                _menu_run_wake_idle(cfg)
+            out = load_cluster_config()
+            self.assertTrue(out["wake_on_join"])
+            self.assertEqual(out["wake_mode"], "crossplay")
+            self.assertFalse(out["wake_auto_connect"])
+            self.assertFalse(out["wake_notify"])
+            self.assertFalse(out["idle_shutdown_enabled"])
+            self.assertEqual(out["idle_shutdown_minutes"], 10)
+            m_post.assert_called_once()
+        finally:
+            os.environ.clear()
+            os.environ.update(orig)
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1841,6 +1841,105 @@ def _menu_run_advanced(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None
             continue
 
 
+def _menu_run_wake_idle(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = None) -> None:
+    """Interactive sub-menu for Wake-on-Join, auto-connect, notify, and Idle Auto-Off."""
+    from utils.wake_proxy import clamp_idle_minutes, normalize_wake_mode
+
+    c = _cli()
+    nav = nav_state if nav_state is not None else {}
+    status_note = ""
+    while True:
+        cur_cfg = c.load_cluster_config()
+        w_en = bool(cur_cfg.get("wake_on_join", False))
+        w_mode = normalize_wake_mode(cur_cfg.get("wake_mode"))
+        w_ac = bool(cur_cfg.get("wake_auto_connect", True))
+        w_nf = bool(cur_cfg.get("wake_notify", True))
+        i_en = bool(cur_cfg.get("idle_shutdown_enabled", True))
+        i_min = clamp_idle_minutes(cur_cfg.get("idle_shutdown_minutes"))
+        mc_port = int(cur_cfg.get("mc_port") or 25565)
+
+        def _hdr(note: str = status_note, port: int = mc_port, on: bool = w_en) -> list[str]:
+            rows = [f"  Address: localhost:{port}   |   Wake: {'ON' if on else 'OFF'}"]
+            if note:
+                rows.append(f"  {note}")
+            return rows
+
+        opts = [
+            ("toggle_wake", f"Wake-on-Join: [{'ON' if w_en else 'OFF'}]", "Auto-start when joining localhost:<port> in Minecraft"),
+            ("toggle_mode", f"Wake Mode: [{w_mode}]", "Switch between 'local' and 'crossplay' auto-start"),
+            ("toggle_ac", f"Auto-Connect to Friend: [{'ON' if w_ac else 'OFF'}]", "Relay TCP + UDP Voice Chat to an active friend host"),
+            ("toggle_notify", f"Ready Notification: [{'ON' if w_nf else 'OFF'}]", "Show desktop popup when wake-started server is online"),
+            ("idle_cfg", f"Idle Auto-Off: [{f'ON ({i_min}m)' if i_en else 'OFF'}]", "Auto-stop when 0 players are online"),
+            ("__back__", "Back", "Return to Cluster & Tools"),
+        ]
+        pick = c.prompt_menu_tui(
+            "PASSMYWORLD • WAKE & AUTO-OFF",
+            opts,
+            header_fn=_hdr,
+            default_key=nav.get("wake_idle", ""),
+            allow_back=True,
+        )
+        if not pick or pick == "__back__":
+            return
+        nav["wake_idle"] = pick
+        sync_wake = False
+        if pick == "toggle_wake":
+            cur_cfg["wake_on_join"] = not w_en
+            c.save_cluster_config(cur_cfg)
+            sync_wake = True
+            status_note = f"Saved: Wake-on-Join {'ON' if cur_cfg['wake_on_join'] else 'OFF'}"
+        elif pick == "toggle_mode":
+            cur_cfg["wake_mode"] = "crossplay" if w_mode == "local" else "local"
+            c.save_cluster_config(cur_cfg)
+            status_note = f"Saved: Wake Mode = {cur_cfg['wake_mode']}"
+        elif pick == "toggle_ac":
+            cur_cfg["wake_auto_connect"] = not w_ac
+            c.save_cluster_config(cur_cfg)
+            status_note = f"Saved: Auto-Connect {'ON' if cur_cfg['wake_auto_connect'] else 'OFF'}"
+        elif pick == "toggle_notify":
+            cur_cfg["wake_notify"] = not w_nf
+            c.save_cluster_config(cur_cfg)
+            status_note = f"Saved: Ready Notification {'ON' if cur_cfg['wake_notify'] else 'OFF'}"
+        elif pick == "idle_cfg":
+            i_pick = c.prompt_menu_tui(
+                "PASSMYWORLD • IDLE AUTO-OFF",
+                [
+                    ("5", "5 minutes (Default)", "Auto-stop after 5m with 0 players"),
+                    ("10", "10 minutes", "Auto-stop after 10m with 0 players"),
+                    ("15", "15 minutes", "Auto-stop after 15m with 0 players"),
+                    ("30", "30 minutes", "Auto-stop after 30m with 0 players"),
+                    ("custom", "Custom minutes...", "Enter any duration (1-1440 min)"),
+                    ("off", "Disable Idle Auto-Off", "Keep server running even when empty"),
+                    ("__back__", "Back", "Cancel"),
+                ],
+                default_key=("off" if not i_en else str(i_min)),
+                allow_back=True,
+            )
+            if i_pick == "off":
+                cur_cfg["idle_shutdown_enabled"] = False
+                c.save_cluster_config(cur_cfg)
+                status_note = "Saved: Idle Auto-Off DISABLED"
+            elif i_pick == "custom":
+                if c.sys.stdin.isatty():
+                    raw_m = _menu_prompt_line("Minutes before auto-stop (1-1440, Enter to cancel): ")
+                    if raw_m and raw_m.isdigit():
+                        cur_cfg["idle_shutdown_enabled"] = True
+                        cur_cfg["idle_shutdown_minutes"] = clamp_idle_minutes(raw_m)
+                        c.save_cluster_config(cur_cfg)
+                        status_note = f"Saved: Idle Auto-Off = {cur_cfg['idle_shutdown_minutes']}m"
+            elif i_pick and i_pick.isdigit():
+                cur_cfg["idle_shutdown_enabled"] = True
+                cur_cfg["idle_shutdown_minutes"] = clamp_idle_minutes(i_pick)
+                c.save_cluster_config(cur_cfg)
+                status_note = f"Saved: Idle Auto-Off = {cur_cfg['idle_shutdown_minutes']}m"
+
+        if sync_wake and c._agent_alive(cur_cfg):
+            try:
+                c._local_post(cur_cfg, "/v1/local/wake/sync", {}, timeout=4.0)
+            except Exception:
+                pass
+
+
 def _menu_run_tools(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = None) -> str:
     """Sub-menu for cluster & maintenance actions. Returns '', 'reloaded', or 'uninstalled'."""
     c = _cli()
@@ -1853,6 +1952,7 @@ def _menu_run_tools(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = 
             ("setup", "Setup Wizard", "Configure new server or join with invite token"),
             ("domain", "DuckDNS Domain", "View or set constant tailscale/DDNS domain"),
             ("peers", "Cluster Peers", "Show configured peers & addresses"),
+            ("wake_idle", "Wake & Auto-Off", "Auto-start on localhost join, auto-connect & idle stop"),
         ]
         if c.has_cluster_perm(cur_cfg, "can_cleanup"):
             opts.append(("cleanup", "Cloud Cleanup", "Prune old unreferenced Cloud snapshots"))
@@ -1911,6 +2011,8 @@ def _menu_run_tools(cur_cfg: dict[str, Any], nav_state: dict[str, str] | None = 
         elif choice == "peers":
             c.cmd_peers(cur_cfg)
             _pause_before_menu()
+        elif choice == "wake_idle":
+            _menu_run_wake_idle(cur_cfg, nav_state=nav)
         elif choice == "cleanup":
             from utils.cloud_sync import cleanup_cloud_storage
             ok_c, msg_c, _ = cleanup_cloud_storage(
