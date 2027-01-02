@@ -88,6 +88,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           python -m pytest -v -rs -k "test_rollback_hop_exists_prunes_empty_renamed_case_parent or test_windows_uninstaller_safe_delete_guard_in_powershell or test_windows_mcserver_cmd_fast_path_and_fallback or test_windows_short_long_path_cross_profile_match or test_windows_path_validation_blocks_ads_reserved_and_bad_segments" tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "from utils.shutdown_guard import ShutdownInhibitor as S; s = S(); ok = s.acquire('CI check'); active = s.is_active(); s.release(); assert ok and active and not s.is_active(), (ok, active); print('WIN_SHUTDOWN_GUARD_OK')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run full pytest suite (Linux)
         if: runner.os == 'Linux'

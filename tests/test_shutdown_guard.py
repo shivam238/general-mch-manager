@@ -71,6 +71,8 @@ class ShutdownGuardTests(unittest.TestCase):
         self.assertTrue(g.is_active())
         self.assertEqual(g.status()["mode"], "block")
         self.assertIn("--mode=block", calls[0])
+        self.assertNotIn("infinity", " ".join(calls[0]))
+        self.assertIn(f"kill -0 {os.getpid()}", " ".join(calls[0]))
         # Second acquire is idempotent.
         self.assertTrue(g.acquire("Saving world"))
         self.assertEqual(len(calls), 1)

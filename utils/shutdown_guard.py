@@ -64,7 +64,12 @@ class _WindowsShutdownWindow:
         if hwnd:
             try:
                 import ctypes
+                from ctypes import wintypes
                 user32 = ctypes.windll.user32
+                user32.ShutdownBlockReasonDestroy.argtypes = [wintypes.HWND]
+                user32.ShutdownBlockReasonDestroy.restype = wintypes.BOOL
+                user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                user32.PostMessageW.restype = wintypes.BOOL
                 user32.ShutdownBlockReasonDestroy(hwnd)
                 user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
             except Exception:
@@ -76,7 +81,11 @@ class _WindowsShutdownWindow:
     def _update_reason_best_effort(hwnd: int, reason: str) -> None:
         try:
             import ctypes
-            ctypes.windll.user32.ShutdownBlockReasonCreate(hwnd, ctypes.c_wchar_p(reason))
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            user32.ShutdownBlockReasonCreate.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+            user32.ShutdownBlockReasonCreate.restype = wintypes.BOOL
+            user32.ShutdownBlockReasonCreate(hwnd, reason)
         except Exception:
             pass
 
@@ -87,6 +96,31 @@ class _WindowsShutdownWindow:
 
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.ShutdownBlockReasonCreate.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+            user32.ShutdownBlockReasonCreate.restype = wintypes.BOOL
+            user32.ShutdownBlockReasonDestroy.argtypes = [wintypes.HWND]
+            user32.ShutdownBlockReasonDestroy.restype = wintypes.BOOL
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostMessageW.restype = wintypes.BOOL
+            user32.PostQuitMessage.argtypes = [ctypes.c_int]
+            user32.PostQuitMessage.restype = None
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = wintypes.BOOL
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.TranslateMessage.restype = wintypes.BOOL
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.restype = ctypes.c_ssize_t
+
             WM_QUERYENDSESSION = 0x0011
             WM_DESTROY = 0x0002
             WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -121,6 +155,9 @@ class _WindowsShutdownWindow:
                     ("lpszClassName", wintypes.LPCWSTR),
                 ]
 
+            user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+            user32.RegisterClassW.restype = wintypes.ATOM
+
             wc = WNDCLASSW()
             wc.lpfnWndProc = wndproc_cb
             wc.hInstance = hinst
@@ -128,7 +165,7 @@ class _WindowsShutdownWindow:
             user32.RegisterClassW(ctypes.byref(wc))
 
             # Must be a top-level window (not HWND_MESSAGE) for ShutdownBlockReasonCreate.
-            hwnd = user32.CreateWindowExW(0, cls_name, "PassMyWorld", 0, 0, 0, 0, 0, 0, 0, hinst, None)
+            hwnd = user32.CreateWindowExW(0, cls_name, "PassMyWorld", 0, 0, 0, 0, 0, None, None, hinst, None)
             if not hwnd:
                 self._ready.set()
                 return
@@ -136,11 +173,11 @@ class _WindowsShutdownWindow:
                 self._hwnd = int(hwnd)
                 self._active = True
                 reason = self._reason
-            user32.ShutdownBlockReasonCreate(hwnd, ctypes.c_wchar_p(reason))
+            user32.ShutdownBlockReasonCreate(hwnd, reason)
             self._ready.set()
 
             msg = wintypes.MSG()
-            while user32.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:
@@ -213,6 +250,7 @@ class ShutdownInhibitor:
             if self._proc is not None and self._proc.poll() is None:
                 return True
             self._proc = None
+            my_pid = os.getpid()
             for mode in ("block", "delay"):
                 cmd = [
                     inhibit,
@@ -220,8 +258,9 @@ class ShutdownInhibitor:
                     "--who=PassMyWorld",
                     f"--why={clean_reason}",
                     f"--mode={mode}",
-                    "sleep",
-                    "infinity",
+                    "sh",
+                    "-c",
+                    f"while kill -0 {my_pid} 2>/dev/null; do sleep 5; done",
                 ]
                 try:
                     proc = self._popen_fn(
