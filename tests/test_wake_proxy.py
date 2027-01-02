@@ -767,7 +767,8 @@ class SmartWakeUxTests(unittest.TestCase):
         repo = Path(__file__).resolve().parent.parent
         for rel in ("update.sh", "linux/uninstall-mch-manager.sh"):
             text = (repo / rel).read_text(encoding="utf-8")
-            self.assertIn("pgrep -f -- \"$jar_regex\"", text, rel)
+            self.assertIn("pgrep -af -- '(^|/)java([[:space:]]|$)'", text, rel)
+            self.assertIn('grep -qE -- "$jar_regex"', text, rel)
             self.assertIn("ss -tulnp", text, rel)
             self.assertIn("pid=${apid},", text, rel)
             self.assertIn(".mc-wake-proxy.json", text, rel)
@@ -778,7 +779,7 @@ class SmartWakeUxTests(unittest.TestCase):
         upd_bat = (repo / "update.bat").read_text(encoding="utf-8")
         self.assertIn("MCH_UPDATE_SOURCE", upd_bat)
 
-    def test_pgrep_double_dash_matches_jar_pattern_without_option_error(self):
+    def test_java_pgrep_double_dash_matches_java_jar_only(self):
         if os.name == "nt" or not shutil.which("pgrep"):
             self.skipTest("Linux pgrep test")
         proc = subprocess.Popen(
@@ -787,10 +788,23 @@ class SmartWakeUxTests(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         )
         try:
-            pat = "-jar[[:space:]]+.*(pmw-test-server-unique\\.jar)|unix_args\\.txt"
-            r = subprocess.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, check=False)
-            self.assertEqual(r.returncode, 0, f"stderr={r.stderr!r}")
-            self.assertIn(str(proc.pid), r.stdout.split())
+            r = subprocess.run(
+                ["bash", "-c", "grep -qE -- \"-jar[[:space:]]+.*(pmw-test-server-unique\\.jar)|unix_args\\.txt\" <<<\"$(pgrep -af -- '(^|/)java([[:space:]]|$)' 2>/dev/null || true)\""],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            # python3 process must NOT trigger the Java-only guard.
+            self.assertNotEqual(r.returncode, 0)
+            # Real grep -E -- must parse -jar pattern without invalid-option error.
+            r2 = subprocess.run(
+                ["grep", "-qE", "--", "-jar[[:space:]]+.*(pmw-test-server-unique\\.jar)|unix_args\\.txt"],
+                input="123 java -Xmx2G -jar pmw-test-server-unique.jar nogui\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r2.returncode, 0, f"stderr={r2.stderr!r}")
         finally:
             proc.terminate()
             proc.wait(timeout=3)
