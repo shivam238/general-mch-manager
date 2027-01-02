@@ -1095,8 +1095,21 @@ def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int
 
     if c.cloud_configured(cfg):
         ok_rm, msg_rm, _ = c.remove_cloud_peer(cfg, pid)
+        try:
+            with c.cluster_mutex(timeout_seconds=10.0):
+                cur_k = c.load_cluster_config()
+                pend = [str(x).strip() for x in (cur_k.get("pending_revocations") or []) if str(x).strip()]
+                if ok_rm:
+                    new_pend = [x for x in pend if x != pid]
+                else:
+                    new_pend = pend if pid in pend else [*pend, pid]
+                if new_pend != pend:
+                    cur_k["pending_revocations"] = new_pend[-256:]
+                    c.save_cluster_config(cur_k)
+        except Exception:
+            pass
         if not ok_rm:
-            print(f"[WARN] Cloud coordinator did not remove '{pid}' ({msg_rm}). Rotate Worker CLUSTER_SECRET and retry remove-peer.", file=sys.stderr)
+            print(f"[WARN] Cloud coordinator did not remove '{pid}' ({msg_rm}). Kept in pending_revocations; rotate Worker CLUSTER_SECRET and retry remove-peer.", file=sys.stderr)
 
     print(f"\n[ OK ] Kicked '{pid}' (removed={'yes' if existed else 'not in local peers'}, added to revoked_peers).")
     print("  - Rotated cluster_secret (old tokens/requests from that peer are now rejected!).")

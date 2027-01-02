@@ -674,6 +674,7 @@ def load_cluster_config() -> dict[str, Any]:
         "admins": normalize_admins_list(raw.get("admins")),
         "member_permissions": normalize_member_permissions(raw.get("member_permissions")),
         "revoked_peers": [str(x) for x in (raw.get("revoked_peers") or []) if str(x).strip()] if isinstance(raw.get("revoked_peers"), list) else [],
+        "pending_revocations": [str(x) for x in (raw.get("pending_revocations") or []) if str(x).strip()] if isinstance(raw.get("pending_revocations"), list) else [],
         "providers": raw.get("providers") if isinstance(raw.get("providers"), dict) else {},
     }
     if not cfg["public_key"]:

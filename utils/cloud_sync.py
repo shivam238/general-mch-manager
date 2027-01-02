@@ -189,6 +189,16 @@ def _do_request(
         headers["Content-Type"] = "application/json"
         nid_self = str(cfg.get("node_id") or "").strip()
         if nid_self:
+            if action != "capabilities":
+                with _WORKER_CAPS_LOCK:
+                    cap_known = (coord, cid) in _WORKER_ED_V2_CAPS
+                if not cap_known:
+                    ok_cap, _, caps_data = fetch_cloud_capabilities(cfg)
+                    if ok_cap and isinstance(caps_data, dict):
+                        _record_worker_caps(cfg, caps_data)
+                    else:
+                        with _WORKER_CAPS_LOCK:
+                            _WORKER_ED_V2_CAPS.setdefault((coord, cid), False)
             sig_ver = _worker_sig_version(cfg)
             headers.update(sign_worker_headers(nid_self, action, body, cluster_id=cid, sig_version=sig_ver))
 
@@ -252,9 +262,14 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
     cur_owner = str(cfg.get("cluster_owner") or "").strip()
     cur_perms = normalize_member_permissions(cfg.get("member_permissions"))
     cur_revoked = sorted({str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()})
-    rev_set = set(remote_revoked) if has_remote_revoked else set(cur_revoked)
+    cur_pending_rev = sorted({str(x).strip() for x in (cfg.get("pending_revocations") or []) if str(x).strip()})
+    rem_rev_set = set(remote_revoked)
+    still_pending_rev = sorted(x for x in cur_pending_rev if x not in rem_rev_set) if has_remote_revoked else cur_pending_rev
+    effective_revoked = sorted(rem_rev_set | set(still_pending_rev)) if has_remote_revoked else cur_revoked
+    rev_set = set(effective_revoked)
     need_prune = has_remote_revoked and (
-        remote_revoked != cur_revoked
+        effective_revoked != cur_revoked
+        or still_pending_rev != cur_pending_rev
         or any(str(k).strip() in rev_set for k in (cfg.get("peers") or {}))
         or any(a in rev_set for a in cur_admins)
         or any(str(k).strip() in rev_set for k in cur_perms)
@@ -280,27 +295,37 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
                     cur["member_permissions"] = remote_perms
                     changed = True
                 if has_remote_revoked:
+                    disk_pend = sorted({str(x).strip() for x in (cur.get("pending_revocations") or []) if str(x).strip()})
+                    disk_still_pend = sorted(x for x in disk_pend if x not in rem_rev_set)
+                    disk_eff_rev = sorted(rem_rev_set | set(disk_still_pend))
+                    disk_eff_set = set(disk_eff_rev)
                     disk_rev = sorted({str(x).strip() for x in (cur.get("revoked_peers") or []) if str(x).strip()})
-                    if remote_revoked != disk_rev:
-                        cur["revoked_peers"] = remote_revoked
+                    if disk_eff_rev != disk_rev:
+                        cur["revoked_peers"] = disk_eff_rev
+                        changed = True
+                    if disk_still_pend != disk_pend:
+                        cur["pending_revocations"] = disk_still_pend
                         changed = True
                     if isinstance(cur.get("peers"), dict):
-                        pruned_peers = {k: v for k, v in cur["peers"].items() if str(k).strip() not in rev_set}
+                        pruned_peers = {k: v for k, v in cur["peers"].items() if str(k).strip() not in disk_eff_set}
                         if len(pruned_peers) != len(cur["peers"]):
                             cur["peers"] = pruned_peers
                             changed = True
                     if isinstance(cur.get("admins"), list):
-                        pruned_admins = [a for a in normalize_admins_list(cur.get("admins")) if a not in rev_set]
+                        pruned_admins = [a for a in normalize_admins_list(cur.get("admins")) if a not in disk_eff_set]
                         if pruned_admins != normalize_admins_list(cur.get("admins")):
                             cur["admins"] = pruned_admins
                             changed = True
                     if isinstance(cur.get("member_permissions"), dict):
-                        pruned_mp = {k: v for k, v in cur["member_permissions"].items() if str(k).strip() not in rev_set}
+                        pruned_mp = {k: v for k, v in cur["member_permissions"].items() if str(k).strip() not in disk_eff_set}
                         if len(pruned_mp) != len(cur["member_permissions"]):
                             cur["member_permissions"] = pruned_mp
                             changed = True
                 if changed:
                     save_cluster_config(cur)
+                effective_revoked = sorted({str(x).strip() for x in (cur.get("revoked_peers") or []) if str(x).strip()}) if has_remote_revoked else effective_revoked
+                still_pending_rev = sorted({str(x).strip() for x in (cur.get("pending_revocations") or []) if str(x).strip()}) if has_remote_revoked else still_pending_rev
+                rev_set = set(effective_revoked)
             if remote_admins:
                 cfg["admins"] = remote_admins
             if remote_owner:
@@ -308,7 +333,8 @@ def _sync_peers_from_cloud_state(cfg: dict[str, Any], state: dict[str, Any]) -> 
             if has_remote_perms:
                 cfg["member_permissions"] = remote_perms
             if has_remote_revoked:
-                cfg["revoked_peers"] = remote_revoked
+                cfg["revoked_peers"] = effective_revoked
+                cfg["pending_revocations"] = still_pending_rev
                 if isinstance(cfg.get("peers"), dict):
                     cfg["peers"] = {k: v for k, v in cfg["peers"].items() if str(k).strip() not in rev_set}
                 if isinstance(cfg.get("admins"), list):

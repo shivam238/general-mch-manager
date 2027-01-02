@@ -2539,3 +2539,98 @@ console.log("CONTRACT_PARITY_OK");
 """
         res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
         assert res.returncode == 0 and "CONTRACT_PARITY_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_pending_revocations_and_first_post_v2_caps(tmp_path: Path, monkeypatch):
+    """Ensure offline kicks survive Cloud sync until confirmed, and first POST fetches capabilities for v2 signing."""
+    from types import SimpleNamespace
+    import mc_cli
+    from utils import cli_pairing, cloud_sync, cluster_state, ed25519
+
+    # 1. pending_revocations protects failed offline kick from next Cloud sync, clears once confirmed, allows re-invite
+    st_dir = tmp_path / "st_rev"
+    st_dir.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(st_dir))
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c-rev",
+        "node_id": "owner",
+        "node_name": "Owner",
+        "cluster_owner": "owner",
+        "admins": ["owner"],
+        "cluster_secret": "s" * 40,
+        "cloud_coordinator_url": "https://worker.example.com",
+        "cloud_blob_sas_url": "https://acct.blob.core.windows.net/mc?sv=2023-11-03",
+        "peers": {"bad": {"name": "Bad", "endpoints": ["100.1.1.9:7842"]}},
+        "revoked_peers": [],
+        "pending_revocations": [],
+    }
+    cluster_state.save_cluster_config(cfg)
+    monkeypatch.setattr(mc_cli, "cloud_configured", lambda _c: True)
+    monkeypatch.setattr(mc_cli, "remove_cloud_peer", lambda _c, _pid: (False, "offline", {}))
+    def _fake_rotate(_c, revoked_node_id=""):
+        cluster_state.save_cluster_config({**cluster_state.load_cluster_config(), "peers": {}, "revoked_peers": [revoked_node_id]})
+        return [], []
+    monkeypatch.setattr(cli_pairing, "_rotate_cluster_secret_and_sync", _fake_rotate)
+    assert cli_pairing.cmd_kick(dict(cfg), "bad") == 0
+    after_kick = cluster_state.load_cluster_config()
+    assert "bad" in after_kick["revoked_peers"]
+    assert "bad" in after_kick["pending_revocations"]
+
+    # Next Cloud sync still lacks 'bad' in revoked_peers -> 'bad' MUST remain revoked & absent from peers
+    cloud_sync._sync_peers_from_cloud_state(
+        after_kick,
+        {"revoked_peers": [], "peers": {"bad": {"name": "Bad", "endpoints": ["100.1.1.9:7842"]}}},
+    )
+    after_sync1 = cluster_state.load_cluster_config()
+    assert "bad" in after_sync1["revoked_peers"]
+    assert "bad" in after_sync1["pending_revocations"]
+    assert "bad" not in after_sync1["peers"]
+
+    # Once Cloud confirms 'bad' in revoked_peers -> cleared from pending_revocations
+    cloud_sync._sync_peers_from_cloud_state(after_sync1, {"revoked_peers": ["bad"], "peers": {}})
+    after_sync2 = cluster_state.load_cluster_config()
+    assert "bad" in after_sync2["revoked_peers"]
+    assert "bad" not in after_sync2["pending_revocations"]
+
+    # Later re-invite removes 'bad' from Cloud revoked_peers -> allowed back locally
+    cloud_sync._sync_peers_from_cloud_state(
+        after_sync2,
+        {"revoked_peers": [], "peers": {"bad": {"name": "Bad", "endpoints": ["100.1.1.9:7842"]}}},
+    )
+    after_reinvite = cluster_state.load_cluster_config()
+    assert after_reinvite["revoked_peers"] == []
+    assert "bad" in after_reinvite["peers"]
+
+    # 2. First mutating POST in a fresh process fetches GET capabilities before signing -> sends X-MC-Ed-Sig-Ver: 2
+    sk, _pk = ed25519.generate_keypair()
+    monkeypatch.setattr(cluster_state, "ensure_node_keypair", lambda: (sk, _pk, ed25519.b64u_encode(_pk)))
+    monkeypatch.setattr(cloud_sync, "ensure_node_keypair", lambda: (sk, _pk, ed25519.b64u_encode(_pk)))
+    with cloud_sync._WORKER_CAPS_LOCK:
+        cloud_sync._WORKER_ED_V2_CAPS.clear()
+
+    seen_reqs: list[tuple[str, str, dict]] = []
+
+    def _fake_req(method, url, data=None, headers=None, timeout=10.0, **kw):
+        assert kw.get("allow_redirects") is False
+        seen_reqs.append((method, url, dict(headers or {})))
+        if url.endswith("/capabilities"):
+            return SimpleNamespace(status_code=200, json=lambda: {"ok": True, "capabilities": {"ed25519_sig_v2": True}}, text="")
+        return SimpleNamespace(status_code=200, json=lambda: {"ok": True, "state": {}}, text="")
+
+    monkeypatch.setattr(cloud_sync.requests, "request", _fake_req)
+    ok_p, code_p, _ = cloud_sync._do_request(
+        {
+            "cluster_id": "c-v2",
+            "cluster_secret": "s" * 40,
+            "node_id": "owner",
+            "cloud_coordinator_url": "https://v2.example.com",
+        },
+        "POST",
+        "acquire",
+        {"requester_id": "owner"},
+    )
+    assert ok_p is True and code_p == 200
+    assert len(seen_reqs) == 2
+    assert seen_reqs[0][0] == "GET" and seen_reqs[0][1].endswith("/capabilities")
+    assert seen_reqs[1][0] == "POST" and seen_reqs[1][2].get("X-MC-Ed-Sig-Ver") == "2"
