@@ -767,7 +767,7 @@ class SmartWakeUxTests(unittest.TestCase):
         repo = Path(__file__).resolve().parent.parent
         for rel in ("update.sh", "linux/uninstall-mch-manager.sh"):
             text = (repo / rel).read_text(encoding="utf-8")
-            self.assertIn("pgrep -af -- '(^|/)java([[:space:]]|$)'", text, rel)
+            self.assertIn("pgrep -a -x java", text, rel)
             self.assertIn('grep -qE -- "$jar_regex"', text, rel)
             self.assertIn("ss -tulnp", text, rel)
             self.assertIn("pid=${apid},", text, rel)
@@ -788,13 +788,15 @@ class SmartWakeUxTests(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         )
         try:
+            java_out = subprocess.run(["pgrep", "-a", "-x", "java"], capture_output=True, text=True, check=False).stdout
+            # python3 process must NOT trigger the Java-only guard.
             r = subprocess.run(
-                ["bash", "-c", "grep -qE -- \"-jar[[:space:]]+.*(pmw-test-server-unique\\.jar)|unix_args\\.txt\" <<<\"$(pgrep -af -- '(^|/)java([[:space:]]|$)' 2>/dev/null || true)\""],
+                ["grep", "-qE", "--", "-jar[[:space:]]+.*(pmw-test-server-unique\\.jar)|unix_args\\.txt"],
+                input=java_out,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            # python3 process must NOT trigger the Java-only guard.
             self.assertNotEqual(r.returncode, 0)
             # Real grep -E -- must parse -jar pattern without invalid-option error.
             r2 = subprocess.run(

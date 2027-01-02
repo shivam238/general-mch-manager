@@ -88,7 +88,7 @@ PY
     local jar_regex="-jar[[:space:]]+.*(${pat_list})|unix_args\.txt"
 
     local java_procs
-    java_procs="$(pgrep -af -- '(^|/)java([[:space:]]|$)' 2>/dev/null || true)"
+    java_procs="$(pgrep -a -x java 2>/dev/null || true)"
     if [[ -n "$java_procs" ]] && grep -qE -- "$jar_regex" <<<"$java_procs"; then
         return 1
     fi
