@@ -53,10 +53,27 @@ def enable_terminal_vt() -> None:
     _WINDOWS_VT_READY = True
 
 
-def set_terminal_title(title: str = "PassMyWorld") -> None:
+def get_app_version() -> str:
+    """Read PassMyWorld version string from pyproject.toml (empty if unavailable)."""
+    try:
+        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        if pyproject.is_file():
+            for ln in pyproject.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.match(r'^\s*version\s*=\s*"([0-9A-Za-z._+-]+)"\s*$', ln)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    return ""
+
+
+def set_terminal_title(title: str | None = None) -> None:
     """Set terminal window/tab title when stdout is an interactive TTY."""
     if os.environ.get("MCSERVER_PLAIN_UI", "0") == "1":
         return
+    if title is None:
+        ver = get_app_version()
+        title = f"PassMyWorld v{ver}" if ver else "PassMyWorld"
     try:
         if sys.stdout.isatty():
             sys.stdout.write(f"\x1b]0;{title}\x07")
