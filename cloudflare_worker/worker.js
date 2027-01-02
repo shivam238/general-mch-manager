@@ -1013,6 +1013,7 @@ export class ClusterLockDO extends DurableObject {
       }
 
       const sameRunningOwner = state.owner_id === reqId && state.mc_state === "running";
+      state.reacquired_running = Boolean(sameRunningOwner);
       state.pre_start = sameRunningOwner ? null : (state.epoch > 0 ? {
         epoch: Number(state.epoch || 0),
         owner_id: String(state.owner_id || ""),
@@ -1055,7 +1056,7 @@ export class ClusterLockDO extends DurableObject {
         state.manifest_sha256 = String(prev.manifest_sha256 || "");
       } else {
         state.mc_state = "stopped";
-        if (!state.manifest_sha256) {
+        if (!state.manifest_sha256 && !state.reacquired_running) {
           state.owner_id = "";
           state.owner_name = "";
           state.sync_state = "uninitialized";
@@ -1065,6 +1066,7 @@ export class ClusterLockDO extends DurableObject {
       state.joining_addresses = {};
       state.pending_start = null;
       state.pre_start = null;
+      state.reacquired_running = false;
       const saved = this._saveState(state, "abort_start", `by=${nodeId}`);
       return jsonResp({ ok: true, state: saved });
     }
@@ -1124,6 +1126,7 @@ export class ClusterLockDO extends DurableObject {
       state.joining_addresses = {};
       state.pending_start = null;
       state.pre_start = null;
+      state.reacquired_running = false;
       if (Array.isArray(body.endpoints)) {
         this._upsertPeer(state, nodeId, nodeName, body.endpoints, body.port, body.os);
       }
@@ -1144,6 +1147,7 @@ export class ClusterLockDO extends DurableObject {
       state.active_providers = [];
       state.joining_addresses = {};
       state.pre_start = null;
+      state.reacquired_running = false;
       const saved = this._saveState(state, "stopped_pending_sync", `by=${nodeId}`);
       return jsonResp({ ok: true, state: saved });
     }
@@ -1254,6 +1258,7 @@ export class ClusterLockDO extends DurableObject {
       state.joining_addresses = {};
       state.pending_start = null;
       state.pre_start = null;
+      state.reacquired_running = false;
       if (Array.isArray(body.endpoints)) {
         this._upsertPeer(state, newId, newName, body.endpoints, body.port, body.os);
       }
@@ -1595,6 +1600,7 @@ export class ClusterLockDO extends DurableObject {
       state.joining_addresses = {};
       state.pending_start = null;
       state.pre_start = null;
+      state.reacquired_running = false;
       const saved = this._saveState(state, "break_glass_recover", `to=${reqId}`);
       return jsonResp({ ok: true, state: saved });
     }

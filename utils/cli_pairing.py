@@ -813,6 +813,10 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     existed = pid in peers
     peers.pop(pid, None)
     cfg["peers"] = peers
+    cfg["admins"] = [a for a in cur_admins if a != pid]
+    mp = dict(cfg.get("member_permissions") or {})
+    mp.pop(pid, None)
+    cfg["member_permissions"] = mp
     my_seed, _, my_pub = c.ensure_node_keypair()
     cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)

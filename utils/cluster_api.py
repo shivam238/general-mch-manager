@@ -1136,6 +1136,13 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 existed = leaving_id in peers
                 peers.pop(leaving_id, None)
                 cur_cfg["peers"] = peers
+                from utils.cluster_state import effective_cluster_owner, normalize_admins_list
+                if leaving_id != effective_cluster_owner(cur_cfg):
+                    cur_admins = [a for a in normalize_admins_list(cur_cfg.get("admins")) if a != leaving_id]
+                    cur_cfg["admins"] = cur_admins
+                    mp = dict(cur_cfg.get("member_permissions") or {})
+                    mp.pop(leaving_id, None)
+                    cur_cfg["member_permissions"] = mp
                 save_cluster_config(cur_cfg)
             _send_json(handler, {"ok": True, "removed": leaving_id, "existed": existed})
             return True

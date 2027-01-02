@@ -2,6 +2,14 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.2.6 — Uninitialized Cloud Lock, Server JAR Priority, Cloud Pin Retention & Admin Rejoin Fixes (2027-01-02)
+
+### Fixed
+- **Cloud lock cleared on abort-start in uninitialized cluster (`ZBH-078`):** When a brand-new cluster had no cloud manifest yet and the running owner crashed, re-acquired, and failed to start, `abort-start` previously cleared `owner_id` and set `sync_state = "uninitialized"`, allowing another host to create a split-brain world. `worker.js` now tracks `reacquired_running` so `abort-start` keeps ownership `dirty` (`409` fail-closed for others). **Live Worker redeployed.**
+- **Explicit `server_jar` priority over stale Forge/NeoForge libs (`ZBH-079`):** `ServerController.start()` now prioritizes a configured `server_jar` that actually exists on disk ahead of leftover `libraries/net/{neoforged/neoforge,minecraftforge/forge}/*/` args files.
+- **Cloud pin retention in `cleanup_cloud_storage()` (`ZBH-080`):** Pinned manifests no longer consume the newest-`keep_n` retention slots; cleanup now preserves `active_blob` ∪ `trusted_manifests` ∪ newest `keep_n`.
+- **Admin rejoin after `leave` / `peer-remove` (`ZBH-081`):** `/v1/cluster/peer-leave` and `cmd_peer_remove` now clear departing non-owner members from `admins` and `member_permissions`, allowing them to re-pair with the same node ID in P2P mode.
+
 ## v1.2.5 — Forge/NeoForge Direct Launch, Safe Cloud Restore & Sync Hardening (2027-01-02)
 
 ### Fixed

@@ -131,8 +131,10 @@ class ServerController:
         if use_start_sh and self._managed_script_jar_missing(start_sh, server_path, is_bat=False):
             use_start_sh = False
 
+        explicit_jar = str(jar_name or "").strip()
+        explicit_jar_exists = bool(explicit_jar and (server_path / explicit_jar).is_file())
         args_name = "win_args.txt" if system == "Windows" else "unix_args.txt"
-        mod_args_found = sorted({
+        mod_args_found = [] if explicit_jar_exists else sorted({
             p for pat in (
                 "libraries/net/neoforged/neoforge/*/",
                 "libraries/net/minecraftforge/forge/*/",
