@@ -1233,3 +1233,41 @@ def test_zbh_063_forge_neoforge_preserves_run_script(tmp_path: Path, monkeypatch
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     setup_wizard._ensure_launch_script(srv_jar, "server.jar", "2G", "4G")
     assert (srv_jar / "start.sh").is_file()
+
+
+def test_expand_compatibility_jar_families_and_scripts(tmp_path: Path):
+    import setup_wizard
+    from utils.server_controller import ServerController
+
+    root = Path(__file__).resolve().parent.parent
+    expected = ("quilt", "folia", "pufferfish", "leaves", "leaf", "mohist", "arclight", "catserver", "magma", "banner", "sponge", "spigot")
+    for fam in expected:
+        assert any(fam in item for item in setup_wizard._PREFERRED_JAR_ORDER), f"Missing {fam} in _PREFERRED_JAR_ORDER"
+
+    # _resolve_server_jar picks known server jars ahead of arbitrary helper jars
+    srv = tmp_path / "srv"
+    srv.mkdir()
+    (srv / "zzz-helper.jar").write_bytes(b"H")
+    (srv / "quilt-server-launch.jar").write_bytes(b"Q")
+    resolved = ServerController._resolve_server_jar(srv, "missing.jar")
+    assert resolved is not None and resolved.name == "quilt-server-launch.jar"
+
+    for rel in ("update.sh", "linux/uninstall-mch-manager.sh", "update.bat", "windows/uninstall-mch-manager.bat"):
+        content = (root / rel).read_text(encoding="utf-8")
+        for fam in expected:
+            assert fam in content, f"Missing {fam} in {rel}"
+        assert "user_jvm_args" in content, f"Missing user_jvm_args in {rel}"
+
+    # Verify CRLF endings preserved on modified Windows scripts
+    for rel in ("update.bat", "windows/uninstall-mch-manager.bat", "windows/install-windows.ps1"):
+        raw = (root / rel).read_bytes()
+        assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""), f"Non-CRLF line ending in {rel}"
+
+    # Verify Java 25 hint exists for Java 21-24 Windows users without breaking Java 21
+    ps1 = (root / "windows/install-windows.ps1").read_text(encoding="utf-8")
+    assert "elseif ($javaMajor -lt 25)" in ps1 and "EclipseAdoptium.Temurin.25.JDK" in ps1
+
+    # Verify additional Linux package managers exist in install-linux.sh
+    lin_inst = (root / "linux/install-linux.sh").read_text(encoding="utf-8")
+    for pm in ("dnf", "yum", "apt-get", "pacman", "zypper", "apk"):
+        assert f"command -v {pm}" in lin_inst, f"Missing {pm} in linux/install-linux.sh"

@@ -316,6 +316,9 @@ if ($javaMajor -lt 21) {
 }
 if ($javaMajor -lt 21) {
     Write-Warn "Java 21+ not confirmed on PATH (current major: $javaMajor). Install Eclipse Temurin from https://adoptium.net/ if needed."
+} elseif ($javaMajor -lt 25) {
+    Write-Ok "Java $javaMajor verified (great for Minecraft 1.20.5-1.21.x)."
+    Write-Warn "Minecraft 26.1+ requires Java 25. To run 26.1+, install EclipseAdoptium.Temurin.25.JDK and set java_bin if needed."
 } else {
     Write-Ok "Java $javaMajor verified."
 }
