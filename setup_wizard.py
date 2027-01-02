@@ -245,6 +245,7 @@ def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram
     clean_jar = str(jar_name or "server.jar").strip() or "server.jar"
     if platform.system() == "Windows":
         bat = server_dir / "start.bat"
+        run_bat = server_dir / "run.bat"
         if bat.exists():
             try:
                 cur_bat = bat.read_text(encoding="utf-8", errors="replace")
@@ -253,6 +254,9 @@ def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram
             if not _is_managed_launch_script(cur_bat, is_bat=True):
                 print("[WARN] Custom start.bat detected; leaving it unchanged (edit start.bat manually if you changed RAM or JAR).")
                 return
+        elif run_bat.is_file() and not (server_dir / clean_jar).is_file():
+            print(f"[INFO] Detected run.bat without {clean_jar}; skipping start.bat so Forge/NeoForge launches via run.bat (set RAM in user_jvm_args.txt).")
+            return
         safe_bat_jar = (
             clean_jar.replace("\r", "")
             .replace("\n", "")
@@ -274,6 +278,7 @@ def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram
         )
     else:
         sh = server_dir / "start.sh"
+        run_sh = server_dir / "run.sh"
         if sh.exists():
             try:
                 cur_sh = sh.read_text(encoding="utf-8", errors="replace")
@@ -282,6 +287,9 @@ def _ensure_launch_script(server_dir: Path, jar_name: str, min_ram: str, max_ram
             if not _is_managed_launch_script(cur_sh, is_bat=False):
                 print("[WARN] Custom start.sh detected; leaving it unchanged (edit start.sh manually if you changed RAM or JAR).")
                 return
+        elif run_sh.is_file() and not (server_dir / clean_jar).is_file():
+            print(f"[INFO] Detected run.sh without {clean_jar}; skipping start.sh so Forge/NeoForge launches via run.sh (set RAM in user_jvm_args.txt).")
+            return
         quoted_jar = shlex.quote(clean_jar)
         sh.write_text(
             "#!/usr/bin/env bash\n"

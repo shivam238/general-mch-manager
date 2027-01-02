@@ -1201,3 +1201,35 @@ def test_zbh_062_diff_backup_preserves_new_empty_dirs(tmp_path: Path):
     assert (srv / "world" / "level.dat").read_bytes() == b"LEVEL_V2"
     assert (srv / "world" / "datapacks").is_dir()
     assert not (srv / "old_dir").exists()
+
+
+def test_zbh_063_forge_neoforge_preserves_run_script(tmp_path: Path, monkeypatch, capsys):
+    import platform
+    import setup_wizard
+
+    # Linux Forge/NeoForge folder: run.sh exists and server.jar does not -> must NOT shadow with start.sh
+    srv_lin = tmp_path / "forge_lin"
+    srv_lin.mkdir()
+    (srv_lin / "run.sh").write_text("#!/usr/bin/env bash\njava @user_jvm_args.txt @libraries/args.txt \"$@\"\n", encoding="utf-8")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    setup_wizard._ensure_launch_script(srv_lin, "server.jar", "2G", "4G")
+    assert not (srv_lin / "start.sh").exists()
+    assert "run.sh" in capsys.readouterr().out
+
+    # Windows Forge/NeoForge folder: run.bat exists and server.jar does not -> must NOT shadow with start.bat
+    srv_win = tmp_path / "forge_win"
+    srv_win.mkdir()
+    (srv_win / "run.bat").write_text("@echo off\r\njava @user_jvm_args.txt @libraries/args.txt %*\r\n", encoding="utf-8")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    setup_wizard._ensure_launch_script(srv_win, "server.jar", "2G", "4G")
+    assert not (srv_win / "start.bat").exists()
+    assert "run.bat" in capsys.readouterr().out
+
+    # Normal jar folder: server.jar exists alongside run.sh -> still creates start.sh
+    srv_jar = tmp_path / "jar_srv"
+    srv_jar.mkdir()
+    (srv_jar / "run.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    (srv_jar / "server.jar").write_bytes(b"JAR")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    setup_wizard._ensure_launch_script(srv_jar, "server.jar", "2G", "4G")
+    assert (srv_jar / "start.sh").is_file()
