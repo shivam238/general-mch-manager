@@ -1507,3 +1507,134 @@ console.log("ZBH_072_OK");
 """
     res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
     assert res.returncode == 0 and "ZBH_072_OK" in res.stdout, res.stdout + "\n" + res.stderr
+
+
+def test_zbh_074_to_077_forge_sync_start_restore_eula_and_token(tmp_path: Path, monkeypatch, capsys):
+    import argparse
+    import platform
+    import shutil
+    from unittest import mock
+
+    import mc_cli
+    from utils import cli_cluster, cli_pairing, sync_manifest
+    from utils.server_controller import ServerController
+
+    # ZBH-074: Sync NeoForge folder (no run.sh / run.bat!) -> ServerController.start() launches directly from synced unix_args.txt / win_args.txt
+    host_nf = tmp_path / "host_nf"
+    friend_nf = tmp_path / "friend_nf"
+    args_dir = host_nf / "libraries" / "net" / "neoforged" / "neoforge" / "26.3.0.122"
+    args_dir.mkdir(parents=True)
+    (args_dir / "unix_args.txt").write_text("-cp libraries/a.jar net.neoforged.fml.startup.Server\n", encoding="utf-8")
+    (args_dir / "win_args.txt").write_text("-cp libraries/a.jar net.neoforged.fml.startup.Server\r\n", encoding="utf-8")
+    (host_nf / "user_jvm_args.txt").write_text("-Xms1G -Xmx2G\n", encoding="utf-8")
+    (host_nf / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (host_nf / "world").mkdir()
+    (host_nf / "world" / "level.dat").write_bytes(b"NF_WORLD")
+    # Host also has run.sh locally (excluded from sync)
+    (host_nf / "run.sh").write_text("#!/usr/bin/env bash\n# old\n", encoding="utf-8")
+
+    m_nf = sync_manifest.build_manifest(host_nf)
+    assert "run.sh" not in m_nf["files"]
+    plan_nf = sync_manifest.compute_sync_plan(m_nf, friend_nf)
+    tid = "t-zbh-074"
+    stage_files = sync_manifest.staging_dir_for(friend_nf, tid) / "files"
+    for item in plan_nf["to_download"]:
+        rel = sync_manifest.validate_rel_posix(item["path"])
+        dest = stage_files / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(host_nf / rel, dest)
+    ok_app, msg_app = sync_manifest.apply_staged_sync(friend_nf, tid, m_nf, plan_nf)
+    assert ok_app is True, msg_app
+    assert not (friend_nf / "run.sh").exists()
+
+    # Even if friend has an OLD local run.sh, direct synced unix_args.txt wins with @user_jvm_args.txt and nogui
+    (friend_nf / "run.sh").write_text("#!/usr/bin/env bash\necho OLD_BROKEN_SCRIPT\n", encoding="utf-8")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    with mock.patch("utils.server_controller.subprocess.Popen") as mock_popen:
+        mock_popen.return_value = mock.MagicMock(poll=mock.MagicMock(return_value=None), stdout=iter(()))
+        ok_s, msg_s = ServerController().start(friend_nf, "server.jar", "-Xms512M")
+        assert ok_s is True, msg_s
+        cmd = mock_popen.call_args[0][0]
+        assert "@user_jvm_args.txt" in cmd
+        assert "@libraries/net/neoforged/neoforge/26.3.0.122/unix_args.txt" in cmd
+        assert cmd[-1] == "nogui"
+        assert "run.sh" not in cmd
+
+    # Windows uses win_args.txt
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    with mock.patch("utils.server_controller.subprocess.Popen") as mock_popen:
+        mock_popen.return_value = mock.MagicMock(poll=mock.MagicMock(return_value=None), stdout=iter(()))
+        ok_sw, msg_sw = ServerController().start(friend_nf, "server.jar", "-Xms512M")
+        assert ok_sw is True, msg_sw
+        cmd_w = mock_popen.call_args[0][0]
+        assert "@libraries/net/neoforged/neoforge/26.3.0.122/win_args.txt" in cmd_w and cmd_w[-1] == "nogui"
+
+    # Multiple versions under libraries/ fail closed instead of guessing
+    extra_dir = friend_nf / "libraries" / "net" / "neoforged" / "neoforge" / "26.4.0.1"
+    extra_dir.mkdir(parents=True)
+    (extra_dir / "unix_args.txt").write_text("-cp old\n", encoding="utf-8")
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    ok_multi, msg_multi = ServerController().start(friend_nf, "server.jar", "-Xms512M")
+    assert ok_multi is False and "Multiple Forge/NeoForge versions" in msg_multi
+
+    # ZBH-075: Sync does NOT overwrite friend's explicit local eula=false (and post-apply verification succeeds!)
+    host_e = tmp_path / "host_eula"
+    fr_e = tmp_path / "fr_eula"
+    (host_e / "world").mkdir(parents=True)
+    (host_e / "world" / "level.dat").write_bytes(b"W_EULA")
+    (host_e / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    (fr_e / "world").mkdir(parents=True)
+    (fr_e / "world" / "level.dat").write_bytes(b"OLD")
+    (fr_e / "eula.txt").write_text("eula=false\n", encoding="utf-8")
+    m_e = sync_manifest.build_manifest(host_e)
+    plan_e = sync_manifest.compute_sync_plan(m_e, fr_e)
+    assert all(x["path"] != "eula.txt" for x in plan_e["to_download"])
+    tid_e = "t-zbh-075"
+    st_e = sync_manifest.staging_dir_for(fr_e, tid_e) / "files"
+    for item in plan_e["to_download"]:
+        rel = sync_manifest.validate_rel_posix(item["path"])
+        dest = st_e / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(host_e / rel, dest)
+    ok_ae, msg_ae = sync_manifest.apply_staged_sync(fr_e, tid_e, m_e, plan_e)
+    assert ok_ae is True, msg_ae
+    assert (fr_e / "eula.txt").read_text(encoding="utf-8").strip() == "eula=false"
+    assert (fr_e / "world" / "level.dat").read_bytes() == b"W_EULA"
+
+    # ZBH-076: Malformed JSON list invite token fails cleanly (no AttributeError)
+    rc_tok = cli_pairing.cmd_pair_join({}, argparse.Namespace(token="MCHOST-PAIR-v1:W10=", force=False))
+    err_tok = capsys.readouterr().err
+    assert rc_tok == 1 and "Invalid pairing token" in err_tok
+
+    # ZBH-077: Same synced owner with missing server_jar (e.g. Forge/NeoForge) MUST NOT trigger full Cloud Restore
+    srv_off = tmp_path / "srv_off"
+    (srv_off / "world").mkdir(parents=True)
+    (srv_off / "world" / "level.dat").write_bytes(b"LOCAL_WORLD")
+    (srv_off / "mods").mkdir()
+    (srv_off / "mods" / "new_offline_mod.jar").write_bytes(b"MOD")
+    pull_called = []
+    cfg_off = {
+        "enabled": True,
+        "cluster_id": "c77",
+        "node_id": "me",
+        "node_name": "Me",
+        "server_dir": str(srv_off),
+        "backups_dir": str(tmp_path / "bkp77"),
+        "server_jar": "server.jar",  # missing on disk (Forge/NeoForge style)
+        "mc_port": 25565,
+        "voicechat_port": 0,
+        "peers": {},
+    }
+    monkeypatch.setattr(mc_cli, "inspect_minecraft_runtime", lambda *_a, **_kw: {"running": False, "java_pids": [], "tcp_port_open": False})
+    monkeypatch.setattr(mc_cli, "cloud_configured", lambda _c: True)
+    monkeypatch.setattr(mc_cli, "load_ownership", lambda _c: {"owner_id": "me", "mc_state": "stopped", "epoch": 5, "last_manifest_sha256": "m" * 64})
+    monkeypatch.setattr(mc_cli, "fetch_cloud_state", lambda _c: (True, "OK", {"owner_id": "me", "owner_name": "Me", "mc_state": "stopped", "sync_state": "synced", "epoch": 5, "manifest_sha256": "m" * 64}))
+    monkeypatch.setattr(mc_cli, "pull_server_from_cloud", lambda *_a, **_kw: (pull_called.append(True) or (True, "pulled")))
+    monkeypatch.setattr(mc_cli, "acquire_cloud_lock", lambda *_a, **_kw: (True, "OK", {"owner_id": "me", "mc_state": "running", "epoch": 6}))
+    monkeypatch.setattr(mc_cli, "save_ownership", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mc_cli, "evaluate_local_start_safety", lambda *_a, **_kw: {"can_start": True})
+    monkeypatch.setattr(mc_cli, "cluster_mutex", lambda **_kw: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False))
+    rc_off = cli_cluster.cmd_pre_start(cfg_off)
+    assert rc_off == 0
+    assert pull_called == [], "Full Cloud Restore must NOT run when world dir exists even if server_jar is missing!"
+    assert (srv_off / "mods" / "new_offline_mod.jar").read_bytes() == b"MOD"

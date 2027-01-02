@@ -131,12 +131,31 @@ class ServerController:
         if use_start_sh and self._managed_script_jar_missing(start_sh, server_path, is_bat=False):
             use_start_sh = False
 
+        args_name = "win_args.txt" if system == "Windows" else "unix_args.txt"
+        mod_args_found = sorted({
+            p for pat in (
+                "libraries/net/neoforged/neoforge/*/",
+                "libraries/net/minecraftforge/forge/*/",
+            )
+            for p in server_path.glob(pat + args_name)
+            if p.is_file()
+        })
+
         if use_start_bat:
             cmd = ["cmd", "/d", "/s", "/c", "call", "start.bat"]
-        elif system == "Windows" and run_bat.exists():
-            cmd = ["cmd", "/d", "/s", "/c", "call", "run.bat", "nogui"]
         elif use_start_sh:
             cmd = ["bash", "start.sh"]
+        elif len(mod_args_found) > 1:
+            found_list = ", ".join(p.relative_to(server_path).as_posix() for p in mod_args_found[:4])
+            return False, f"Multiple Forge/NeoForge versions found ({found_list}). Remove old version folders under libraries/ first."
+        elif len(mod_args_found) == 1:
+            resolved_java = self._resolve_java_binary(java_bin=java_bin)
+            parsed_args = self._split_java_args(java_args, system=system)
+            jvm_arg_file = ["@user_jvm_args.txt"] if (server_path / "user_jvm_args.txt").is_file() else []
+            rel_args = mod_args_found[0].relative_to(server_path).as_posix()
+            cmd = [resolved_java] + parsed_args + jvm_arg_file + [f"@{rel_args}", "nogui"]
+        elif system == "Windows" and run_bat.exists():
+            cmd = ["cmd", "/d", "/s", "/c", "call", "run.bat", "nogui"]
         elif run_sh.exists() and system != "Windows":
             cmd = ["bash", "run.sh", "nogui"]
         else:

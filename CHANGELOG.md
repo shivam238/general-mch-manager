@@ -2,6 +2,14 @@
 
 All notable changes to `passmyworld-cli` are documented here.
 
+## v1.2.5 — Forge/NeoForge Direct Launch, Safe Cloud Restore & Sync Hardening (2027-01-02)
+
+### Fixed
+- **Forge / NeoForge 1.17+ start after sync (`ZBH-074`):** `ServerController.start()` now launches directly from the synced `libraries/net/neoforged/neoforge/*/unix_args.txt` (Windows: `win_args.txt`) or `libraries/net/minecraftforge/forge/*/` before checking `run.sh`/`run.bat`, with `@user_jvm_args.txt` (if present) and `nogui`. Fails closed if multiple versions exist under `libraries/`. Zero sync-manifest changes — 100% mixed-version safe.
+- **No false full Cloud Restore on missing `server_jar` (`ZBH-077`):** `utils/cli_cluster.py` now triggers a full Cloud Restore when the same owner is `synced` **only** if the primary world directory is missing — preventing Forge/NeoForge setups or manually updated Paper/Fabric JARs from wiping offline mods and `server.properties` on `mcserver on`.
+- **Preserve local `eula=false` during sync (`ZBH-075`):** Sync keeps `eula.txt` in the manifest for mixed-version compatibility, while refusing to overwrite an explicit local `eula=false` and skipping its post-apply size/hash check.
+- **Malformed `pair-join` JSON token (`ZBH-076`):** `cmd_pair_join` checks `isinstance(payload, dict)` so tokens like `MCHOST-PAIR-v1:W10=` print a clean `[FAIL]` message instead of `AttributeError`.
+
 ## v1.2.4 — Critical Worker Lock Data-Safety & Explicit EULA Enforcement (2027-01-02)
 
 ### Fixed
