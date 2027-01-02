@@ -28,11 +28,29 @@ from utils.cluster_state import (
     load_cluster_config,
 )
 from utils.server_controller import ServerController
+from utils.shutdown_guard import ShutdownInhibitor, graceful_stop_and_sync
 from utils.wake_proxy import IdleAutoStopWatcher, WakeProxyManager
 
 mc_agent_server = ServerController()
 mc_wake_proxy = WakeProxyManager(mc_agent_server)
 mc_idle_watcher = IdleAutoStopWatcher(mc_agent_server)
+_shutdown_sync_lock = threading.Lock()
+
+
+def _run_shutdown_sync_once(*, wait: bool = False) -> None:
+    if not _shutdown_sync_lock.acquire(blocking=wait):
+        return
+    try:
+        if mc_agent_server.is_running():
+            graceful_stop_and_sync(mc_agent_server, providers_stop=win_providers.stop_all)
+        else:
+            win_providers.stop_all()
+    finally:
+        mc_shutdown_guard.release()
+        _shutdown_sync_lock.release()
+
+
+mc_shutdown_guard = ShutdownInhibitor(on_shutdown=_run_shutdown_sync_once)
 
 
 class AgentHTTPServer(ThreadingMixIn, HTTPServer):
@@ -135,6 +153,9 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
         while True:
             try:
                 mc_wake_proxy.sync()
+                cur_cfg = load_cluster_config()
+                guard_on = bool(cur_cfg.get("shutdown_guard_enabled", True))
+                mc_shutdown_guard.sync(guard_on and mc_agent_server.is_running())
             except Exception:
                 pass
             if stop_evt.wait(wake_poll_s):
@@ -166,9 +187,7 @@ def run_agent(bind_host: str | None = None, port: int | None = None) -> None:
     finally:
         stop_evt.set()
         mc_wake_proxy.stop()
-        if mc_agent_server.is_running():
-            mc_agent_server.stop(timeout_seconds=120.0)
-        win_providers.stop_all()
+        _run_shutdown_sync_once(wait=True)
         srv.server_close()
 
 

@@ -147,6 +147,8 @@ flowchart LR
 | `mcserver wake [status\|on [--mode local\|crossplay] [--cooldown SEC] [--no-auto-connect] [--no-notify]\|off]` | Opt-in **loopback-only** (`127.0.0.1:<mc_port>`) Smart Wake-on-Join proxy: status pings show live MOTD (including friend's real MOTD/player count when auto-connecting, or live startup stage when booting), Login auto-connects directly to an active friend host (TCP + loopback UDP Voice Chat relay) or starts `mcserver on <mode> --no-backup` on this PC with a desktop notification when ready. Does not wake across Tailscale/LAN/Playit. |
 | `mcserver idle [status\|on [--minutes N]\|<minutes>\|off]` | Idle Auto-Off watcher (**default ON, 5 min**): pings the running server on loopback and runs graceful `mcserver off` (save + stop + cloud sync) after continuous `players.online == 0`. Use `mcserver idle off` to disable or `mcserver idle 10` to adjust. |
 
+**Shutdown Guard (best-effort):** While Minecraft is running, `mc_agent.py` holds an OS shutdown/sleep inhibitor (`systemd-inhibit` on Linux, `ShutdownBlockReasonCreate` on Windows) and attempts a graceful stop + Cloud sync on agent shutdown (`TimeoutStopSec=150` on Linux). No lock is held when idle. Forced power-off, dead batteries, or clicking *"Shut down anyway"* cannot be blocked by software — always prefer `mcserver off` before shutting down.
+
 ---
 
 ## 5. Sync, Caching & Backup Internals

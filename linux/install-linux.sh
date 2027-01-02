@@ -329,6 +329,7 @@ Environment="PYTHONPATH=$REPO_INSTALL"
 ExecStart=$(command -v python3) $REPO_INSTALL/mc_agent.py
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=150
 
 [Install]
 WantedBy=default.target

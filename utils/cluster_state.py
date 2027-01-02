@@ -656,6 +656,7 @@ def load_cluster_config() -> dict[str, Any]:
         "wake_notify": bool(raw.get("wake_notify", True)),
         "idle_shutdown_enabled": bool(raw.get("idle_shutdown_enabled", True)),
         "idle_shutdown_minutes": max(1, min(1440, _safe_int(raw.get("idle_shutdown_minutes"), 5))),
+        "shutdown_guard_enabled": bool(raw.get("shutdown_guard_enabled", True)),
         "allow_console": bool(raw["allow_console"]) if "allow_console" in raw else (platform.system() != "Windows"),
         "invite_allow_console": bool(raw.get("invite_allow_console", False)),
         "console_mode": str(raw.get("console_mode") or "").strip().lower(),
