@@ -781,3 +781,132 @@ def test_zbh_final_audit_regressions(tmp_path: Path, monkeypatch):
     backup_manager.safe_rmtree(tree)
     assert str(lnk) not in chmod_calls and str(ext_target) not in chmod_calls
     orig_chmod(ext_target, 0o644)
+
+
+def test_zbh_057_worker_register_peer_blocks_unpinned_header_spoof():
+    import json
+    import shutil
+    import time
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    sk_owner, pk_owner = ed25519.generate_keypair()
+    sk_bob, pk_bob = ed25519.generate_keypair()
+    pk_owner_b64 = ed25519.b64u_encode(pk_owner)
+    pk_bob_b64 = ed25519.b64u_encode(pk_bob)
+
+    def _sign_hdr(node_id: str, seed: bytes, pub_b64: str, action: str, body_bytes: bytes, nonce: str) -> dict[str, str]:
+        ts = str(int(time.time()))
+        bhash = hashlib.sha256(body_bytes).hexdigest()
+        canon = f"{ts}\n{nonce}\n{node_id}\nPOST\n{action}\n{bhash}".encode("utf-8")
+        sig = ed25519.b64u_encode(ed25519.sign(seed, canon))
+        return {
+            "Content-Type": "application/json",
+            "X-MC-Node-Id": node_id,
+            "X-MC-Node-Ts": ts,
+            "X-MC-Node-Nonce": nonce,
+            "X-MC-Node-PubKey": pub_b64,
+            "X-MC-Node-Sig": sig,
+        }
+
+    b_reg_owner = json.dumps({
+        "node_id": "owner",
+        "node_name": "Real Owner",
+        "endpoints": ["100.1.1.1:7842"],
+        "public_key": pk_owner_b64,
+        "admins": ["owner"],
+    }).encode("utf-8")
+    h_reg_owner = _sign_hdr("owner", sk_owner, pk_owner_b64, "register-peer", b_reg_owner, "n-sh-1")
+
+    b_spoof = json.dumps({
+        "node_id": "owner",
+        "node_name": "Pwned",
+        "endpoints": ["6.6.6.6:7842"],
+    }).encode("utf-8")
+
+    b_reg_owner_ok = json.dumps({
+        "node_id": "owner",
+        "node_name": "Real Owner Updated",
+        "endpoints": ["100.1.1.2:7842"],
+        "public_key": pk_owner_b64,
+    }).encode("utf-8")
+    h_reg_owner_ok = _sign_hdr("owner", sk_owner, pk_owner_b64, "register-peer", b_reg_owner_ok, "n-sh-2")
+
+    # Add bob, have bob acquire (running), then owner removes bob -> must succeed with warning
+    b_reg_bob = json.dumps({"node_id": "bob", "node_name": "Bob", "public_key": pk_bob_b64}).encode("utf-8")
+    h_reg_bob = _sign_hdr("owner", sk_owner, pk_owner_b64, "register-peer", b_reg_bob, "n-sh-3")
+    b_acq_bob = json.dumps({"requester_id": "bob", "requester_name": "Bob"}).encode("utf-8")
+    h_acq_bob = _sign_hdr("bob", sk_bob, pk_bob_b64, "acquire", b_acq_bob, "n-sh-4")
+    b_rm_bob = json.dumps({"requester_id": "owner", "node_id": "bob"}).encode("utf-8")
+    h_rm_bob = _sign_hdr("owner", sk_owner, pk_owner_b64, "remove-peer", b_rm_bob, "n-sh-5")
+
+    tc = json.dumps({
+        "b_reg_owner": b_reg_owner.decode(), "h_reg_owner": h_reg_owner,
+        "b_spoof": b_spoof.decode(),
+        "b_reg_owner_ok": b_reg_owner_ok.decode(), "h_reg_owner_ok": h_reg_owner_ok,
+        "b_reg_bob": b_reg_bob.decode(), "h_reg_bob": h_reg_bob,
+        "b_acq_bob": b_acq_bob.decode(), "h_acq_bob": h_acq_bob,
+        "b_rm_bob": b_rm_bob.decode(), "h_rm_bob": h_rm_bob,
+    })
+
+    js = f"""
+import {{ readFileSync }} from "node:fs";
+const tc = {tc};
+const src = readFileSync("cloudflare_worker/worker.js", "utf8");
+const patched = src.replace(/^import\\s+.*from\\s+["']cloudflare:workers["'];\\s*$/m, "class DurableObject {{ constructor(ctx, env) {{ this.ctx = ctx; this.env = env; }} }}");
+const {{ ClusterLockDO }} = await import("data:text/javascript;base64," + Buffer.from(patched, "utf8").toString("base64"));
+let saved = null;
+const seen = new Map();
+const fakeCtx = {{
+  blockConcurrencyWhile: (fn) => fn(),
+  storage: {{ sql: {{ exec: (sql, ...args) => {{
+    if (sql.startsWith("SELECT payload")) return {{ toArray: () => saved ? [{{ payload: saved }}] : [] }};
+    if (sql.startsWith("INSERT OR REPLACE INTO cluster_state")) saved = args[0];
+    if (sql.startsWith("SELECT 1 FROM seen_nonces")) return {{ toArray: () => seen.has(args[0]) ? [{{ 1: 1 }}] : [] }};
+    if (sql.startsWith("INSERT INTO seen_nonces")) seen.set(args[0], args[1]);
+    return {{ toArray: () => [] }};
+  }} }} }}
+}};
+const doObj = new ClusterLockDO(fakeCtx, {{}});
+async function post(action, body, hdrs = {{}}) {{
+  const r = await doObj.fetch(new Request("https://do.internal/c1/" + action, {{ method: "POST", body, headers: hdrs }}));
+  return {{ status: r.status, data: await r.json() }};
+}}
+let r = await post("register-peer", tc.b_reg_owner, tc.h_reg_owner);
+if (r.status !== 200) throw new Error("reg owner failed: " + JSON.stringify(r));
+
+// Attack 1: unsigned spoof -> 403
+r = await post("register-peer", tc.b_spoof, {{ "Content-Type": "application/json" }});
+if (r.status !== 403) throw new Error("unsigned spoof expected 403 got " + r.status);
+
+// Attack 2: unpinned X-MC-Node-Id: nobody + body.node_id: owner -> MUST be 403!
+r = await post("register-peer", tc.b_spoof, {{ "Content-Type": "application/json", "X-MC-Node-Id": "nobody" }});
+if (r.status !== 403) throw new Error("nobody header spoof expected 403 got " + JSON.stringify(r));
+
+// Verify owner entry completely unchanged
+const cur = JSON.parse(saved);
+if (cur.peers.owner.name !== "Real Owner" || cur.peers.owner.endpoints[0] !== "100.1.1.1:7842") {{
+  throw new Error("owner overwritten: " + JSON.stringify(cur.peers.owner));
+}}
+
+// Genuine signed owner self-update still works
+r = await post("register-peer", tc.b_reg_owner_ok, tc.h_reg_owner_ok);
+if (r.status !== 200 || r.data.state.peers.owner.endpoints[0] !== "100.1.1.2:7842") {{
+  throw new Error("owner self-update failed: " + JSON.stringify(r));
+}}
+
+// Removing an actively hosting member succeeds with clear warning
+r = await post("register-peer", tc.b_reg_bob, tc.h_reg_bob);
+if (r.status !== 200) throw new Error("reg bob failed: " + JSON.stringify(r));
+r = await post("acquire", tc.b_acq_bob, tc.h_acq_bob);
+if (r.status !== 200) throw new Error("acq bob failed: " + JSON.stringify(r));
+r = await post("remove-peer", tc.b_rm_bob, tc.h_rm_bob);
+if (r.status !== 200 || !String(r.data.warning || "").includes("actively hosting")) {{
+  throw new Error("expected active-host warning on remove-peer, got " + JSON.stringify(r));
+}}
+console.log("ZBH_057_OK");
+"""
+    res = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+    assert res.returncode == 0 and "ZBH_057_OK" in res.stdout, res.stdout + "\n" + res.stderr
