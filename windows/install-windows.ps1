@@ -129,7 +129,7 @@ function Install-PortablePython([string]$TargetDir) {
 
         $pthFile = Join-Path $TargetDir "python312._pth"
         if (Test-Path $pthFile) {
-            $content = Get-Content -Path $pthFile
+            $content = @(Get-Content -Path $pthFile)
             $content = $content -replace '#import site', 'import site'
             if ($content -notcontains '..\repo') {
                 $content += '..\repo'
@@ -649,6 +649,7 @@ if ($PairToken) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     # Invoke Python directly so cmd.exe never splits base64 '=' padding in $PairToken.
+    $env:PYTHONIOENCODING = "utf-8"
     & $pythonExe (Join-Path $repoLink "mc_cli.py") pair-join $PairToken --my-id $NodeId --my-name $NodeName --smp-root $SmpRoot
     $pjExit = $LASTEXITCODE
     $ErrorActionPreference = $prev
@@ -659,6 +660,7 @@ if ($PairToken) {
 } elseif (-not $NonInteractive -and -not $SkipWizard) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
+    $env:PYTHONIOENCODING = "utf-8"
     & $pythonExe (Join-Path $repoLink "mc_cli.py") wizard
     $wizExit = $LASTEXITCODE
     $ErrorActionPreference = $prev

@@ -374,13 +374,14 @@ def graceful_stop_and_sync(
             ok_p, msg_p = cloud_push(cfg)
             return True, f"Stopped & synced: {msg_p}" if ok_p else f"Stopped (sync deferred: {msg_p})"
         from utils.cloud_sync import cloud_configured, mark_cloud_stopped, push_server_to_cloud
+        from utils.s3_client import redact_cloud_secrets
         if cloud_configured(cfg):
             def _mark_pending_sync(err_msg: str) -> None:
                 try:
                     with cluster_mutex(timeout_seconds=10.0):
                         o_err = load_ownership(cfg)
                         o_err["pending_cloud_sync"] = True
-                        o_err["last_cloud_sync_error"] = str(err_msg)[:400]
+                        o_err["last_cloud_sync_error"] = redact_cloud_secrets(str(err_msg))[:400]
                         save_ownership(o_err)
                 except Exception:
                     pass
@@ -412,13 +413,18 @@ def graceful_stop_and_sync(
             return True, f"Stopped (sync deferred: {msg_p})"
     except Exception as exc:
         try:
+            from utils.s3_client import redact_cloud_secrets as _redact_err
+            safe_exc = _redact_err(str(exc))[:400]
+        except Exception:
+            safe_exc = type(exc).__name__
+        try:
             with cluster_mutex(timeout_seconds=10.0):
                 o_ex = load_ownership(cfg)
                 o_ex["pending_cloud_sync"] = True
-                o_ex["last_cloud_sync_error"] = str(exc)[:400]
+                o_ex["last_cloud_sync_error"] = safe_exc
                 save_ownership(o_ex)
         except Exception:
             pass
-        return True, f"Stopped (sync deferred: {exc})"
+        return True, f"Stopped (sync deferred: {safe_exc})"
 
     return True, "Minecraft stopped cleanly"

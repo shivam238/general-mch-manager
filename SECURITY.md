@@ -18,7 +18,7 @@ Report vulnerabilities privately to the repository maintainer via GitHub Securit
 
 - **Control Plane Authentication:**
   - Shared HMAC-SHA256 cluster signature (`X-MC-Cluster-TS`, `X-MC-Cluster-Nonce`, `X-MC-Cluster-Sig`, ±180s window, replay nonce cache)
-  - Per-node Ed25519 identity (`node_ed25519.json`, POSIX `0600`) pinned on join; Worker supports cluster-bound v2 signatures (`X-MC-Ed-Sig-Ver: 2`) alongside backward-compatible v1 (set `REQUIRE_CLUSTER_BOUND_ED25519=1` once all clients are updated)
+  - Per-node Ed25519 identity (`node_ed25519.json`, POSIX `0600`) pinned on join; Worker supports cluster-bound v2 signatures (`X-MC-Ed-Sig-Ver: 2`) alongside backward-compatible v1 (**keep `REQUIRE_CLUSTER_BOUND_ED25519` unset until all clients ship v2 signing**)
 - **Cloud Storage Isolation:**
   - Recommended mode is `cloud_auth_mode: "presign"` where storage secrets stay exclusively on the Cloudflare Worker and clients receive short-lived (`<= 300s`) create-only/read-only/delete-scoped URLs gated by Durable Object leases
   - Legacy mode shares long-lived S3/Azure credentials across hosts; migrate to `presign` and rotate provider keys when hardening an existing cluster

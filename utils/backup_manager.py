@@ -1547,7 +1547,7 @@ def restore_delta_backup(
         for rel_str in backed_up_files:
             rel_p = _validate_rel_posix(rel_str)
             dest = server_path / rel_p
-            if dest.is_file() and not dest.is_symlink() and rel_p not in moved_for_rollback:
+            if (dest.exists() or dest.is_symlink()) and rel_p not in moved_for_rollback:
                 rb_dest = rollback_dir / rel_p
                 rb_dest.parent.mkdir(parents=True, exist_ok=True)
                 moved_for_rollback.append(rel_p)
@@ -2003,8 +2003,9 @@ def list_backups(backup_dir: str | Path) -> List[Dict[str, Any]]:
 
 def safe_rmtree(path: Path) -> None:
     def handle_remove_readonly(func, path_str, exc_info):
-        mode = (stat.S_IRWXU if os.path.isdir(path_str) else (stat.S_IRUSR | stat.S_IWUSR)) if os.name != "nt" else stat.S_IWRITE
-        os.chmod(path_str, mode)
+        if not os.path.islink(path_str):
+            mode = (stat.S_IRWXU if os.path.isdir(path_str) else (stat.S_IRUSR | stat.S_IWUSR)) if os.name != "nt" else stat.S_IWRITE
+            os.chmod(path_str, mode)
         func(path_str)
 
     for _attempt in range(5):

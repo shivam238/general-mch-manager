@@ -1553,7 +1553,10 @@ def recover_ownership(
             if ok_op:
                 op_rt = opdata.get("runtime") if isinstance(opdata.get("runtime"), dict) else {}
                 op_own = opdata.get("ownership") if isinstance(opdata.get("ownership"), dict) else {}
-                op_ep = int(op_own.get("epoch") or 0)
+                try:
+                    op_ep = int(op_own.get("epoch") or 0)
+                except (TypeError, ValueError):
+                    op_ep = 0
                 if op_rt.get("running"):
                     return (
                         False,

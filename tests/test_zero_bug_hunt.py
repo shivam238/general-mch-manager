@@ -704,3 +704,78 @@ def test_zbh_048_atomic_write_json_mode_0600(tmp_path: Path):
     cluster_state._atomic_write_json(p, {"secret": "hidden"})
     mode = stat.S_IMODE(p.stat().st_mode)
     assert mode == 0o600, oct(mode)
+
+
+def test_zbh_final_audit_regressions(tmp_path: Path, monkeypatch):
+    import io
+    import json
+    import tarfile
+
+    # 1. restore_delta_backup safely replaces an existing directory with a backed-up regular file
+    srv = tmp_path / "srv"
+    (srv / "foo").mkdir(parents=True)
+    (srv / "foo" / "stale.txt").write_bytes(b"OLD_DIR_FILE")
+    arc = tmp_path / "pre-sync-delta-2027-01-01_00-00-00.tar.gz"
+    file_bytes = b"RESTORED_FILE"
+    f_sha = hashlib.sha256(file_bytes).hexdigest()
+    manifest = json.dumps({
+        "type": "pre_sync_delta",
+        "backed_up_files": ["foo"],
+        "newly_added": [],
+        "file_hashes": {"foo": f_sha},
+    }).encode("utf-8")
+    with tarfile.open(arc, "w:gz") as tf:
+        mi = tarfile.TarInfo(backup_manager.DELTA_MANIFEST_NAME)
+        mi.size = len(manifest)
+        tf.addfile(mi, io.BytesIO(manifest))
+        fi = tarfile.TarInfo("foo")
+        fi.size = len(file_bytes)
+        tf.addfile(fi, io.BytesIO(file_bytes))
+    arc_sha = hashlib.sha256(arc.read_bytes()).hexdigest()
+    (tmp_path / f"{arc.name}.sha256").write_text(f"{arc_sha}  {arc.name}\n", encoding="utf-8")
+    ok_d, msg_d = backup_manager.restore_delta_backup(arc, srv)
+    assert ok_d is True, msg_d
+    assert (srv / "foo").is_file() and (srv / "foo").read_bytes() == file_bytes
+
+    # 2. recover_ownership tolerates malformed peer epoch string without crashing
+    from utils import cloud_sync, cluster_state
+    prof = tmp_path / "prof_ep"
+    prof.mkdir()
+    monkeypatch.setenv("MC_CLUSTER_STATE_DIR", str(prof))
+    monkeypatch.delenv("MC_SERVER_PROFILE", raising=False)
+    monkeypatch.delenv("MC_BASE_STATE_DIR", raising=False)
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "host-b",
+        "node_name": "Host B",
+        "cluster_secret": "s" * 32,
+        "server_dir": str(srv),
+        "backups_dir": str(tmp_path / "bkp"),
+        "peers": {"host-a": {"endpoints": ["100.0.0.1:7842"]}, "host-c": {"endpoints": ["100.0.0.2:7842"]}},
+    }
+    cluster_state.save_cluster_config(cfg)
+    cluster_state.save_ownership({"owner_id": "host-a", "epoch": 2})
+    monkeypatch.setattr(cloud_sync, "cloud_configured", lambda _c: False)
+    monkeypatch.setattr(
+        handover,
+        "query_peer_status",
+        lambda _c, pid, **_kw: (True, "OK", {"runtime": {"running": False}, "ownership": {"epoch": "bad"}}) if pid == "host-c" else (False, "offline", {}),
+    )
+    ok_rec, msg_rec, _ = handover.recover_ownership(cfg, confirm_peer_offline=True)
+    assert ok_rec is True, msg_rec
+
+    # 3. safe_rmtree does not chmod external symlink target
+    ext_target = tmp_path / "external.txt"
+    ext_target.write_bytes(b"EXT")
+    os.chmod(ext_target, 0o444)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    lnk = tree / "link"
+    lnk.symlink_to(ext_target)
+    chmod_calls = []
+    orig_chmod = os.chmod
+    monkeypatch.setattr(os, "chmod", lambda p, m: (chmod_calls.append(str(p)), orig_chmod(p, m)))
+    backup_manager.safe_rmtree(tree)
+    assert str(lnk) not in chmod_calls and str(ext_target) not in chmod_calls
+    orig_chmod(ext_target, 0o644)
