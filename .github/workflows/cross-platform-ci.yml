@@ -2,9 +2,9 @@ name: Cross-Platform CI (Trust Model Hardening)
 
 on:
   push:
-    branches: [feat/trust-model-hardening]
+    branches: [main, feat/trust-model-hardening]
   pull_request:
-    branches: [feat/trust-model-hardening]
+    branches: [main, feat/trust-model-hardening]
 
 jobs:
   verify:

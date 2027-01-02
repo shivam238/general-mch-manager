@@ -311,7 +311,7 @@ if (( SKIP_FIREWALL == 0 )); then
     if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         echo "[INFO ] firewalld detected. To allow Minecraft + VoiceChat + Agent ports, run:"
         echo "  sudo firewall-cmd --add-port=25565/tcp --add-port=24454/udp --add-port=$AGENT_PORT/tcp --permanent && sudo firewall-cmd --reload"
-    elif command -v ufw >/dev/null 2>&1 && sudo -n ufw status 2>/dev/null | grep -qi "Status: active"; then
+    elif command -v ufw >/dev/null 2>&1 && grep -qi "Status: active" <<<"$(sudo -n ufw status 2>/dev/null || true)"; then
         echo "[INFO ] ufw active. Allow ports with: sudo ufw allow 25565/tcp && sudo ufw allow 24454/udp && sudo ufw allow $AGENT_PORT/tcp"
     fi
 fi
