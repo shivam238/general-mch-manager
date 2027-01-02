@@ -1168,3 +1168,36 @@ def test_zbh_061_p2p_cluster_owner_cannot_leave_without_transfer(tmp_path: Path,
     saved_cfgs.clear()
     assert cli_pairing.cmd_leave(dict(base_cfg), force_abandon=True) == 0
     assert saved_cfgs[-1]["enabled"] is False
+
+
+def test_zbh_062_diff_backup_preserves_new_empty_dirs(tmp_path: Path):
+    from utils import backup_manager
+
+    srv = tmp_path / "srv"
+    bkp = tmp_path / "bkp"
+    (srv / "world").mkdir(parents=True)
+    (srv / "world" / "level.dat").write_bytes(b"LEVEL_V1")
+    (srv / "old_dir").mkdir()
+    (srv / "old_dir" / "gone.txt").write_bytes(b"REMOVE_ME")
+
+    full_res = backup_manager.create_verified_tar_backup(srv, bkp, keep=10)
+    assert Path(full_res).is_file()
+
+    # After full backup: modify a file, delete old_dir/gone.txt (emptying old_dir), and create new empty world/datapacks
+    (srv / "world" / "level.dat").write_bytes(b"LEVEL_V2")
+    (srv / "old_dir" / "gone.txt").unlink()
+    (srv / "world" / "datapacks").mkdir()
+
+    diff_res = backup_manager.create_differential_tar_backup(srv, bkp, keep=10)
+    assert diff_res["archive"] is not None
+    diff_archive = Path(diff_res["archive"])
+
+    # Wipe server dir state before restoring diff
+    (srv / "world" / "datapacks").rmdir()
+    (srv / "world" / "level.dat").write_bytes(b"STALE")
+
+    ok, msg = backup_manager.restore_diff_backup(diff_archive, srv)
+    assert ok is True, msg
+    assert (srv / "world" / "level.dat").read_bytes() == b"LEVEL_V2"
+    assert (srv / "world" / "datapacks").is_dir()
+    assert not (srv / "old_dir").exists()

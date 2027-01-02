@@ -1153,6 +1153,10 @@ def create_differential_tar_backup(
             "base_sha256": sha256_file(base_full).lower(),
             "changed_files": changed_hashes,
             "deleted_files": deleted_rel,
+            "empty_dirs": [
+                d for d in _collect_empty_server_dirs(server_path)
+                if not any(f.startswith(d + "/") for f in base_index)
+            ],
         }
         manifest_stage.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
 
@@ -1852,6 +1856,15 @@ def restore_diff_backup(
                 raise ValueError(f"Unsafe target path in diff manifest: {rel_str}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))
+
+        for ed_raw in meta.get("empty_dirs") or []:
+            ed_p = _validate_rel_posix(str(ed_raw))
+            if not _tar_exclude_filter(ed_p.parts):
+                ed_target = (stage_dir / ed_p).resolve()
+                if ed_target != stage_dir and stage_dir not in ed_target.parents:
+                    raise ValueError(f"Unsafe empty_dir path in diff manifest: {ed_raw}")
+                if not ed_target.is_file() and not ed_target.is_symlink():
+                    ed_target.mkdir(parents=True, exist_ok=True)
 
         if progress_cb is not None:
             progress_cb(80, "Swapping staged server state...")
