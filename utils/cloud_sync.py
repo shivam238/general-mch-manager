@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -650,6 +651,8 @@ def remove_cloud_peer(cfg: dict[str, Any], node_id: str) -> tuple[bool, str, dic
         timeout=8.0,
     )
     st = dict(data.get("state") or {})
+    if ok and data.get("warning"):
+        print(f"[WARN] {data['warning']}", file=sys.stderr)
     return ok, str(data.get("msg") or f"HTTP {code}"), st
 
 
