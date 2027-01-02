@@ -29,10 +29,10 @@ class ServerController:
         re.compile(r"Listening on .+?:[0-9]{2,5}", re.IGNORECASE),
         re.compile(r"Thread RCON Listener started", re.IGNORECASE),
     )
-    JOIN_PATTERN = re.compile(r":\s+([A-Za-z0-9_]{1,32}) joined the game", re.IGNORECASE)
-    LEAVE_PATTERN = re.compile(r":\s+([A-Za-z0-9_]{1,32}) left the game", re.IGNORECASE)
-    LIST_PATTERN = re.compile(r"There are (\d+) of a max .* players online(?::\s*(.*))?$", re.IGNORECASE)
-    NBT_PATTERN = re.compile(r":\s+([A-Za-z0-9_]{1,32}) has the following entity data: \{(.+)\}\s*$", re.IGNORECASE)
+    JOIN_PATTERN = re.compile(r"^(?:\[[^\]]*\]\s*)+:\s+([A-Za-z0-9_]{1,32}) joined the game\s*$", re.IGNORECASE)
+    LEAVE_PATTERN = re.compile(r"^(?:\[[^\]]*\]\s*)+:\s+([A-Za-z0-9_]{1,32}) left the game\s*$", re.IGNORECASE)
+    LIST_PATTERN = re.compile(r"^(?:\[[^\]]*\]\s*)+:\s+There are (\d+) of a max .* players online(?::\s*(.*))?$", re.IGNORECASE)
+    NBT_PATTERN = re.compile(r"^(?:\[[^\]]*\]\s*)+:\s+([A-Za-z0-9_]{1,32}) has the following entity data: \{(.+)\}\s*$", re.IGNORECASE)
     FATAL_START_PATTERNS = (
         re.compile(r"not recognized as an internal or external command", re.IGNORECASE),
         re.compile(r"unable to access jarfile", re.IGNORECASE),

@@ -140,3 +140,146 @@ def test_owner_transfer_rejects_revoked_and_unpinned_peers(tmp_path: Path, monke
     assert cluster_api.handle_cluster_post(h_unpin, "/v1/cluster/owner-transfer", None)
     assert h_unpin.resp[0] == 400
     assert "pinned" in h_unpin.resp[1]["msg"].lower()
+
+
+def test_peer_join_rejects_unsigned_public_key_pinning(tmp_path: Path, monkeypatch):
+    prof_dir = tmp_path / "prof"
+    prof_dir.mkdir()
+    monkeypatch.setattr(cluster_state, "get_cluster_state_dir", lambda: prof_dir)
+    monkeypatch.setattr(cluster_api, "get_cluster_state_dir", lambda: prof_dir)
+    secret = "s" * 32
+    cfg = {
+        "enabled": True,
+        "cluster_id": "c1",
+        "node_id": "owner-a",
+        "cluster_owner": "owner-a",
+        "cluster_secret": secret,
+        "admins": ["owner-a"],
+        "peers": {},
+    }
+    cluster_state.save_cluster_config(cfg)
+    raw = json.dumps({
+        "node_id": "friend-new",
+        "name": "Friend",
+        "endpoints": ["100.1.2.3:7842"],
+        "port": 7842,
+        "public_key": "ATTACKER_KEY",
+    }).encode("utf-8")
+    hdrs = cluster_state.sign_cluster_headers(secret, "POST", "/v1/cluster/peer-join", raw, sender_id="friend-new")
+    # Strip Ed25519 signature header while keeping public_key in body
+    hdrs.pop(cluster_state.NODE_SIG_HEADER, None)
+
+    class _FakeHandler:
+        headers = hdrs
+        resp = None
+
+    monkeypatch.setattr(cluster_api, "_send_json", lambda h, obj, code=200: setattr(h, "resp", (code, obj)))
+    monkeypatch.setattr(cluster_api, "_read_raw_body", lambda _h: raw)
+
+    h = _FakeHandler()
+    assert cluster_api.handle_cluster_post(h, "/v1/cluster/peer-join", None)
+    assert h.resp[0] == 403
+    assert "friend-new" not in (cluster_state.load_cluster_config().get("peers") or {})
+
+
+def test_local_start_resumes_wake_on_external_running_409(tmp_path: Path, monkeypatch):
+    prof_dir = tmp_path / "prof"
+    prof_dir.mkdir()
+    monkeypatch.setattr(cluster_state, "get_cluster_state_dir", lambda: prof_dir)
+    monkeypatch.setattr(cluster_api, "get_cluster_state_dir", lambda: prof_dir)
+    cfg = {
+        "enabled": False,
+        "cluster_id": "c1",
+        "node_id": "owner-a",
+        "server_dir": str(tmp_path),
+        "mc_port": 25565,
+    }
+    cluster_state.save_cluster_config(cfg)
+
+    events = []
+
+    class _FakeWake:
+        def suspend(self):
+            events.append("suspend")
+
+        def resume(self):
+            events.append("resume")
+
+    class _FakeMc:
+        def is_running(self):
+            return False
+
+    class _FakeHandler:
+        headers = {}
+        resp = None
+
+    monkeypatch.setattr(cluster_api, "_require_local_auth", lambda _h: True)
+    monkeypatch.setattr(cluster_api, "_read_raw_body", lambda _h: b"{}")
+    monkeypatch.setattr(cluster_api, "_send_json", lambda h, obj, code=200: setattr(h, "resp", (code, obj)))
+    monkeypatch.setattr(cluster_api, "inspect_minecraft_runtime", lambda *_a, **_kw: {"running": True})
+
+    h = _FakeHandler()
+    assert cluster_api.handle_cluster_post(h, "/v1/local/start", _FakeMc(), wake_proxy=_FakeWake())
+    assert h.resp[0] == 409
+    assert events == ["suspend", "resume"]
+
+
+def test_local_backup_acquires_local_op_lock(tmp_path: Path, monkeypatch):
+    prof_dir = tmp_path / "prof"
+    prof_dir.mkdir()
+    monkeypatch.setattr(cluster_state, "get_cluster_state_dir", lambda: prof_dir)
+    monkeypatch.setattr(cluster_api, "get_cluster_state_dir", lambda: prof_dir)
+    cfg = {
+        "enabled": False,
+        "cluster_id": "c1",
+        "node_id": "owner-a",
+        "server_dir": str(tmp_path),
+        "backups_dir": str(tmp_path / "backups"),
+        "mc_port": 25565,
+    }
+    cluster_state.save_cluster_config(cfg)
+
+    lock_events = []
+
+    class _SpyLock:
+        def __enter__(self):
+            lock_events.append("enter")
+            return self
+
+        def __exit__(self, *a):
+            lock_events.append("exit")
+            return False
+
+    class _FakeHandler:
+        headers = {}
+        resp = None
+
+    monkeypatch.setattr(cluster_api, "_local_op_lock", _SpyLock())
+    monkeypatch.setattr(cluster_api, "_require_local_auth", lambda _h: True)
+    monkeypatch.setattr(cluster_api, "_read_raw_body", lambda _h: b'{"mode":"diff"}')
+    monkeypatch.setattr(cluster_api, "_send_json", lambda h, obj, code=200: setattr(h, "resp", (code, obj)))
+    monkeypatch.setattr(cluster_api, "inspect_minecraft_runtime", lambda *_a, **_kw: (lock_events.append("rt") or {"running": False}))
+    monkeypatch.setattr(
+        cluster_api.backup_manager,
+        "create_smart_backup",
+        lambda *_a, **_kw: (lock_events.append("backup") or {"kind": "unchanged", "archive": None, "msg": "ok"}),
+    )
+
+    h = _FakeHandler()
+    assert cluster_api.handle_cluster_post(h, "/v1/local/backup", None)
+    assert h.resp[0] == 200
+    assert lock_events == ["enter", "rt", "backup", "exit"]
+
+
+def test_server_controller_log_patterns_ignore_chat_spoofing():
+    from utils.server_controller import ServerController
+
+    sc = ServerController()
+    sc._update_player_tracking("[12:00:00] [Server thread/INFO]: Steve joined the game")
+    sc._update_player_tracking("[12:00:01] [Server thread/INFO]: <Steve> x: Herobrine joined the game")
+    sc._update_player_tracking("[12:00:02] [Server thread/INFO]: <Steve> There are 0 of a max of 20 players online")
+    sc._update_player_tracking("[12:00:03] [Server thread/INFO]: <Alex> x: Steve left the game")
+    sc._update_player_tracking("[12:00:04] [Server thread/INFO]: <Alex> x: Steve has the following entity data: {Health:1.0f, foodLevel:1, playerGameType:1}")
+    assert sc.online_players == {"Steve"}
+    assert "Herobrine" not in sc.online_players
+    assert "Steve" not in sc.player_stats

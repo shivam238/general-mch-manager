@@ -1083,7 +1083,7 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                     if in_pk and in_pk != reg_pk:
                         _send_json(handler, {"ok": False, "msg": "Ed25519 public key mismatch for peer"}, code=403)
                         return True
-                elif in_pk and str(handler.headers.get(NODE_SIG_HEADER) or "").strip():
+                elif in_pk:
                     ok_ed, msg_ed = verify_cluster_ed25519("POST", path, handler.headers, body_bytes, in_pk)
                     if not ok_ed:
                         _send_json(handler, {"ok": False, "msg": msg_ed}, code=403)
@@ -1262,6 +1262,8 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                         })
                         return True
                     if rt["running"] and not mc_server.is_running():
+                        if wake_proxy is not None:
+                            wake_proxy.resume()
                         _send_json(handler, {"ok": False, "msg": f"Port {cfg['mc_port']} or Java already running outside agent."}, code=409)
                         return True
 
@@ -1579,41 +1581,42 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
             return True
 
         if path == "/v1/local/backup":
-            rt = inspect_minecraft_runtime(
-                cfg["server_dir"],
-                server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
-                tmux_session=cfg.get("tmux_session", "mc-cardboard"),
-                mc_port=int(cfg.get("mc_port", 25565)),
-            )
-            if rt["running"]:
-                _send_json(handler, {"ok": False, "msg": "Stop server before creating backup."}, code=409)
-                return True
-            try:
-                b_mode = str((body or {}).get("mode") or "diff").strip().lower()
-                res = backup_manager.create_smart_backup(
+            with _local_op_lock:
+                rt = inspect_minecraft_runtime(
                     cfg["server_dir"],
-                    cfg["backups_dir"],
-                    mode=b_mode,
-                    keep=int(cfg.get("backup_retention", 10)),
-                    cluster_id=str(cfg.get("cluster_id") or ""),
+                    server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+                    tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+                    mc_port=int(cfg.get("mc_port", 25565)),
                 )
-                arc_p = res.get("archive")
-                b_kind = str(res.get("kind") or "")
-                if b_kind != "unchanged" and arc_p:
-                    _record_local_history(
-                        cfg,
-                        "backup_created",
-                        f"by={cfg.get('node_id') or '-'} kind={b_kind} name={arc_p.name}",
+                if rt["running"]:
+                    _send_json(handler, {"ok": False, "msg": "Stop server before creating backup."}, code=409)
+                    return True
+                try:
+                    b_mode = str((body or {}).get("mode") or "diff").strip().lower()
+                    res = backup_manager.create_smart_backup(
+                        cfg["server_dir"],
+                        cfg["backups_dir"],
+                        mode=b_mode,
+                        keep=int(cfg.get("backup_retention", 10)),
+                        cluster_id=str(cfg.get("cluster_id") or ""),
                     )
-                _send_json(handler, {
-                    "ok": True,
-                    "kind": b_kind,
-                    "archive": str(arc_p) if arc_p else "",
-                    "name": arc_p.name if arc_p else "",
-                    "msg": res.get("msg") or "",
-                })
-            except Exception as e:
-                _send_json(handler, {"ok": False, "msg": str(e)}, code=500)
+                    arc_p = res.get("archive")
+                    b_kind = str(res.get("kind") or "")
+                    if b_kind != "unchanged" and arc_p:
+                        _record_local_history(
+                            cfg,
+                            "backup_created",
+                            f"by={cfg.get('node_id') or '-'} kind={b_kind} name={arc_p.name}",
+                        )
+                    _send_json(handler, {
+                        "ok": True,
+                        "kind": b_kind,
+                        "archive": str(arc_p) if arc_p else "",
+                        "name": arc_p.name if arc_p else "",
+                        "msg": res.get("msg") or "",
+                    })
+                except Exception as e:
+                    _send_json(handler, {"ok": False, "msg": str(e)}, code=500)
             return True
 
     return False
