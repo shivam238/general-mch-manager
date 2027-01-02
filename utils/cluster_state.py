@@ -150,7 +150,7 @@ def migrate_legacy_root_profile() -> str | None:
     prof_dir = profiles_root_dir() / slug
     prof_dir.mkdir(parents=True, exist_ok=True)
 
-    for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock", LOCAL_TOKEN_FILENAME):
+    for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock", LOCAL_TOKEN_FILENAME, NODE_KEYPAIR_FILENAME):
         src = base / fname
         dst = prof_dir / fname
         if src.is_file():
@@ -395,7 +395,7 @@ def remove_server_profile(name: str, *, running_check_fn=None) -> tuple[bool, st
 
     prof_dir = Path(hit["state_dir"])
     if prof_dir == get_base_state_dir():
-        for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock", LOCAL_TOKEN_FILENAME):
+        for fname in ("cluster_config.json", "cluster_ownership.json", "cluster.lock", LOCAL_TOKEN_FILENAME, NODE_KEYPAIR_FILENAME):
             (prof_dir / fname).unlink(missing_ok=True)
     else:
         shutil.rmtree(prof_dir, ignore_errors=True)
@@ -741,7 +741,7 @@ def is_cluster_owner(cfg: dict[str, Any], node_id: str | None = None) -> bool:
     owner = effective_cluster_owner(cfg)
     if not owner:
         return True
-    nid = str(node_id or cfg.get("node_id") or "").strip()
+    nid = str(cfg.get("node_id") if node_id is None else node_id).strip()
     return bool(nid and nid == owner)
 
 
@@ -753,15 +753,19 @@ def is_cluster_admin(cfg: dict[str, Any], node_id: str | None = None) -> bool:
     admins = normalize_admins_list(cfg.get("admins"))
     if not owner and not admins:
         return True
-    nid = str(node_id or cfg.get("node_id") or "").strip()
+    nid = str(cfg.get("node_id") if node_id is None else node_id).strip()
     return bool(nid and (nid == owner or nid in admins))
 
 
 def get_member_permissions(cfg: dict[str, Any], node_id: str | None = None) -> dict[str, bool]:
     """Return effective boolean permission map for owner, admin, or member."""
+    if node_id is not None and not str(node_id).strip():
+        return {k: False for k in DEFAULT_MEMBER_PERMS}
     if is_cluster_owner(cfg, node_id):
         return {k: True for k in DEFAULT_MEMBER_PERMS}
-    nid = str(node_id or cfg.get("node_id") or "").strip()
+    nid = str(cfg.get("node_id") if node_id is None else node_id).strip()
+    if not nid:
+        return {k: False for k in DEFAULT_MEMBER_PERMS}
     is_adm = is_cluster_admin(cfg, nid)
     base = {k: True for k in DEFAULT_MEMBER_PERMS} if is_adm else dict(DEFAULT_MEMBER_PERMS)
     all_perms = normalize_member_permissions(cfg.get("member_permissions"))
@@ -771,6 +775,8 @@ def get_member_permissions(cfg: dict[str, Any], node_id: str | None = None) -> d
 
 def has_cluster_perm(cfg: dict[str, Any], perm_key: str, node_id: str | None = None) -> bool:
     """Check whether node_id holds a specific cluster permission (owner cannot be restricted)."""
+    if node_id is not None and not str(node_id).strip():
+        return False
     if is_cluster_owner(cfg, node_id):
         return True
     return bool(get_member_permissions(cfg, node_id).get(perm_key, False))
@@ -1609,9 +1615,10 @@ def evaluate_local_start_safety(
             "reason": f"Host ownership belongs to '{ownership.get('owner_name') or owner_id}' (epoch {local_epoch}).",
         }
 
-    # We appear to be the owner at local_epoch. Verify with peer(s) if reachable.
+    # We appear to be the owner at local_epoch. Verify with active peer(s) if reachable.
+    revoked_set = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
     for peer_id in (cfg.get("peers") or {}).keys():
-        if peer_id == my_id:
+        if peer_id == my_id or peer_id in revoked_set:
             continue
         ok_p, _msg_p, pdata = query_peer_status(cfg, peer_id, timeout=5.0)
         if ok_p:

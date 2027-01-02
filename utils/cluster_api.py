@@ -985,6 +985,17 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                 if known_members and new_owner not in known_members:
                     _send_json(handler, {"ok": False, "msg": f"Cannot transfer ownership to unknown member '{new_owner}'"}, code=400)
                     return True
+                revoked_ot = {str(x).strip() for x in (cur_cfg.get("revoked_peers") or []) if str(x).strip()}
+                if new_owner in revoked_ot:
+                    _send_json(handler, {"ok": False, "msg": f"Cannot transfer ownership to revoked peer '{new_owner}'"}, code=400)
+                    return True
+                if (cur_owner or cur_admins) and not _registered_sender_pubkey(cur_cfg, new_owner):
+                    _send_json(
+                        handler,
+                        {"ok": False, "msg": f"Cannot transfer ownership to '{new_owner}': peer has no pinned Ed25519 public key."},
+                        code=400,
+                    )
+                    return True
                 cur_cfg["cluster_owner"] = new_owner
                 if new_owner not in cur_admins:
                     cur_admins.append(new_owner)
@@ -1334,6 +1345,8 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                             mc_server.stop(timeout_seconds=20.0, force_kill_on_timeout=True)
                         except Exception:
                             pass
+                        if wake_proxy is not None:
+                            wake_proxy.resume()
                         _send_json(handler, {"ok": False, "msg": f"Ownership changed to {own.get('owner_id')} during startup."}, code=409)
                         return True
                     prov_res = win_providers.apply_providers(cfg, providers)
@@ -1536,11 +1549,12 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
 
         if path == "/v1/local/providers":
             providers = list(body.get("providers") or [])
-            prov_res = win_providers.apply_providers(cfg, providers)
-            own = load_ownership(cfg)
-            own["active_providers"] = prov_res.get("active_providers", providers)
-            own["joining_addresses"] = prov_res.get("addresses", {})
-            save_ownership(own)
+            with _local_op_lock, cluster_mutex(timeout_seconds=15.0):
+                prov_res = win_providers.apply_providers(cfg, providers)
+                own = load_ownership(cfg)
+                own["active_providers"] = prov_res.get("active_providers", providers)
+                own["joining_addresses"] = prov_res.get("addresses", {})
+                save_ownership(own)
             _send_json(handler, {"ok": True, "providers": prov_res, "ownership": own})
             return True
 
