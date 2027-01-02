@@ -141,11 +141,14 @@ def _rollback_failed_cloud_start(cfg: dict[str, Any], *, target_mc_state: str = 
     c = _cli()
     if not (cfg.get("enabled") and c.cloud_configured(cfg)):
         return
+    ok_ab = False
     st: dict[str, Any] = {}
     try:
-        _, _, st = c.abort_cloud_start(cfg)
+        ok_ab, _, st = c.abort_cloud_start(cfg)
     except Exception:
         pass
+    if not ok_ab:
+        return
     try:
         with c.cluster_mutex(timeout_seconds=5.0):
             own = c.load_ownership(cfg)
@@ -622,7 +625,8 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                 print(c.format_status_row("warn", "Providers", "playit.service still running (Tailscale preserved)", msg_width=0))
         else:
             if not was_running:
-                code, resp = c._local_post(cfg, "/v1/local/stop", {}, timeout=60.0)
+                stop_timeout = 200.0 if code_st != 200 else 60.0
+                code, resp = c._local_post(cfg, "/v1/local/stop", {}, timeout=stop_timeout)
                 if code != 200 or not resp.get("ok"):
                     print(f"[FAIL] {resp.get('msg')}", file=sys.stderr)
                     return 1
@@ -659,10 +663,23 @@ def cmd_win_off(cfg: dict[str, Any], *, skip_backup_prompt: bool = False) -> int
                         print("\n[WARN] Minecraft is stopped, but playit.service is still running.")
                 if not was_paused:
                     if cfg.get("enabled") and c.cloud_configured(cfg):
-                        ok_cs, _msg_cs, cs = c.fetch_cloud_state(cfg)
+                        ok_cs, msg_cs, cs = c.fetch_cloud_state(cfg)
+                        if not ok_cs:
+                            try:
+                                with c.cluster_mutex(timeout_seconds=5.0):
+                                    own_pend = c.load_ownership(cfg)
+                                    own_pend["pending_cloud_sync"] = True
+                                    c.save_ownership(own_pend)
+                            except Exception:
+                                pass
+                            print(
+                                f"[WARN] Server stopped locally, but could not verify Cloud state ({msg_cs}). "
+                                "Marked pending_cloud_sync; run 'mcserver sync-push' once online.",
+                                file=sys.stderr,
+                            )
+                            return 1
                         if (
-                            ok_cs
-                            and str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
+                            str(cs.get("owner_id") or "") == str(cfg.get("node_id") or "")
                             and (str(cs.get("mc_state") or "") == "running" or str(cs.get("sync_state") or "") != "synced")
                         ):
                             print("[INFO] Cloud still marks your session as running/dirty — syncing & releasing Cloud lock...")
@@ -741,21 +758,26 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
         print(f"[FAIL] Server directory not found: {srv_raw or '(unset)'}", file=sys.stderr)
         return 1
 
-    rt = c.inspect_minecraft_runtime(
-        cfg["server_dir"],
-        server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
-        tmux_session=cfg.get("tmux_session", "mc-cardboard"),
-        mc_port=int(cfg.get("mc_port", 25565)),
-    )
-    if rt["running"]:
-        print("[FAIL] Minecraft is currently running. Run 'mcserver off' first for a consistent backup.", file=sys.stderr)
-        return 1
+    with c.cluster_mutex(timeout_seconds=10.0):
+        rt = c.inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        if rt["running"]:
+            print("[FAIL] Minecraft is currently running. Run 'mcserver off' first for a consistent backup.", file=sys.stderr)
+            return 1
+        marked_op = bool(c._agent_alive(cfg))
+        if marked_op:
+            c._set_local_operation(cfg, "backup", "Creating verified backup")
+            try:
+                c._local_post(cfg, "/v1/local/wake/suspend", {}, timeout=3.0)
+            except Exception:
+                pass
     if not c.ui_is_live():
         lbl_hdr = "FULL BACKUP" if mode == "full" else "INCREMENTAL BACKUP"
         print(f"\n========== {lbl_hdr} ==========")
-    marked_op = bool(c._agent_alive(cfg))
-    if marked_op:
-        c._set_local_operation(cfg, "backup", "Creating verified backup")
     try:
         try:
             res, bkp_s = c.run_with_progress_box(
@@ -776,6 +798,10 @@ def cmd_win_backup(cfg: dict[str, Any], rest: list[str] | None = None) -> int:
     finally:
         if marked_op:
             c._set_local_operation(cfg, "idle")
+            try:
+                c._local_post(cfg, "/v1/local/wake/sync", {}, timeout=3.0)
+            except Exception:
+                pass
     kind = str(res.get("kind") or "")
     arc = res.get("archive")
     if kind == "unchanged":
@@ -888,26 +914,40 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
                 print("Restore cancelled.")
                 return 0
 
-    srv_p = Path(cfg["server_dir"]).expanduser()
-    if srv_p.is_dir() and c.backup_manager._collect_server_entries(srv_p):
-        try:
-            safety_arc = c.backup_manager.create_verified_tar_backup(
-                cfg["server_dir"],
-                cfg["backups_dir"],
-                keep=1000,
-                cluster_id=str(cfg.get("cluster_id") or ""),
-            )
-            print(f"[ OK ] Pre-restore safety backup created: {safety_arc.name}")
-        except Exception as e:
-            print(f"[FAIL] Safety backup before restore failed, nothing changed: {e}", file=sys.stderr)
+    with c.cluster_mutex(timeout_seconds=10.0):
+        rt_chk = c.inspect_minecraft_runtime(
+            cfg["server_dir"],
+            server_jar=cfg.get("server_jar", "fabric-server-launch.jar"),
+            tmux_session=cfg.get("tmux_session", ""),
+            mc_port=int(cfg.get("mc_port", 25565)),
+        )
+        if rt_chk["running"]:
+            print("[FAIL] Stop Minecraft first ('mcserver off') before restoring a backup.", file=sys.stderr)
             return 1
-
-    if not c.ui_is_live():
-        print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
-    marked_op = bool(c._agent_alive(cfg))
-    if marked_op:
-        c._set_local_operation(cfg, "restore", f"Restoring {target.name}")
+        marked_op = bool(c._agent_alive(cfg))
+        if marked_op:
+            c._set_local_operation(cfg, "restore", f"Restoring {target.name}")
+            try:
+                c._local_post(cfg, "/v1/local/wake/suspend", {}, timeout=3.0)
+            except Exception:
+                pass
     try:
+        srv_p = Path(cfg["server_dir"]).expanduser()
+        if srv_p.is_dir() and c.backup_manager._collect_server_entries(srv_p):
+            try:
+                safety_arc = c.backup_manager.create_verified_tar_backup(
+                    cfg["server_dir"],
+                    cfg["backups_dir"],
+                    keep=1000,
+                    cluster_id=str(cfg.get("cluster_id") or ""),
+                )
+                print(f"[ OK ] Pre-restore safety backup created: {safety_arc.name}")
+            except Exception as e:
+                print(f"[FAIL] Safety backup before restore failed, nothing changed: {e}", file=sys.stderr)
+                return 1
+
+        if not c.ui_is_live():
+            print(f"[INFO] Verifying & restoring {target.name} into {cfg['server_dir']}...")
         try:
             (ok_res, res_msg), rst_s = c.run_with_progress_box(
                 "MC SERVER • RESTORE",
@@ -926,6 +966,10 @@ def cmd_win_restore(cfg: dict[str, Any], rest: list[str]) -> int:
     finally:
         if marked_op:
             c._set_local_operation(cfg, "idle")
+            try:
+                c._local_post(cfg, "/v1/local/wake/sync", {}, timeout=3.0)
+            except Exception:
+                pass
     if not ok_res:
         print(f"[FAIL] Restore aborted safely: {res_msg}", file=sys.stderr)
         return 1

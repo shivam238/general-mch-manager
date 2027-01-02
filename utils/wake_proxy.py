@@ -745,11 +745,11 @@ class WakeProxyManager:
             self._suspended = True
             self._stop_listener_locked()
 
-    def resume(self) -> None:
+    def resume(self) -> dict[str, Any]:
         """Allow the wake listener to bind again on the next sync tick."""
         with self._lock:
             self._suspended = False
-        self.sync()
+        return self.sync()
 
     def stop(self) -> None:
         """Permanently stop the wake listener (agent shutdown)."""

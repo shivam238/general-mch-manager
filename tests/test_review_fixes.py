@@ -2096,7 +2096,7 @@ class S3CompatibleCloudBackendTests(unittest.TestCase):
                 # Leave command must wipe all cloud_s3_* fields too
                 os.environ["MC_SERVER_PROFILE"] = "p2"
                 with mock.patch("mc_cli.inspect_minecraft_runtime", return_value={"running": False}), \
-                     mock.patch("mc_cli.remove_cloud_peer"):
+                     mock.patch("mc_cli.remove_cloud_peer", return_value=(True, "ok", {})):
                     rc_leave = mc_cli.main(["leave", "--force-abandon"])
                 self.assertEqual(rc_leave, 0)
                 cfg_after_leave = load_cluster_config()

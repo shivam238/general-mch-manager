@@ -1244,6 +1244,16 @@ def handle_cluster_post(handler, path: str, mc_server, wake_proxy=None, idle_wat
                     if cfg.get("enabled") and own.get("owner_id") != cfg["node_id"]:
                         _send_json(handler, {"ok": False, "msg": f"Cannot start: owner is {own.get('owner_id')}"}, code=409)
                         return True
+                    act_op = get_active_operation(get_cluster_state_dir())
+                    act_state = str(act_op.get("state") or "idle").strip().lower()
+                    if act_state in ("backup", "restore", "pushing_cloud", "pulling_cloud", "handover", "cloud_cleanup"):
+                        op_detail = str(act_op.get("detail") or "").strip()
+                        _send_json(
+                            handler,
+                            {"ok": False, "msg": f"Cannot start Minecraft while '{act_state}' is in progress ({op_detail or 'busy'})."},
+                            code=409,
+                        )
+                        return True
                     if wake_proxy is not None:
                         wake_proxy.suspend()
                     rt = inspect_minecraft_runtime(

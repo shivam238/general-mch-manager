@@ -82,9 +82,8 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
     my_name = str(args.my_name or "").strip() or cfg.get("node_name") or default_user
     my_id = str(raw_my_id_arg or "").strip() or cfg.get("node_id") or c.generate_default_node_id(my_name)
     port = int(args.port or cfg.get("agent_port") or 7842)
-    secret = cfg.get("cluster_secret") or c.generate_cluster_secret()
-
     reset_mode = bool(getattr(args, "reset", False))
+    secret = c.generate_cluster_secret() if reset_mode else (cfg.get("cluster_secret") or c.generate_cluster_secret())
     already_enabled = bool(cfg.get("enabled"))
     if already_enabled and reset_mode:
         if sys.stdin.isatty() and not bool(getattr(args, "non_interactive", False)):
@@ -126,17 +125,26 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         if args.peer_ip:
             peer_endpoints.append(f"{args.peer_ip}:{port}")
         if peer_id != my_id:
+            local_revoked = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
+            if append_mode and peer_id in local_revoked:
+                print(f"[FAIL] Peer '{peer_id}' is revoked from this cluster. Cannot re-add via pair-init.", file=sys.stderr)
+                return 1
             prev_p = existing_peers.get(peer_id) if isinstance(existing_peers.get(peer_id), dict) else {}
             merged_p_eps = list(peer_endpoints)
             for old_ep in prev_p.get("endpoints") or []:
                 if old_ep not in merged_p_eps:
                     merged_p_eps.append(old_ep)
-            existing_peers[peer_id] = {
-                "name": peer_name,
+            new_peer_entry: dict[str, Any] = {
+                "name": str(args.peer_name or prev_p.get("name") or peer_id).strip(),
                 "endpoints": merged_p_eps,
                 "tailscale_ip": args.peer_ip or prev_p.get("tailscale_ip", ""),
                 "port": port,
             }
+            if prev_p.get("public_key"):
+                new_peer_entry["public_key"] = prev_p["public_key"]
+            if prev_p.get("os"):
+                new_peer_entry["os"] = prev_p["os"]
+            existing_peers[peer_id] = new_peer_entry
 
     if cfg.get("enabled") and reset_mode and not c.is_cluster_owner(cfg):
         print("[FAIL] Only the Cluster Owner can reset the cluster.", file=sys.stderr)
@@ -159,6 +167,7 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
         cfg["cluster_owner"] = my_id
         cfg["admins"] = [my_id]
         cfg["member_permissions"] = {}
+        cfg["signed_policy"] = {}
     else:
         if not cur_admins:
             cfg["admins"] = [my_id]
@@ -181,17 +190,21 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
 
     revoked_set = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
     if c.cloud_configured(cfg):
-        ok_cs, _, cs_data = c.fetch_cloud_state(cfg)
+        ok_cs, msg_cs, cs_data = c.fetch_cloud_state(cfg)
         if ok_cs and isinstance(cs_data, dict):
             revoked_set.update(str(x).strip() for x in (cs_data.get("revoked_peers") or []) if str(x).strip())
+        else:
+            print(f"[WARN] Could not fetch Cloud state before registering peers: {msg_cs}", file=sys.stderr)
         revoked_set.update(str(x).strip() for x in (c.load_cluster_config().get("revoked_peers") or []) if str(x).strip())
-        c.register_cloud_peer(cfg, node_id=my_id, node_name=my_name, endpoints=my_endpoints, port=port, os_name=cfg.get("os", ""))
+        ok_self_reg, msg_self_reg, _ = c.register_cloud_peer(cfg, node_id=my_id, node_name=my_name, endpoints=my_endpoints, port=port, os_name=cfg.get("os", ""))
+        if not ok_self_reg:
+            print(f"[WARN] Failed registering this host on Cloud coordinator: {msg_self_reg}", file=sys.stderr)
         if ok_cs:
             for pid, pinfo in existing_peers.items():
                 if pid in revoked_set:
                     continue
                 if isinstance(pinfo, dict) and pinfo.get("endpoints"):
-                    c.register_cloud_peer(
+                    ok_pr, msg_pr, _ = c.register_cloud_peer(
                         cfg,
                         node_id=pid,
                         node_name=str(pinfo.get("name") or pid),
@@ -199,6 +212,10 @@ def cmd_pair_init(cfg: dict[str, Any], args) -> int:
                         port=int(pinfo.get("port") or port),
                         os_name=str(pinfo.get("os") or ""),
                     )
+                    if not ok_pr:
+                        print(f"[WARN] Failed registering peer '{pid}' on Cloud coordinator: {msg_pr}", file=sys.stderr)
+        if reset_mode:
+            print("[WARN] Cluster reset generated a new cluster_secret. Update Worker CLUSTER_SECRET before inviting friends.")
 
     all_peers = {pid: pinfo for pid, pinfo in existing_peers.items() if pid not in revoked_set}
     all_peers[my_id] = {
@@ -695,9 +712,16 @@ def cmd_trust_key(cfg: dict[str, Any], rest: list[str], *, owner_default: bool =
 
 def cmd_peer_add(cfg: dict[str, Any], args) -> int:
     c = _cli()
+    if cfg.get("enabled") and c.cloud_configured(cfg) and not c.is_cluster_admin(cfg):
+        print("[FAIL] Admin permission required to register a peer on the Cloud coordinator.", file=sys.stderr)
+        return 1
     pid = str(args.id).strip()
     if not pid or pid == cfg["node_id"]:
         print("[FAIL] Provide a valid peer --id different from this node_id.", file=sys.stderr)
+        return 1
+    revoked = {str(x).strip() for x in (cfg.get("revoked_peers") or []) if str(x).strip()}
+    if pid in revoked:
+        print(f"[FAIL] Peer '{pid}' is revoked from this cluster. Cannot re-add via peer-add.", file=sys.stderr)
         return 1
     port = int(args.port or cfg.get("agent_port") or 7842)
     name = str(args.name or pid).strip()
@@ -709,9 +733,12 @@ def cmd_peer_add(cfg: dict[str, Any], args) -> int:
     if not eps:
         print("[FAIL] Provide at least one peer IP/endpoint with '--ip <ip_or_host>[:port]'.", file=sys.stderr)
         return 1
-    c.merge_remote_peers(cfg, {pid: {"name": name, "endpoints": eps, "port": port}}, persist=True)
     if c.cloud_configured(cfg):
-        c.register_cloud_peer(cfg, node_id=pid, node_name=name, endpoints=eps, port=port)
+        ok_reg, msg_reg, _ = c.register_cloud_peer(cfg, node_id=pid, node_name=name, endpoints=eps, port=port)
+        if not ok_reg:
+            print(f"[FAIL] Cloud coordinator rejected peer '{pid}': {msg_reg}", file=sys.stderr)
+            return 1
+    c.merge_remote_peers(cfg, {pid: {"name": name, "endpoints": eps, "port": port}}, persist=True)
     print(f"[ OK ] Added/updated peer '{pid}' ({name}): {', '.join(eps) or 'no endpoints'}")
     return 0
 
@@ -725,6 +752,22 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     if not pid:
         print("[FAIL] Usage: mcserver peer-remove <node_id>", file=sys.stderr)
         return 1
+    if pid == str(cfg.get("node_id") or "").strip():
+        print("[FAIL] Cannot remove yourself. Use 'mcserver leave' to leave the cluster.", file=sys.stderr)
+        return 1
+    owner_id = c.effective_cluster_owner(cfg)
+    cur_admins = c.normalize_admins_list(cfg.get("admins"))
+    if owner_id and pid == owner_id:
+        print(f"[FAIL] Cannot remove the Cluster Owner ('{owner_id}'). Transfer ownership first.", file=sys.stderr)
+        return 1
+    if pid in cur_admins and not c.is_cluster_owner(cfg):
+        print(f"[FAIL] Only the Cluster Owner can remove another admin ('{pid}').", file=sys.stderr)
+        return 1
+    if c.cloud_configured(cfg):
+        ok_rm, msg_rm, _ = c.remove_cloud_peer(cfg, pid)
+        if not ok_rm:
+            print(f"[FAIL] Cloud coordinator rejected removing peer '{pid}': {msg_rm}", file=sys.stderr)
+            return 1
     peers = dict(cfg.get("peers") or {})
     existed = pid in peers
     peers.pop(pid, None)
@@ -732,8 +775,6 @@ def cmd_peer_remove(cfg: dict[str, Any], node_id: str) -> int:
     my_seed, _, my_pub = c.ensure_node_keypair()
     cfg["public_key"] = my_pub
     c.save_cluster_config(cfg)
-    if c.cloud_configured(cfg):
-        c.remove_cloud_peer(cfg, pid)
     print(f"[ OK ] Removed peer '{pid}' (local={'removed' if existed else 'not present'}).")
     return 0
 
@@ -927,6 +968,7 @@ def _rotate_cluster_secret_and_sync(cfg: dict[str, Any], *, revoked_node_id: str
             if revoked_node_id not in rev:
                 rev.append(revoked_node_id)
             cur_cfg["revoked_peers"] = rev
+            cur_cfg["signed_policy"] = {}
         cur_cfg["cluster_secret"] = new_secret
         c.save_cluster_config(cur_cfg)
     return rotated_ok, rotate_offline
@@ -1007,7 +1049,9 @@ def cmd_kick(cfg: dict[str, Any], target_id: str, *, force: bool = False) -> int
     rotated_ok, rotate_offline = _rotate_cluster_secret_and_sync(cfg, revoked_node_id=pid)
 
     if c.cloud_configured(cfg):
-        c.remove_cloud_peer(cfg, pid)
+        ok_rm, msg_rm, _ = c.remove_cloud_peer(cfg, pid)
+        if not ok_rm:
+            print(f"[WARN] Cloud coordinator did not remove '{pid}' ({msg_rm}). Rotate Worker CLUSTER_SECRET and retry remove-peer.", file=sys.stderr)
 
     print(f"\n[ OK ] Kicked '{pid}' (removed={'yes' if existed else 'not in local peers'}, added to revoked_peers).")
     print("  - Rotated cluster_secret (old tokens/requests from that peer are now rejected!).")
@@ -1062,7 +1106,16 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
             if ok_l
         ]
     if c.cloud_configured(cfg):
-        c.remove_cloud_peer(cfg, my_id)
+        ok_rm, msg_rm, _ = c.remove_cloud_peer(cfg, my_id)
+        if not ok_rm and not force_abandon:
+            print(
+                f"[FAIL] Cloud coordinator rejected leaving cluster: {msg_rm}\n"
+                "Local config and cluster secret were preserved. Resolve (e.g. transfer ownership first) or pass --force-abandon.",
+                file=sys.stderr,
+            )
+            return 1
+        if not ok_rm:
+            print(f"[WARN] Proceeding with --force-abandon despite Cloud remove-peer error: {msg_rm}", file=sys.stderr)
 
     with c.cluster_mutex(timeout_seconds=10.0):
         cur_cfg = c.load_cluster_config()
@@ -1084,6 +1137,7 @@ def cmd_leave(cfg: dict[str, Any], *, force_abandon: bool = False) -> int:
         cur_cfg["admins"] = []
         cur_cfg["member_permissions"] = {}
         cur_cfg["revoked_peers"] = []
+        cur_cfg["signed_policy"] = {}
         saved_cfg = c.save_cluster_config(cur_cfg)
         own_clr = c.load_ownership(saved_cfg)
         own_clr["owner_id"] = saved_cfg["node_id"]
@@ -1189,16 +1243,14 @@ def cmd_admin(cfg: dict[str, Any], rest: list[str]) -> int:
     if c.cloud_configured(cfg):
         ok_ca, msg_ca, _ = c.set_cloud_admins(cfg, new_admins)
         if not ok_ca:
-            if "HTTP 403" in str(msg_ca) or "Admin permission required" in str(msg_ca) or "Owner" in str(msg_ca):
-                with c.cluster_mutex(timeout_seconds=10.0):
-                    rev_cfg = c.load_cluster_config()
-                    rev_cfg["admins"] = prev_admins
-                    rev_cfg["cluster_owner"] = prev_owner
-                    rev_cfg["member_permissions"] = prev_perms
-                    c.save_cluster_config(rev_cfg)
-                print(f"[FAIL] Cloud coordinator rejected admin change: {msg_ca}", file=sys.stderr)
-                return 1
-            print(f"[WARN] Local admins updated, but Cloud update failed: {msg_ca}")
+            with c.cluster_mutex(timeout_seconds=10.0):
+                rev_cfg = c.load_cluster_config()
+                rev_cfg["admins"] = prev_admins
+                rev_cfg["cluster_owner"] = prev_owner
+                rev_cfg["member_permissions"] = prev_perms
+                c.save_cluster_config(rev_cfg)
+            print(f"[FAIL] Cloud coordinator rejected admin change: {msg_ca}", file=sys.stderr)
+            return 1
 
     secret = str(cfg.get("cluster_secret") or "")
     peer_list = sorted(peers.keys())
@@ -1303,17 +1355,15 @@ def cmd_owner(cfg: dict[str, Any], rest: list[str]) -> int:
     if c.cloud_configured(cfg):
         ok_co, msg_co, _ = c.set_cloud_owner(cfg, target_id)
         if not ok_co:
-            if "HTTP 403" in str(msg_co) or "Owner" in str(msg_co):
-                with c.cluster_mutex(timeout_seconds=10.0):
-                    rev_cfg = c.load_cluster_config()
-                    rev_cfg["cluster_owner"] = prev_owner
-                    rev_cfg["admins"] = prev_admins
-                    rev_cfg["member_permissions"] = prev_perms
-                    rev_cfg["signed_policy"] = prev_signed_policy
-                    c.save_cluster_config(rev_cfg)
-                print(f"[FAIL] Cloud coordinator rejected owner transfer: {msg_co}", file=sys.stderr)
-                return 1
-            print(f"[WARN] Local owner updated, but Cloud update failed: {msg_co}")
+            with c.cluster_mutex(timeout_seconds=10.0):
+                rev_cfg = c.load_cluster_config()
+                rev_cfg["cluster_owner"] = prev_owner
+                rev_cfg["admins"] = prev_admins
+                rev_cfg["member_permissions"] = prev_perms
+                rev_cfg["signed_policy"] = prev_signed_policy
+                c.save_cluster_config(rev_cfg)
+            print(f"[FAIL] Cloud coordinator rejected owner transfer: {msg_co}", file=sys.stderr)
+            return 1
 
     secret = str(cfg.get("cluster_secret") or "")
     peer_list = sorted(peers.keys())
@@ -1433,20 +1483,27 @@ def cmd_perms(cfg: dict[str, Any], rest: list[str]) -> int:
 
     if c.cloud_configured(cfg):
         if was_legacy_empty:
-            c.set_cloud_admins(cfg, seeded_admins)
-        ok_cp, msg_cp, _ = c.set_cloud_permissions(cfg, target_id, cur_target_perms)
-        if not ok_cp:
-            if "HTTP 403" in str(msg_cp) or "Admin" in str(msg_cp) or "Owner" in str(msg_cp):
+            ok_sa, msg_sa, _ = c.set_cloud_admins(cfg, seeded_admins)
+            if not ok_sa:
                 with c.cluster_mutex(timeout_seconds=10.0):
                     rev_cfg = c.load_cluster_config()
                     rev_cfg["member_permissions"] = prev_all_perms
-                    if was_legacy_empty:
-                        rev_cfg["cluster_owner"] = prev_owner
-                        rev_cfg["admins"] = prev_admins
+                    rev_cfg["cluster_owner"] = prev_owner
+                    rev_cfg["admins"] = prev_admins
                     c.save_cluster_config(rev_cfg)
-                print(f"[FAIL] Cloud coordinator rejected permission update: {msg_cp}", file=sys.stderr)
+                print(f"[FAIL] Cloud coordinator rejected admin seeding: {msg_sa}", file=sys.stderr)
                 return 1
-            print(f"[WARN] Local permissions updated, but Cloud update failed: {msg_cp}")
+        ok_cp, msg_cp, _ = c.set_cloud_permissions(cfg, target_id, cur_target_perms)
+        if not ok_cp:
+            with c.cluster_mutex(timeout_seconds=10.0):
+                rev_cfg = c.load_cluster_config()
+                rev_cfg["member_permissions"] = prev_all_perms
+                if was_legacy_empty:
+                    rev_cfg["cluster_owner"] = prev_owner
+                    rev_cfg["admins"] = prev_admins
+                c.save_cluster_config(rev_cfg)
+            print(f"[FAIL] Cloud coordinator rejected permission update: {msg_cp}", file=sys.stderr)
+            return 1
 
     secret = str(cfg.get("cluster_secret") or "")
     peer_list = sorted(peers.keys())
