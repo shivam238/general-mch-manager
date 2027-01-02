@@ -777,6 +777,140 @@ class SharmaAuditFixesTests(unittest.TestCase):
                 self.assertTrue(ok_moved, msg_moved)
                 self.assertEqual((srv2 / "world" / "level.dat").read_bytes(), b"original-world")
 
+    def test_backup_server_uid_prevents_cross_server_restore_and_diff_base_same_cluster_id(self):
+        from utils import backup_manager
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv_a = tmp / "srv_a"
+            srv_b = tmp / "srv_b"
+            shared_bkp = tmp / "shared_backups"
+            for srv, uid, payload in (
+                (srv_a, "uid-server-aaa", b"world-from-A"),
+                (srv_b, "uid-server-bbb", b"world-from-B"),
+            ):
+                (srv / "world").mkdir(parents=True)
+                (srv / "world" / "level.dat").write_bytes(payload)
+                (srv / "server.properties").write_text("server-port=25565\n", encoding="utf-8")
+                (srv / ".pmw-server.json").write_text(
+                    json.dumps({"server_uid": uid, "cluster_id": "my-smp"}),
+                    encoding="utf-8",
+                )
+
+            arc_a = backup_manager.create_verified_tar_backup(srv_a, shared_bkp, cluster_id="my-smp")
+            self.assertEqual(backup_manager.read_backup_owner_meta(arc_a)["server_uid"], "uid-server-aaa")
+
+            # B's differential backup MUST NOT use A's full backup as base even with same cluster_id & backups_dir.
+            res_b = backup_manager.create_differential_tar_backup(srv_b, shared_bkp, cluster_id="my-smp")
+            self.assertEqual(res_b["kind"], "full")
+            arc_b = Path(res_b["archive"])
+            self.assertEqual(backup_manager.read_backup_owner_meta(arc_b)["server_uid"], "uid-server-bbb")
+
+            # Restoring A's backup onto B without --force must fail and leave B's world intact.
+            ok_x, msg_x = backup_manager.restore_tar_backup(arc_a, srv_b, cluster_id="my-smp")
+            self.assertFalse(ok_x)
+            self.assertIn("server_uid mismatch", msg_x)
+            self.assertEqual((srv_b / "world" / "level.dat").read_bytes(), b"world-from-B")
+
+            # Renamed folder keeping the same .pmw-server.json server_uid must still restore cleanly.
+            srv_a_moved = tmp / "srv_a_renamed"
+            srv_a.rename(srv_a_moved)
+            (srv_a_moved / "world" / "level.dat").write_bytes(b"stale")
+            ok_ok, msg_ok = backup_manager.restore_tar_backup(arc_a, srv_a_moved, cluster_id="my-smp")
+            self.assertTrue(ok_ok, msg_ok)
+            self.assertEqual((srv_a_moved / "world" / "level.dat").read_bytes(), b"world-from-A")
+
+            # Explicit --force still overrides for intentional cloning/recovery.
+            ok_f, msg_f = backup_manager.restore_tar_backup(arc_a, srv_b, cluster_id="my-smp", force=True)
+            self.assertTrue(ok_f, msg_f)
+            self.assertEqual((srv_b / "world" / "level.dat").read_bytes(), b"world-from-A")
+
+    def test_local_start_timeout_rolls_back_only_when_agent_and_server_stopped(self):
+        import requests
+        import mc_cli
+        from utils import cli_lifecycle
+
+        cfg = {
+            "enabled": True,
+            "node_id": "n1",
+            "node_name": "Host1",
+            "cluster_id": "my-smp",
+            "server_dir": "/tmp/nonexistent-pmw-srv",
+            "server_jar": "server.jar",
+            "tmux_session": "mc-test",
+            "mc_port": 25565,
+            "voicechat_port": 24454,
+        }
+
+        # 1. cmd_win_on: ReadTimeout + both agent dead and OS server stopped -> rolls back Cloud lock.
+        with mock.patch.object(mc_cli, "has_cluster_perm", return_value=True), \
+             mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+             mock.patch.object(mc_cli, "_local_get", return_value=(200, {"runtime": {"running": False}})), \
+             mock.patch.object(mc_cli, "_set_local_operation"), \
+             mock.patch.object(mc_cli, "cmd_pre_start", return_value=0), \
+             mock.patch.object(cli_lifecycle, "_execute_local_start", side_effect=requests.exceptions.ReadTimeout("timeout")), \
+             mock.patch.object(mc_cli, "_agent_alive", return_value=False), \
+             mock.patch("utils.process_guard.inspect_minecraft_runtime", return_value={"running": False}), \
+             mock.patch.object(cli_lifecycle, "_rollback_failed_cloud_start") as m_rb:
+            rc = cli_lifecycle.cmd_win_on(cfg, ["local"])
+        self.assertEqual(rc, 1)
+        m_rb.assert_called_once_with(cfg, target_mc_state="stopped")
+
+        # 2. cmd_win_on: ReadTimeout + server STILL running -> MUST NOT roll back (split-brain guard).
+        with mock.patch.object(mc_cli, "has_cluster_perm", return_value=True), \
+             mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+             mock.patch.object(mc_cli, "_local_get", return_value=(200, {"runtime": {"running": False}})), \
+             mock.patch.object(mc_cli, "_set_local_operation"), \
+             mock.patch.object(mc_cli, "cmd_pre_start", return_value=0), \
+             mock.patch.object(cli_lifecycle, "_execute_local_start", side_effect=requests.exceptions.ReadTimeout("timeout")), \
+             mock.patch.object(mc_cli, "_agent_alive", return_value=False), \
+             mock.patch("utils.process_guard.inspect_minecraft_runtime", return_value={"running": True}), \
+             mock.patch.object(cli_lifecycle, "_rollback_failed_cloud_start") as m_rb_skip:
+            rc2 = cli_lifecycle.cmd_win_on(cfg, ["local"])
+        self.assertEqual(rc2, 1)
+        m_rb_skip.assert_not_called()
+
+        # 3. cmd_win_on: ReadTimeout + agent still alive and unresponsive -> MUST NOT roll back.
+        with mock.patch.object(mc_cli, "has_cluster_perm", return_value=True), \
+             mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+             mock.patch.object(mc_cli, "_local_get", side_effect=requests.exceptions.ReadTimeout("hung")), \
+             mock.patch.object(mc_cli, "_set_local_operation"), \
+             mock.patch.object(mc_cli, "cmd_pre_start", return_value=0), \
+             mock.patch.object(cli_lifecycle, "_execute_local_start", side_effect=requests.exceptions.ReadTimeout("timeout")), \
+             mock.patch.object(mc_cli, "_agent_alive", return_value=True), \
+             mock.patch.object(cli_lifecycle, "_rollback_failed_cloud_start") as m_rb_hung:
+            rc3 = cli_lifecycle.cmd_win_on(cfg, ["local"])
+        self.assertEqual(rc3, 1)
+        m_rb_hung.assert_not_called()
+
+        # 4. cmd_win_resume: ReadTimeout + acquired_cloud=True + stopped -> rolls back to paused.
+        with mock.patch.object(mc_cli, "has_cluster_perm", return_value=True), \
+             mock.patch.object(mc_cli, "ensure_local_agent", return_value=(True, "ok")), \
+             mock.patch.object(
+                 mc_cli,
+                 "_local_get",
+                 return_value=(
+                     200,
+                     {
+                         "ok": True,
+                         "runtime": {"running": False},
+                         "managed_running": False,
+                         "ownership": {"mc_state": "paused", "paused_mode": "local", "paused_providers": []},
+                     },
+                 ),
+             ), \
+             mock.patch.object(mc_cli, "_set_local_operation"), \
+             mock.patch.object(mc_cli, "load_ownership", return_value={"mc_state": "paused", "mode": "local", "providers": []}), \
+             mock.patch.object(mc_cli, "cmd_pre_resume", return_value=(0, {"acquired_cloud": True})), \
+             mock.patch.object(cli_lifecycle, "_execute_local_start", side_effect=requests.exceptions.ReadTimeout("timeout")), \
+             mock.patch.object(mc_cli, "_agent_alive", return_value=False), \
+             mock.patch("utils.process_guard.inspect_minecraft_runtime", return_value={"running": False}), \
+             mock.patch.object(cli_lifecycle, "_rollback_failed_cloud_start") as m_rb_res, \
+             mock.patch.object(mc_cli, "release_cloud_reservation"):
+            rc4 = cli_lifecycle.cmd_win_resume(cfg, [])
+        self.assertEqual(rc4, 1)
+        m_rb_res.assert_called_once_with(cfg, target_mc_state="paused")
+
     def test_cli_handover_marks_cloud_stopped_synced_when_left_running(self):
         import mc_cli
         from utils.cluster_state import load_ownership, save_cluster_config, save_ownership

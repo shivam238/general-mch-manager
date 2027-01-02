@@ -119,7 +119,7 @@ flowchart LR
 | Command | Description |
 |---|---|
 | `mcserver backup [all]` | Creates a verified changes-only **Differential** backup (`diff-backup-*.tar.gz`) since the last Full backup (auto-creates a Full baseline if none exists; skips cleanly if nothing changed). Pass `all` (`mcserver backup all`) to create a complete Full snapshot (`minecraft-server-*.tar.gz`). |
-| `mcserver restore [archive\|index]` | List and restore any verified **`[Full]`** (`minecraft-server-*.tar.gz`), **`[Diff]`** (`diff-backup-*.tar.gz` + base), or **`[Delta Pre-Sync]`** (`pre-sync-delta-*.tar.gz`) backup safely via atomic staging + rollback protection. |
+| `mcserver restore [archive\|index]` | List and restore any verified **`[Full]`** (`minecraft-server-*.tar.gz`), **`[Diff]`** (`diff-backup-*.tar.gz` + base), or **`[Delta Pre-Sync]`** (`pre-sync-delta-*.tar.gz`) backup safely via atomic staging + rollback protection. Pass `--force` when restoring an older backup onto a fresh PC/setup (different `server_uid`). |
 | `mcserver handover` | Explicitly transfer ownership and sync latest state from the current host to this PC (`mcserver on` does this automatically too). |
 | `mcserver sync-push [--force-seed]` | Push stopped local server manifest/delta to Cloud and mark `synced`. Use `--force-seed` only when intentionally seeding/overwriting another host's older Cloud state. |
 | `mcserver cloud-cleanup [--keep 5] [--dry-run]` | Prune old S3/R2/B2 or Azure Blob snapshots and unreferenced objects beyond the latest `N` manifests (`--dry-run` previews freed space; supports presign mode or `--admin-key`/`--admin-secret`). |

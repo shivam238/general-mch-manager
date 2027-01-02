@@ -174,6 +174,62 @@ def _rollback_failed_cloud_start(cfg: dict[str, Any], *, target_mc_state: str = 
         pass
 
 
+def _local_start_definitely_stopped(cfg: dict[str, Any]) -> bool:
+    """Return True only when both the local agent and Minecraft server are confirmed stopped."""
+    c = _cli()
+    try:
+        agent_up = bool(c._agent_alive(cfg))
+    except Exception:
+        return False
+    if agent_up:
+        try:
+            code_st, st = c._local_get(cfg, "/v1/local/status", timeout=3.0)
+        except Exception:
+            return False
+        if code_st != 200 or not isinstance(st, dict):
+            return False
+        rt_agent = st.get("runtime") or {}
+        op_phase = str((st.get("operation") or {}).get("phase") or "idle").strip().lower()
+        if rt_agent.get("running") or st.get("managed_running") or op_phase in ("starting", "booting", "resuming"):
+            return False
+    try:
+        from utils.process_guard import inspect_minecraft_runtime
+        raw_vc = cfg.get("voicechat_port")
+        vc_p = 0 if str(raw_vc).strip() == "0" else int(raw_vc or 24454)
+        rt_os = inspect_minecraft_runtime(
+            cfg.get("server_dir") or "",
+            server_jar=str(cfg.get("server_jar") or "fabric-server-launch.jar"),
+            tmux_session=str(cfg.get("tmux_session") or "mc-cardboard"),
+            mc_port=int(cfg.get("mc_port") or 25565),
+            vc_port=vc_p,
+        )
+        return not bool(rt_os.get("running"))
+    except Exception:
+        return False
+
+
+def _handle_local_start_exception(
+    cfg: dict[str, Any],
+    exc: Exception,
+    *,
+    target_mc_state: str = "stopped",
+) -> None:
+    """Roll back the Cloud lock after a local start exception only when server & agent are confirmed stopped."""
+    if _local_start_definitely_stopped(cfg):
+        _rollback_failed_cloud_start(cfg, target_mc_state=target_mc_state)
+        print(
+            f"[FAIL] Local start failed ({exc}). Confirmed server is stopped; rolled back Cloud lock.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"[WARN] Local start raised an error/timeout ({exc}), but the local agent or server "
+            "may still be running or booting. Skipping Cloud lock rollback to prevent split-brain; "
+            "run 'mcserver status' before retrying.",
+            file=sys.stderr,
+        )
+
+
 def _ensure_systemd_playit_started(providers: list[str]) -> None:
     c = _cli()
     if "playit" in providers and c.has_systemd_playit() and not c._systemd_playit_active():
@@ -346,13 +402,17 @@ def cmd_win_on(cfg: dict[str, Any], args: list[str]) -> int:
             return rc_pre
 
         c._set_local_operation(cfg, "booting", "Starting Minecraft server...")
-        ok_start, _resp = _execute_local_start(
-            cfg,
-            mode,
-            providers,
-            box_title=f"MC SERVER • STARTING ({cfg['node_name']})",
-            preserve_paused_on_fail=False,
-        )
+        try:
+            ok_start, _resp = _execute_local_start(
+                cfg,
+                mode,
+                providers,
+                box_title=f"MC SERVER • STARTING ({cfg['node_name']})",
+                preserve_paused_on_fail=False,
+            )
+        except Exception as exc:
+            _handle_local_start_exception(cfg, exc, target_mc_state="stopped")
+            return 1
         if not ok_start:
             _rollback_failed_cloud_start(cfg)
             return 1
@@ -553,13 +613,20 @@ def cmd_win_resume(cfg: dict[str, Any], args: list[str] | None = None) -> int:
         acquired_cloud = bool((pre_info or {}).get("acquired_cloud"))
 
         c._set_local_operation(cfg, "booting", "Resuming Minecraft server...")
-        ok_start, _resp = _execute_local_start(
-            cfg,
-            mode,
-            providers,
-            box_title=f"MC SERVER • RESUMING ({cfg['node_name']})",
-            preserve_paused_on_fail=True,
-        )
+        try:
+            ok_start, _resp = _execute_local_start(
+                cfg,
+                mode,
+                providers,
+                box_title=f"MC SERVER • RESUMING ({cfg['node_name']})",
+                preserve_paused_on_fail=True,
+            )
+        except Exception as exc:
+            if acquired_cloud:
+                _handle_local_start_exception(cfg, exc, target_mc_state="paused")
+            else:
+                print(f"[FAIL] Local resume failed: {exc}", file=sys.stderr)
+            return 1
         if not ok_start:
             if acquired_cloud:
                 _rollback_failed_cloud_start(cfg, target_mc_state="paused")
