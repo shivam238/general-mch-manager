@@ -158,6 +158,7 @@ class WakeProxyManagerTests(unittest.TestCase):
         self.assertEqual(self.triggers, [])
 
     def test_status_ping_shows_active_other_host(self):
+        self.cfg["wake_auto_connect"] = False
         self.other_host = (True, "Alice", "100.2.3.4:25565")
         self.mgr.sync()
         doc, _ = _mc_status_ping(self.port)
@@ -189,6 +190,7 @@ class WakeProxyManagerTests(unittest.TestCase):
             probe.bind(("127.0.0.1", self.port))
 
     def test_login_refused_when_other_host_active(self):
+        self.cfg["wake_auto_connect"] = False
         self.other_host = (True, "Bob", "bob.duckdns.org:25565")
         self.mgr.sync()
         msg = _mc_login_attempt(self.port)
