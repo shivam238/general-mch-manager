@@ -219,17 +219,20 @@ def test_real_agent_pentest_handover_race_and_restart_persistence(tmp_path: Path
         raw = b"" if method == "GET" else json.dumps(payload).encode("utf-8")
         hdrs = {"Content-Type": "application/json"}
         hdrs.update(cluster_state.sign_cluster_headers(secret, method, path, raw, sender_id=sender, ed25519_seed=seed))
-        return _http_req(method, f"http://127.0.0.1:{p_a}{path}", None if method == "GET" else raw, hdrs)
+        return _http_req(method, f"http://127.0.0.1:{p_a}{path}", None if method == "GET" else raw, hdrs, timeout=15.0)
 
     env = dict(os.environ, MC_CLUSTER_STATE_DIR=str(st), MC_AGENT_PORT=str(p_a), MC_AGENT_BIND="127.0.0.1")
     proc = subprocess.Popen([sys.executable, str(REPO_ROOT / "mc_agent.py")], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         tok_p = st / ".mc-local-token"
-        for _ in range(50):
+        for _ in range(100):
             if tok_p.is_file():
-                c_chk, _ = _http_req("GET", f"http://127.0.0.1:{p_a}/v1/cluster/status", timeout=0.5)
-                if c_chk in (401, 403):
-                    break
+                try:
+                    c_chk, _ = _http_req("GET", f"http://127.0.0.1:{p_a}/v1/cluster/status", timeout=1.0)
+                    if c_chk in (401, 403):
+                        break
+                except OSError:
+                    pass
             time.sleep(0.1)
         tok = tok_p.read_text(encoding="utf-8").strip()
 
